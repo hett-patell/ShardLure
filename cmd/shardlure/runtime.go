@@ -198,6 +198,7 @@ func runRuntime(ctx context.Context, st *store.Store, keys *settings.Keystore, c
 		// Before seed and every worker: all of them reach runner.Run, which
 		// consults the gate (see wireCapturePause).
 		wireCapturePause(runner, m)
+		defer runner.Close()
 	}
 	var coverage *researchCoverageRecorder
 	if opts.Live {
@@ -240,27 +241,38 @@ func runRuntime(ctx context.Context, st *store.Store, keys *settings.Keystore, c
 			return ctx.Err()
 		case <-bound:
 		}
+		started := time.Now()
+		journalTime, cowrieTime, captureTime := time.Duration(0), time.Duration(0), time.Duration(0)
 		if opts.Live {
 			if opts.Journal {
-				if _, err := journal.IngestJournalctlContext(ctx, st, cfg.Journal.Unit, "30 days ago", cfg.AdminIPs, false); err != nil {
+				if err := journal.Seed(ctx, st, cfg.Journal.Unit, cfg.AdminIPs); err != nil {
 					return err
 				}
+				journalTime = time.Since(started)
 			}
+			cowrieStart := time.Now()
 			if err := cowrie.BackfillRotatedLogsContext(ctx, st, opts.CowriePath, cfg.AdminIPs); err != nil {
 				return err
 			}
 			if _, err := cowrie.IngestFileAppendContext(ctx, st, opts.CowriePath, cfg.AdminIPs); err != nil {
 				return err
 			}
+			cowrieTime = time.Since(cowrieStart)
+			captureStart := time.Now()
 			if _, err := runner.Run(ctx); err != nil {
 				return err
 			}
+			captureTime = time.Since(captureStart)
 		}
 		// Fill the dashboard caches before reporting ready: filling them on the
 		// first request after a restart took 8-90 s on a 1.75M-event database.
+		warmStart := time.Now()
 		if err := server.WarmCaches(ctx); err != nil {
 			return err
 		}
+		log.Printf("startup seed: journal=%s cowrie=%s capture=%s dashboard=%s",
+			journalTime.Round(time.Millisecond), cowrieTime.Round(time.Millisecond),
+			captureTime.Round(time.Millisecond), time.Since(warmStart).Round(time.Millisecond))
 		sample, err := probe(ctx)
 		if err != nil {
 			return err
@@ -306,11 +318,23 @@ func runRuntime(ctx context.Context, st *store.Store, keys *settings.Keystore, c
 						skipped = res.Skipped
 					}
 					coverage.observeCowrie(ctx, ingestErr, skipped)
-					_, captureErr := runner.Run(ctx)
+					_, captureErr := runner.Poll(ctx)
 					return errors.Join(ingestErr, captureErr)
 				})
 			})
 			if cfg.Capture.Enabled {
+				// Legacy metadata repair is not a readiness requirement.
+				start(func() {
+					for ctx.Err() == nil {
+						if err := runner.RepairTTYIndex(ctx); err == nil || ctx.Err() != nil {
+							return
+						}
+						log.Print("capture: historical TTY index repair failed")
+						if !waitForBackfill(ctx, 30*time.Second) {
+							return
+						}
+					}
+				})
 				fileWorker := runner.FileWorker()
 				fileWorker.OnCycle = workerCycle(m, observability.CaptureFiles, 2*time.Minute)
 				start(func() { defer workerStopped(m, observability.CaptureFiles, false); fileWorker.Run(ctx) })
@@ -339,9 +363,6 @@ func runRuntime(ctx context.Context, st *store.Store, keys *settings.Keystore, c
 						notify(false, err)
 						if !waitForBackfill(ctx, time.Second) {
 							return
-						}
-						if _, err := journal.IngestJournalctlContext(ctx, st, cfg.Journal.Unit, "5 minutes ago", cfg.AdminIPs, false); err != nil {
-							notify(false, err)
 						}
 					}
 				})

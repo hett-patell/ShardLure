@@ -242,7 +242,7 @@ func TestJournalAnnotationsSurviveOverflowReplayAndReopen(t *testing.T) {
 			}
 		}
 		e := &models.Event{TS: base.Add(time.Duration(i) * time.Hour), Source: models.SourceJournal, Kind: models.KindFailedPass, SrcIP: ip, Username: user, Raw: fmt.Sprint(i)}
-		if inserted, err := SyncJournalEvent(s, e, AdminSet(nil)); err != nil || !inserted {
+		if inserted, err := SyncJournalEvent(t.Context(), s, e, AdminSet(nil), nil); err != nil || !inserted {
 			t.Fatalf("append %d=%v err=%v", i, inserted, err)
 		}
 		if i == 0 {
@@ -253,7 +253,7 @@ func TestJournalAnnotationsSurviveOverflowReplayAndReopen(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if inserted, err := SyncJournalEvent(s, e, AdminSet(nil)); err != nil || inserted {
+		if inserted, err := SyncJournalEvent(t.Context(), s, e, AdminSet(nil), nil); err != nil || inserted {
 			t.Fatalf("replay=%v err=%v", inserted, err)
 		}
 	}
@@ -334,7 +334,7 @@ func TestJournalSummaryRestartsAfterLateNameAndCorruptState(t *testing.T) {
 	add := func(user string) {
 		t.Helper()
 		e := &models.Event{TS: base.Add(time.Duration(len(events)) * time.Hour), Source: models.SourceJournal, Kind: models.KindFailedPass, SrcIP: ip, Username: user, Raw: fmt.Sprint(len(events))}
-		if _, err := SyncJournalEvent(s, e, AdminSet(nil)); err != nil {
+		if _, err := SyncJournalEvent(t.Context(), s, e, AdminSet(nil), nil); err != nil {
 			t.Fatal(err)
 		}
 		events = append(events, e)

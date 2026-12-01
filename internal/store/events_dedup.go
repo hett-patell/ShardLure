@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -34,7 +35,7 @@ type EventIdentity struct {
 // unchanged. This pathology bit the journal ingest once already after the
 // cowrie side was fixed independently — which is why the workaround now
 // lives in exactly one place.
-func (s *Store) IterateEventIdentitiesByTS(source models.Source, tsList []string, fn func(EventIdentity)) error {
+func (s *Store) IterateEventIdentitiesByTS(ctx context.Context, source models.Source, tsList []string, fn func(EventIdentity)) error {
 	// v20 writes fixed-width UTC; pre-v20 rows use RFC3339Nano with trailing
 	// zeroes removed. Match both until backfill is finished, including during
 	// the initial journal replay which precedes the background migration.
@@ -76,7 +77,7 @@ func (s *Store) IterateEventIdentitiesByTS(source models.Source, tsList []string
 		// "" for those fields, so NULL must compare as "".
 		query := "SELECT source, ts, kind, COALESCE(src_ip,''), COALESCE(session_id,''), COALESCE(username,''), COALESCE(command,''), COALESCE(src_port,0), COALESCE(raw,'') FROM events WHERE ts IN (" +
 			strings.Join(placeholders, ",") + ")"
-		if err := s.QueryRows(query, args, func(scan func(...any) error) error {
+		if err := s.QueryRowsContext(ctx, query, args, func(scan func(...any) error) error {
 			var src string
 			var id EventIdentity
 			if err := scan(&src, &id.TS, &id.Kind, &id.SrcIP, &id.SessionID, &id.Username, &id.Command, &id.SrcPort, &id.Raw); err != nil {

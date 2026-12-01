@@ -57,7 +57,7 @@ func TestLateHASSHRollsBackAndRetriesWithoutAdvancingOffset(t *testing.T) {
 	if _, err := IngestFileAppend(st, path, nil); err != nil {
 		t.Fatal(err)
 	}
-	before, _, err := st.GetIngestState(models.SourceCowrie, path)
+	before, _, err := st.GetIngestState(t.Context(), models.SourceCowrie, path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +71,7 @@ func TestLateHASSHRollsBackAndRetriesWithoutAdvancingOffset(t *testing.T) {
 	if _, err := IngestFileAppend(st, path, nil); err == nil {
 		t.Fatal("reconciliation failure swallowed")
 	}
-	after, _, err := st.GetIngestState(models.SourceCowrie, path)
+	after, _, err := st.GetIngestState(t.Context(), models.SourceCowrie, path)
 	if err != nil {
 		t.Fatal(err)
 	}

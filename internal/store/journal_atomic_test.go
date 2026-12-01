@@ -90,6 +90,31 @@ END`); err != nil {
 	}
 }
 
+func TestJournalPageRollsBackOnCheckpointFailure(t *testing.T) {
+	st := openJournalAtomicTestStore(t)
+	pos := &IngestState{Path: "journalctl:test", HeadSig: "first", Offset: 1}
+	if _, err := st.AppendJournalPage(t.Context(), nil, pos); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.execWrite(`CREATE TRIGGER stop_checkpoint BEFORE UPDATE ON ingest_state BEGIN SELECT RAISE(ABORT,'checkpoint rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	pos.HeadSig, pos.Offset = "second", 2
+	e, _ := journalAtomicFixture(time.Now(), "inert new evidence", 1)
+	e.ActorID = "journal:" + e.SrcIP
+	n, err := st.AppendJournalPage(t.Context(), []*models.Event{e}, pos)
+	if n != 0 || err == nil || e.ID != 0 {
+		t.Fatalf("failed page published %d rows, id=%d, err=%v", n, e.ID, err)
+	}
+	if count, err := st.EventCount(); err != nil || count != 0 {
+		t.Fatalf("partial events: %d %v", count, err)
+	}
+	got, _, err := st.GetIngestState(t.Context(), models.SourceJournal, pos.Path)
+	if err != nil || got.HeadSig != "first" || got.Offset != 1 {
+		t.Fatalf("partial checkpoint: %+v %v", got, err)
+	}
+}
+
 func TestAppendJournalAcceptedAtomicWithoutActor(t *testing.T) {
 	st := openJournalAtomicTestStore(t)
 	ts := time.Date(2026, 7, 22, 10, 11, 12, 987654321, time.UTC)

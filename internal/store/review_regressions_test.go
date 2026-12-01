@@ -29,7 +29,7 @@ func TestLegacyEventDedupDuringTimestampBackfill(t *testing.T) {
 						{CanonicalEventTime(ts), ts.Format(time.RFC3339Nano), CanonicalEventTime(ts)},
 					} {
 						var ids []EventIdentity
-						err := st.IterateEventIdentitiesByTS(source, keys, func(id EventIdentity) { ids = append(ids, id) })
+						err := st.IterateEventIdentitiesByTS(t.Context(), source, keys, func(id EventIdentity) { ids = append(ids, id) })
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -170,7 +170,7 @@ func TestEventDedupKeepsFormatsTogetherAtChunkBoundary(t *testing.T) {
 	keys = append(keys, CanonicalEventTime(base.Add(199*time.Second+123456789*time.Nanosecond)), CanonicalEventTime(targetTime))
 	hits := 0
 	converted := false
-	err := st.IterateEventIdentitiesByTS(models.SourceJournal, keys, func(id EventIdentity) {
+	err := st.IterateEventIdentitiesByTS(t.Context(), models.SourceJournal, keys, func(id EventIdentity) {
 		if id.SrcIP == "9.9.9.9" {
 			hits++
 		}

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"time"
 
@@ -21,8 +22,8 @@ type IngestState struct {
 	HeadSig string
 }
 
-func (s *Store) GetIngestState(source models.Source, path string) (IngestState, bool, error) {
-	row := s.db.QueryRow(`SELECT inode, offset, COALESCE(head_sig, '') FROM ingest_state WHERE source=? AND path=?`, source, path)
+func (s *Store) GetIngestState(ctx context.Context, source models.Source, path string) (IngestState, bool, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT inode, offset, COALESCE(head_sig, '') FROM ingest_state WHERE source=? AND path=?`, source, path)
 	var st IngestState
 	st.Source = source
 	st.Path = path
@@ -37,11 +38,12 @@ func (s *Store) GetIngestState(source models.Source, path string) (IngestState, 
 	return st, true, nil
 }
 
-func (s *Store) SetIngestState(st IngestState) error {
-	_, err := s.execWrite(`
+const upsertIngestState = `
 INSERT INTO ingest_state (source, path, inode, offset, head_sig, updated_at)
 VALUES (?, ?, ?, ?, ?, ?)
-ON CONFLICT(source, path) DO UPDATE SET inode=excluded.inode, offset=excluded.offset, head_sig=excluded.head_sig, updated_at=excluded.updated_at`,
-		st.Source, st.Path, int64(st.Inode), st.Offset, st.HeadSig, time.Now().UTC().Format(time.RFC3339Nano))
+ON CONFLICT(source, path) DO UPDATE SET inode=excluded.inode, offset=excluded.offset, head_sig=excluded.head_sig, updated_at=excluded.updated_at`
+
+func (s *Store) SetIngestState(st IngestState) error {
+	_, err := s.execWrite(upsertIngestState, st.Source, st.Path, int64(st.Inode), st.Offset, st.HeadSig, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }

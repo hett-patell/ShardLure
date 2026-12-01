@@ -28,7 +28,7 @@ func TestJournalOverflowPersistsExactUsernameCounts(t *testing.T) {
 			resetLiveCollectorForTest()
 		}
 		e := &models.Event{TS: now.Add(time.Duration(i) * time.Second), Source: models.SourceJournal, Kind: models.KindFailedPass, SrcIP: "8.8.8.8", Username: user, Raw: fmt.Sprint(i)}
-		if _, err := SyncJournalEvent(s, e, admin); err != nil {
+		if _, err := SyncJournalEvent(t.Context(), s, e, admin, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

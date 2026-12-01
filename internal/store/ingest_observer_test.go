@@ -35,7 +35,7 @@ func TestIngestObserverCountsOnlyCommittedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	journal := &models.Event{TS: time.Now(), Source: models.SourceJournal, Kind: models.KindFailedPass, SrcIP: "192.0.2.1", Username: "inert"}
-	if _, err := s.AppendJournalEventsAtomic([]*models.Event{journal, journal}); err != nil {
+	if _, err := s.AppendJournalPage(t.Context(), []*models.Event{journal, journal}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if committed != 2 {
@@ -51,7 +51,7 @@ func TestIngestContextCancelsWhileWaitingForWriter(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		_, err := s.AppendJournalEventsAtomicContext(ctx, []*models.Event{{TS: time.Now(), Source: models.SourceJournal, Kind: models.KindFailedPass}})
+		_, err := s.AppendJournalPage(ctx, []*models.Event{{TS: time.Now(), Source: models.SourceJournal, Kind: models.KindFailedPass}}, nil)
 		done <- err
 	}()
 	select {

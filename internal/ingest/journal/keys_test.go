@@ -12,10 +12,10 @@ const researchKeyFingerprint = "SHA256:a3pXoOM5a2tpPZaM56vV25nc+/JCaTsQNGnx6Na1k
 func TestResearchAcceptedPublicKeyRequiresCompleteRecord(t *testing.T) {
 	for _, ident := range []string{"sshd", "sshd-session", "sshd-auth"} {
 		message := "Accepted publickey for deploy from 198.51.100.27 port 52001 ssh2: ED25519 " + researchKeyFingerprint
-		line := fmt.Sprintf("2026-12-01T10:00:00Z fixture %s[17]: %s", ident, message)
-		event, accepted := ParseLine(line)
-		if !accepted || event == nil || event.Kind != models.KindAccepted {
-			t.Fatalf("%s: decoded event %+v, accepted=%t", ident, event, accepted)
+		record := fmt.Sprintf(`{"__CURSOR":"test","__REALTIME_TIMESTAMP":"1785146401000000","_HOSTNAME":"fixture","SYSLOG_IDENTIFIER":%q,"_PID":"17","MESSAGE":%q}`, ident, message)
+		_, event, err := decodeJournalRecord([]byte(record), "journalctl:fixture")
+		if err != nil || event == nil || event.Kind != models.KindAccepted {
+			t.Fatalf("%s: decoded event %+v, err=%v", ident, event, err)
 		}
 		got, ok := ParseAcceptedPublicKey(event.Raw)
 		if !ok || got.Fingerprint != researchKeyFingerprint || got.User != "deploy" || got.IP != "198.51.100.27" {

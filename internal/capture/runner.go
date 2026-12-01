@@ -7,7 +7,6 @@ import (
 	"io"
 	"log"
 	"path/filepath"
-	"strings"
 	"time"
 
 	"github.com/networkshard/shardlure/internal/config"
@@ -17,12 +16,13 @@ import (
 
 // Runner archives attacker payloads: Cowrie downloads + quarantine URL fetches.
 type Runner struct {
-	st         *store.Store
-	cfg        config.Config
-	fetch      *SafeFetcher
-	ttyIndexed bool // one-shot backfill flag for the sha->session table
-	space      *SpaceGate
-	hosts      *HostGate
+	st    *store.Store
+	cfg   config.Config
+	fetch *SafeFetcher
+	space *SpaceGate
+	hosts *HostGate
+	// Only the seed/poll owner advances these directory streams.
+	downloads, tty sourceScan
 	// harvestErr is the last harvest failure's text, so a failure that
 	// repeats every 5 s run is logged once per streak, and recovery once.
 	harvestErr string
@@ -76,8 +76,20 @@ func (r *Runner) urlKeyDone(key string) (bool, error) {
 	return r.st.ArtifactURLRecorded(key)
 }
 
-// Run processes recent command events and syncs Cowrie download artifacts.
-func (r *Runner) Run(ctx context.Context) (int, error) {
+// Run seeds durable discovery and reconciles both source trees before retention starts.
+func (r *Runner) Run(ctx context.Context) (int, error) { return r.run(ctx, true) }
+
+// Poll discovers event-backed jobs every time, but advances at most one page
+// per source directory. An idle sensor does not revisit its retained files.
+func (r *Runner) Poll(ctx context.Context) (int, error) { return r.run(ctx, false) }
+
+// Close releases unfinished directory streams after the poll owner has joined.
+func (r *Runner) Close() {
+	r.downloads.close()
+	r.tty.close()
+}
+
+func (r *Runner) run(ctx context.Context, full bool) (int, error) {
 	if !r.cfg.Capture.Enabled {
 		return 0, nil
 	}
@@ -120,13 +132,6 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 	}
 	// Discovery only writes database rows, so it keeps running while paused;
 	// the directory syncs copy bytes into evidence and wait for space.
-	if r.space.Allow() {
-		c, err := r.syncCowrieSources(ctx, false)
-		if err != nil {
-			return n, err
-		}
-		n += c
-	}
 	if _, err := r.st.DiscoverFileCaptures(ctx, 2000); err != nil {
 		return n, err
 	}
@@ -137,22 +142,15 @@ func (r *Runner) Run(ctx context.Context) (int, error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return n, ctxErr
 	}
-	// One-shot: backfill the sha->session index from all available
-	// cowrie.json (current + rotated) log files so the cowrie-tty
-	// artifacts captured before the index existed get bound to the
-	// right session on the next sync pass. Cheap (line scan, only
-	// looks at cowrie.log.closed) and idempotent.
-	if !r.ttyIndexed {
-		if err := r.backfillCowrieTTYIndexContext(ctx); err != nil {
-			return n, errors.Join(err, backfillErr)
-		}
-		r.ttyIndexed = true
-	}
 	if !r.space.Allow() {
 		return n, backfillErr
 	}
-	c3, err := r.syncCowrieSources(ctx, true)
-	return n + c3, errors.Join(err, backfillErr)
+	downloads, dlErr := r.syncCowrieSources(ctx, false, full)
+	if ctx.Err() != nil || !r.space.Allow() {
+		return n + downloads, errors.Join(backfillErr, dlErr, ctx.Err())
+	}
+	tty, ttyErr := r.syncCowrieSources(ctx, true, full)
+	return n + downloads + tty, errors.Join(backfillErr, dlErr, ttyErr)
 }
 
 // backfillUploads runs one bounded upload-backfill step and keeps the
@@ -193,47 +191,6 @@ func (r *Runner) reportHarvestError(err error) {
 	case r.harvestErr != "":
 		log.Print("capture: second-stage harvest recovered")
 		r.harvestErr = ""
-	}
-}
-
-// backfillCowrieTTYIndex scans the cowrie.json log (and rotated
-// siblings) for `cowrie.log.closed` events and records the sha->session
-// binding for each. Safe to call repeatedly thanks to the ON CONFLICT
-// UPDATE on the index row; we gate it behind ttyIndexed so it only
-// fires once per process lifetime.
-func (r *Runner) backfillCowrieTTYIndexContext(ctx context.Context) error {
-	path := r.cfg.Cowrie.JSONLog
-	if path == "" {
-		return nil
-	}
-	root, err := safefile.OpenRoot(filepath.Dir(path))
-	if errors.Is(err, safefile.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return safeCaptureError(err, "capture TTY index directory failed")
-	}
-	defer root.Close()
-	base := filepath.Base(path)
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		names, readErr := root.ReadNames(64)
-		for _, name := range names {
-			if name != base && !strings.HasPrefix(name, base+".") {
-				continue
-			}
-			if err := indexTTYBindingsFromRoot(ctx, r.st, root, name); err != nil {
-				return err
-			}
-		}
-		if readErr == io.EOF {
-			return nil
-		}
-		if readErr != nil {
-			return safeCaptureError(readErr, "capture TTY enumeration failed")
-		}
 	}
 }
 

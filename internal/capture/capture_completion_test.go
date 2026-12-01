@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/networkshard/shardlure/internal/config"
+	"github.com/networkshard/shardlure/internal/safefile"
 	"github.com/networkshard/shardlure/internal/store"
 )
 
@@ -72,7 +74,10 @@ func TestFileArchiveTTYIndexFailureIsRetried(t *testing.T) {
 		t.Fatal(err)
 	}
 	r := NewRunner(st, cfg)
-	if _, err := r.Run(context.Background()); err == nil {
+	if _, err := r.Run(t.Context()); err != nil {
+		t.Fatalf("legacy TTY metadata blocked startup: %v", err)
+	}
+	if err := r.RepairTTYIndex(t.Context()); err == nil {
 		t.Error("TTY persistence failure hidden")
 	} else if strings.Contains(err.Error(), "sentinel") {
 		t.Error("private DB diagnostic leaked")
@@ -80,11 +85,79 @@ func TestFileArchiveTTYIndexFailureIsRetried(t *testing.T) {
 	if err := st.WithTx(func(tx *sql.Tx) error { _, err := tx.Exec("DROP TRIGGER stop_tty"); return err }); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := r.Run(context.Background()); err != nil {
+	if err := r.RepairTTYIndex(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if sid, err := st.SessionIDForCowrieTTYShasum(name); err != nil || sid != "inert-session" {
 		t.Fatalf("failed backfill never retried: %q %v", sid, err)
+	}
+	if err := os.Remove(cfg.Cowrie.JSONLog); err != nil {
+		t.Fatal(err)
+	}
+	// A restarted capture runner cannot read the repaired log again.
+	if err := os.Symlink("gone", cfg.Cowrie.JSONLog); err != nil {
+		t.Fatal(err)
+	}
+	if err := NewRunner(st, cfg).RepairTTYIndex(t.Context()); err != nil {
+		t.Fatalf("completed repair replayed: %v", err)
+	}
+}
+
+func TestHistoricalTTYRepairLinksArchiveWithoutReplacingLiveBinding(t *testing.T) {
+	st, r := newGatedRunner(t)
+	path := filepath.Join(r.cfg.DataDir, "cowrie.json")
+	r.cfg.Cowrie.JSONLog = path
+	now := time.Now().UTC()
+	sha := strings.Repeat("7", 64)
+	if err := st.RecordCowrieTTYBinding(sha, "live-session", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordArtifactObservation(store.Artifact{TS: now, URL: "cowrie-tty:" + sha, Origin: "cowrie_tty", SHA256: sha, Status: "fetched"}); err != nil {
+		t.Fatal(err)
+	}
+	line := fmt.Sprintf(`{"eventid":"cowrie.log.closed","session":"older-session","shasum":%q,"timestamp":%q}`+"\n", sha, now.Add(-time.Hour).Format(time.RFC3339))
+	if err := os.WriteFile(path, []byte(line), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.RepairTTYIndex(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	exists, session, err := st.ArtifactCaptureRecord("cowrie-tty:" + sha)
+	if err != nil || !exists || session != "live-session" {
+		t.Fatalf("archive association=%q, found=%t, err=%v", session, exists, err)
+	}
+}
+
+func BenchmarkStartupTTYRepair(b *testing.B) {
+	st, r := newGatedRunner(b)
+	dir := r.cfg.DataDir
+	const name = "cowrie.json"
+	data := strings.Repeat(`{"eventid":"cowrie.login.failed","session":"inert","text":"`+strings.Repeat("x", 450)+`"}`+"\n", 8192)
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+		b.Fatal(err)
+	}
+	root, err := safefile.OpenRoot(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer root.Close()
+	for _, repair := range []bool{true, false} {
+		label := "seed_only"
+		if repair {
+			label = "seed_plus_historical_scan"
+		}
+		b.Run(label, func(b *testing.B) {
+			for b.Loop() {
+				if repair {
+					if err := indexTTYBindingsFromRoot(b.Context(), st, root, name); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if _, err := r.Run(b.Context()); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

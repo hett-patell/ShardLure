@@ -482,7 +482,7 @@ func TestIngestFileAppendKeepsShortFileSignatureStable(t *testing.T) {
 	if _, err := IngestFileAppend(st, path, nil); err != nil {
 		t.Fatalf("first append: %v", err)
 	}
-	firstState, ok, err := st.GetIngestState(models.SourceCowrie, path)
+	firstState, ok, err := st.GetIngestState(t.Context(), models.SourceCowrie, path)
 	if err != nil || !ok {
 		t.Fatalf("load first ingest state: found=%v err=%v", ok, err)
 	}
@@ -491,7 +491,7 @@ func TestIngestFileAppendKeepsShortFileSignatureStable(t *testing.T) {
 	if _, err := IngestFileAppend(st, path, nil); err != nil {
 		t.Fatalf("second append: %v", err)
 	}
-	secondState, ok, err := st.GetIngestState(models.SourceCowrie, path)
+	secondState, ok, err := st.GetIngestState(t.Context(), models.SourceCowrie, path)
 	if err != nil || !ok {
 		t.Fatalf("load second ingest state: found=%v err=%v", ok, err)
 	}
@@ -544,7 +544,7 @@ func TestIngestFileAppendDetectsCopytruncate(t *testing.T) {
 	if _, err := IngestFileAppend(st, path, nil); err != nil {
 		t.Fatalf("gen1 append: %v", err)
 	}
-	prev, ok, err := st.GetIngestState(models.SourceCowrie, path)
+	prev, ok, err := st.GetIngestState(t.Context(), models.SourceCowrie, path)
 	if err != nil || !ok {
 		t.Fatalf("load gen1 ingest state: found=%v err=%v", ok, err)
 	}

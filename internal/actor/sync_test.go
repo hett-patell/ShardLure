@@ -39,7 +39,7 @@ func TestSyncJournalEventIncremental(t *testing.T) {
 			ActorID:  JournalActorID(ip),
 			Raw:      "{}",
 		}
-		if _, err := SyncJournalEvent(st, e, admin); err != nil {
+		if _, err := SyncJournalEvent(t.Context(), st, e, admin, nil); err != nil {
 			t.Fatalf("sync %d: %v", i, err)
 		}
 	}
@@ -64,7 +64,7 @@ func TestSyncJournalEventNilIsNoop(t *testing.T) {
 	resetLiveCollectorForTest()
 	defer resetLiveCollectorForTest()
 
-	inserted, err := SyncJournalEvent(nil, nil, AdminSet(nil))
+	inserted, err := SyncJournalEvent(t.Context(), nil, nil, AdminSet(nil), nil)
 	if err != nil {
 		t.Fatalf("nil sync: %v", err)
 	}
@@ -94,7 +94,7 @@ func TestSyncJournalEventEmptyIPPersistsWithoutActor(t *testing.T) {
 		Raw:      "journal event without a source IP",
 	}
 
-	inserted, err := SyncJournalEvent(st, e, AdminSet(nil))
+	inserted, err := SyncJournalEvent(t.Context(), st, e, AdminSet(nil), nil)
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -147,7 +147,7 @@ func TestSyncJournalEventDuplicateDoesNotAdvanceCollector(t *testing.T) {
 	distinct := *e
 	distinct.Raw += " [distinct]"
 
-	inserted, err := SyncJournalEvent(st, e, AdminSet(nil))
+	inserted, err := SyncJournalEvent(t.Context(), st, e, AdminSet(nil), nil)
 	if err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
@@ -159,7 +159,7 @@ func TestSyncJournalEventDuplicateDoesNotAdvanceCollector(t *testing.T) {
 	}
 
 	replayID := replay.ID
-	inserted, err = SyncJournalEvent(st, &replay, AdminSet(nil))
+	inserted, err = SyncJournalEvent(t.Context(), st, &replay, AdminSet(nil), nil)
 	if err != nil {
 		t.Fatalf("replay sync: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestSyncJournalEventDuplicateDoesNotAdvanceCollector(t *testing.T) {
 		t.Fatalf("replay ID = %d, want unchanged %d", replay.ID, replayID)
 	}
 
-	inserted, err = SyncJournalEvent(st, &distinct, AdminSet(nil))
+	inserted, err = SyncJournalEvent(t.Context(), st, &distinct, AdminSet(nil), nil)
 	if err != nil {
 		t.Fatalf("distinct sync: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestSyncJournalEventErrorDoesNotAdvanceCollector(t *testing.T) {
 	third := *first
 	third.TS = first.TS.Add(2 * time.Second)
 	third.Raw = "third distinct journal event"
-	inserted, err := SyncJournalEvent(st, first, admin)
+	inserted, err := SyncJournalEvent(t.Context(), st, first, admin, nil)
 	if err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
@@ -250,7 +250,7 @@ func TestSyncJournalEventErrorDoesNotAdvanceCollector(t *testing.T) {
 	}
 
 	secondID := second.ID
-	inserted, err = SyncJournalEvent(st, &second, admin)
+	inserted, err = SyncJournalEvent(t.Context(), st, &second, admin, nil)
 	if err == nil {
 		t.Fatal("sync against closed store returned nil error")
 	}
@@ -265,7 +265,7 @@ func TestSyncJournalEventErrorDoesNotAdvanceCollector(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen store: %v", err)
 	}
-	inserted, err = SyncJournalEvent(st, &third, admin)
+	inserted, err = SyncJournalEvent(t.Context(), st, &third, admin, nil)
 	if err != nil {
 		t.Fatalf("third sync: %v", err)
 	}
@@ -325,7 +325,7 @@ func TestSyncJournalEventConcurrentRejectedWriteDoesNotLeak(t *testing.T) {
 	distinct := *seed
 	distinct.TS = seed.TS.Add(time.Second)
 	distinct.Raw = "distinct journal event"
-	inserted, err := SyncJournalEvent(st, seed, admin)
+	inserted, err := SyncJournalEvent(t.Context(), st, seed, admin, nil)
 	if err != nil {
 		t.Fatalf("seed sync: %v", err)
 	}
@@ -365,7 +365,7 @@ func TestSyncJournalEventConcurrentRejectedWriteDoesNotLeak(t *testing.T) {
 	}
 	duplicateDone := make(chan syncResult, 1)
 	go func() {
-		got, syncErr := SyncJournalEvent(st, &duplicate, admin)
+		got, syncErr := SyncJournalEvent(t.Context(), st, &duplicate, admin, nil)
 		duplicateDone <- syncResult{inserted: got, err: syncErr}
 	}()
 	if !waitForLiveJournalCount(c, ip, 2, 2*time.Second) {
@@ -376,7 +376,7 @@ func TestSyncJournalEventConcurrentRejectedWriteDoesNotLeak(t *testing.T) {
 	distinctDone := make(chan syncResult, 1)
 	go func() {
 		close(distinctStarted)
-		got, syncErr := SyncJournalEvent(st, &distinct, admin)
+		got, syncErr := SyncJournalEvent(t.Context(), st, &distinct, admin, nil)
 		distinctDone <- syncResult{inserted: got, err: syncErr}
 	}()
 	<-distinctStarted
@@ -506,7 +506,7 @@ func TestSyncJournalEventSkipsAdmin(t *testing.T) {
 		SrcIP: "10.0.0.5", Username: "ops", ActorID: JournalActorID("10.0.0.5"),
 		Raw: "{}",
 	}
-	inserted, err := SyncJournalEvent(st, e, admin)
+	inserted, err := SyncJournalEvent(t.Context(), st, e, admin, nil)
 	if err != nil {
 		t.Fatalf("sync: %v", err)
 	}
@@ -557,13 +557,13 @@ func TestSyncJournalEventRejectsAdminMismatch(t *testing.T) {
 		SrcIP: "198.51.100.1", Username: "root", ActorID: JournalActorID("198.51.100.1"),
 		Raw: "{}",
 	}
-	if _, err := SyncJournalEvent(st, e, AdminSet([]string{"10.0.0.1"})); err != nil {
+	if _, err := SyncJournalEvent(t.Context(), st, e, AdminSet([]string{"10.0.0.1"}), nil); err != nil {
 		t.Fatalf("first sync: %v", err)
 	}
 	second := *e
 	second.Raw = `{"distinct":true}`
 	second.ActorID = "must-remain-unchanged"
-	_, err = SyncJournalEvent(st, &second, AdminSet([]string{e.SrcIP}))
+	_, err = SyncJournalEvent(t.Context(), st, &second, AdminSet([]string{e.SrcIP}), nil)
 	if err == nil {
 		t.Fatal("expected mismatch error, got nil")
 	}

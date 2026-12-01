@@ -25,10 +25,14 @@ func TestJournalAppendPreservesLifetimeBeyondRetention(t *testing.T) {
 	}
 	e := &models.Event{TS: base.Add(24 * time.Hour), Source: models.SourceJournal, Kind: models.KindFailedPass, SrcIP: a.PrimaryIP, Username: "fresh", Raw: "inert fresh journal event"}
 	for i := 0; i < 2; i++ {
-		r, err := persistJournalEvents(s, []*models.Event{e}, nil, false)
-		if err != nil {
+		page := newJournalPage(s, nil, true)
+		if err := page.add(t.Context(), e, len(e.Raw), store.IngestState{}); err != nil {
 			t.Fatal(err)
 		}
+		if err := page.flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r := page.result
 		if i == 0 && r.Events != 1 || i == 1 && r.Duplicates != 1 {
 			t.Fatalf("pass %d result=%+v", i, r)
 		}
