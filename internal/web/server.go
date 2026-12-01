@@ -1029,6 +1029,17 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/intel/payloads/vt/cached", s.guardRead(s.handleIntelPayloadsVTCached))
 	mux.HandleFunc("/api/intel/urlhaus", s.guardRead(s.handleIntelURLhaus))
 	mux.HandleFunc("/api/intel/funnel", s.guardRead(s.handleIntelFunnel))
+	mux.HandleFunc("/api/intel/research/coverage", s.guardRead(s.handleResearchCoverage))
+	mux.HandleFunc("/api/intel/research/outcomes", s.guardRead(s.handleResearchOutcomes))
+	mux.HandleFunc("/api/intel/research/archive", s.guardRead(s.handleResearchArchive))
+	mux.HandleFunc("/api/intel/research/behavior", s.guardRead(s.handleResearchBehavior))
+	mux.HandleFunc("/api/intel/research/auth", s.guardRead(s.handleResearchAuth))
+	mux.HandleFunc("/api/intel/research/verdicts", s.guardRead(s.handleResearchVerdicts))
+	mux.HandleFunc("/api/intel/research/verdict-note", s.guard(s.handleResearchVerdictNote))
+	mux.HandleFunc("/api/intel/research/keys", s.guardRead(s.handleResearchKeys))
+	mux.HandleFunc("/api/intel/research/decoys", s.guardRead(s.handleResearchDecoys))
+	mux.HandleFunc("/api/intel/research/sensor-export", s.guardRead(s.handleResearchSensorExport))
+	mux.HandleFunc("/api/intel/research/sensor-compare", s.guard(s.handleResearchSensorCompare))
 	mux.HandleFunc("/api/intel/urlhaus/submit", s.guard(s.handleURLhausSubmit))
 	mux.HandleFunc("/api/intel/threatfox", s.guardRead(s.handleIntelThreatFox))
 	mux.HandleFunc("/api/intel/threatfox/submit", s.guard(s.handleThreatFoxSubmit))
@@ -1095,6 +1106,11 @@ func (s *Server) routes() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(cobeBootJS)
+	})
+	mux.HandleFunc("/intel-research.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(intelResearchJS)
 	})
 	mux.HandleFunc("/api/ioc/list", s.guardRead(s.handleIOCList))
 	mux.HandleFunc("/api/ioc/csv", s.guardRead(s.handleIOCCSV))
@@ -1282,7 +1298,11 @@ func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 // tokenMatches is the constant-time token comparison shared by the API
 // (header-only) and page (header or ?token=) auth gates.
 func (s *Server) tokenMatches(token string) bool {
-	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(token)), []byte(s.dashboardToken())) == 1
+	return matchDashboardToken(token, s.dashboardToken())
+}
+
+func matchDashboardToken(token, expected string) bool {
+	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(token)), []byte(expected)) == 1
 }
 
 // listenHostIP returns the parsed IP a listen address binds to, or nil when the
@@ -1335,17 +1355,24 @@ func (s *Server) refuseTokenlessProxy(w http.ResponseWriter, r *http.Request) bo
 }
 
 func (s *Server) requireDashboardAuth(w http.ResponseWriter, r *http.Request) bool {
-	if s.dashboardToken() == "" {
+	expected := s.dashboardToken()
+	if expected == "" {
 		return !s.refuseTokenlessProxy(w, r)
 	}
+	return s.requireDashboardToken(w, r, expected)
+}
+
+// requireDashboardToken checks a nonempty token snapshot so a concurrent
+// rotation or removal cannot turn a mandatory token check into open mode.
+func (s *Server) requireDashboardToken(w http.ResponseWriter, r *http.Request, expected string) bool {
 	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	if strings.TrimSpace(token) == "" {
 		token = r.Header.Get("X-ShardLure-Token")
 	}
-	if s.tokenMatches(token) {
+	if matchDashboardToken(token, expected) {
 		return true
 	}
-	if ck, err := r.Cookie("shardlure_session"); err == nil && s.tokenMatches(ck.Value) {
+	if ck, err := r.Cookie("shardlure_session"); err == nil && matchDashboardToken(ck.Value, expected) {
 		if r.Header.Get("Sec-Fetch-Site") == "cross-site" ||
 			(r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !s.sameOriginRequest(r)) {
 			http.Error(w, "same-origin request required", http.StatusForbidden)

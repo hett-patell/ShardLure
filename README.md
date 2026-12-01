@@ -73,6 +73,12 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 - **VirusTotal payload verdicts:** check captured payload hashes against VirusTotal without ever uploading a file — only the sha256 leaves the host. The payload library shows a `virustotal` column: cached verdicts render as an engine ratio, hashes VT has never seen render as **novel** (a genuinely interesting signal for a honeypot), and everything else gets an opt-in `check` button. The list view never spends quota; the free tier allows ~4 lookups/minute, so live lookups are always deliberate.
 - **Campaigns and scripts:** sessions that planted the same SSH key, delivered the same payload or ran the same distinctive script are linked into campaigns, each link showing its evidence. Links are made between sessions, not whole actors, because one HASSH fingerprint can cover several unrelated tools. Bot command scripts are fingerprinted after normalising the parts bots randomise, and near-identical variants are grouped for display. Names and notes you set are kept, and operator edits override automatic grouping.
 
+## Intel research
+
+Open **Intel → Research** for collector coverage, same-session outcomes and archives, script changes, failed-authentication waves, SSH key roles, synthetic decoy observations, and owned-sensor comparisons. The payload inspector shows timestamped, cached provider evidence. These views do not block traffic, change campaigns, or submit reports.
+
+See the [Research and Measurement wiki](https://github.com/hett-patell/ShardLure/wiki/Research-and-Measurement) for setup, required dashboard tokens, optional Cowrie instrumentation, and measurement limits.
+
 ## Setup Guide
 
 A complete walkthrough for standing up ShardLure on a fresh Ubuntu/Debian VPS
@@ -103,7 +109,7 @@ are exact-text edits to that commit's source, so `apply-stealth.sh` and
 | v1.x | not pinned (Cowrie's `main` at install time) | — |
 | v2.0.0 – v2.10.1 | v3.0.8 | `65ded95b2d2b6555be8e4eb95315036a4db361f9` |
 | v2.11.0 – v2.13.0 | v3.1.1 | `c17c9b73d6af0972334ea1e90b20d974cb24eeca` |
-| v3.0.0 – v3.0.1 | v3.1.8 | `183a3b1bc361bb941e1d54874922399baac42af0` |
+| v3.0.0 – v3.1.0 | v3.1.8 | `183a3b1bc361bb941e1d54874922399baac42af0` |
 
 Upgrading ShardLure across a row of this table moves Cowrie too. The installers
 do not move an existing box: they refuse a running host (and any host installed

@@ -141,6 +141,20 @@
   .scroll { max-height: 420px; overflow: auto; }
   .scroll.tall { max-height: 520px; }
   :is(.scroll, .table-scroll) th { position: sticky; top: 0; z-index: var(--z-sticky); background: var(--glass); }
+  .research-detail + .research-detail { margin-top: 12px; }
+  .research-detail summary { cursor: pointer; font: 600 var(--fs-md)/1.4 var(--sans); }
+  .research-detail [role="status"], .research-detail p { margin: 8px 0; }
+  .research-note { color: var(--dim); }
+  .research-result:not(:empty) { margin-top: 8px; }
+  .research-result .scroll { margin-bottom: 12px; }
+  .research-result table { table-layout: auto; }
+  .research-result caption { color: var(--text); text-align: left; font-weight: 600; margin: 8px 0; }
+  .research-result :is(th, td) { white-space: normal; overflow-wrap: anywhere; text-overflow: clip; vertical-align: top; }
+  .research-result .row-open { color: var(--text); text-decoration: underline; }
+  .research-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin: 8px 0; }
+  .research-form label { display: grid; gap: 4px; min-width: 0; }
+  .research-form input { min-width: 0; max-width: 100%; }
+  .research-inspector { margin-block: 12px; }
   td.ip, td.url { color: var(--text); }
   td.cmd { white-space: normal; word-break: break-all; line-height: 1.4; }
   td.loc { font-family: var(--sans); color: var(--dim); }
@@ -855,6 +869,7 @@
     <span class="tab active" id="tab-overview" data-view="overview" role="tab" tabindex="0" aria-selected="true" aria-controls="view-overview">Overview</span>
     <span class="tab blue" id="tab-blue" data-view="blue" role="tab" tabindex="0" aria-selected="false" aria-controls="view-blue">Blue team</span>
     <span class="tab red" id="tab-red" data-view="red" role="tab" tabindex="0" aria-selected="false" aria-controls="view-red">Red team</span>
+    <span class="tab" id="tab-research" data-view="research" role="tab" tabindex="0" aria-selected="false" aria-controls="view-research">Research</span>
     <span class="tab" id="tab-settings" data-view="settings" role="tab" tabindex="0" aria-selected="false" aria-controls="view-settings">Settings</span>
   </div>
 
@@ -1492,6 +1507,67 @@
     </section>
   </section><!-- /view-red -->
 
+  <!-- ============ RESEARCH TAB ============ -->
+  <section class="view" id="view-research" role="tabpanel" aria-labelledby="tab-research">
+    <p class="view-intro">Inspect what this sensor actually observed and where it has no evidence. Research views do not change campaigns, block traffic or submit reports. Windowed studies use at most seven days.</p>
+    <section class="intel-section" aria-labelledby="research-measurement">
+      <h2 id="research-measurement">Measurement</h2>
+      <details class="panel research-detail" data-research-view="coverage">
+        <summary>Collection coverage and configuration</summary>
+        <p class="research-note">Quiet collection, confirmed collection failures and unobserved time are different.</p>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+      <details class="panel research-detail" id="research-sensors">
+        <summary>Compare owned sensors</summary>
+        <p class="research-note">Compare matching, healthy UTC hours using aggregate snapshots. The selected file is sent only to this dashboard and is not retained. A dashboard token is required.</p>
+        <button class="cm-btn" id="research-sensor-export" type="button">Download this sensor’s snapshot</button>
+        <span class="research-note" id="research-sensor-export-status" role="status"></span>
+        <form class="research-form" id="research-sensor-form">
+          <label for="research-sensor-file">Snapshot from another owned sensor
+            <input id="research-sensor-file" type="file" accept=".json,application/json" required>
+          </label>
+          <button class="cm-btn" type="submit">Compare snapshots</button>
+        </form>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+    </section>
+    <section class="intel-section" aria-labelledby="research-behaviors">
+      <h2 id="research-behaviors">Observed behavior</h2>
+      <details class="panel research-detail" data-research-view="outcomes">
+        <summary>Same-session outcomes and archives</summary>
+        <p class="research-note">Follow an eligible Cowrie session to its retained transfer events and archive job outcomes.</p>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+      <details class="panel research-detail" data-research-view="behavior">
+        <summary>What changed in script activity?</summary>
+        <p class="research-note">Compare settled behavior against retained observation windows. A repeated script does not prove a shared operator.</p>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+      <details class="panel research-detail" data-research-view="auth">
+        <summary>Distributed authentication waves</summary>
+        <p class="research-note">Review coincident failed-authentication patterns without exposing credential strings or acting on sources.</p>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+      <details class="panel research-detail" data-research-view="keys">
+        <summary>SSH key roles</summary>
+        <p class="research-note">Distinguish a decoy mention, a logged host acceptance and an operator inventory match. A dashboard token is required.</p>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+      <details class="panel research-detail" data-research-view="decoys">
+        <summary>Synthetic decoy file interactions</summary>
+        <p class="research-note">Only explicit sensor evidence can confirm an emulated read. Command text alone does not establish a read or transfer.</p>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+    </section>
+  </section><!-- /view-research -->
+
   <!-- ============ SETTINGS TAB ============ -->
   <section class="view" id="view-settings" role="tabpanel" aria-labelledby="tab-settings">
     <p class="view-intro">API keys and runtime settings. They are saved to the honeypot's local database and apply on the next request, without a restart.</p>
@@ -1649,6 +1725,7 @@
   </div>
 </dialog>
 
+<script src="/intel-research.js"></script>
 <script>
 // ── Dashboard auth token forwarding ──────────────────────────────────────
 // When SHARDLURE_DASH_TOKEN is set, the server requires the token on every
@@ -1809,9 +1886,9 @@ function withToken(url) {
 // header is sent, then triggers a client-side download of the response Blob.
 // Native <a href download> can't set a header, so a query-string token would
 // just 401 when DASH_TOKEN is set; this keeps the token out of the URL/logs.
-function downloadWithAuth(url, filename) {
-  fetch(url).then(function (r) {
-    if (!r.ok) throw new Error('HTTP ' + r.status);
+function downloadWithAuth(url, filename, onError) {
+  fetch(url).then(async function (r) {
+    if (!r.ok) throw new Error(onError ? ((await r.text()).trim().slice(0, 240) || 'HTTP ' + r.status) : 'HTTP ' + r.status);
     return r.blob();
   }).then(function (blob) {
     var href = URL.createObjectURL(blob);
@@ -1823,6 +1900,7 @@ function downloadWithAuth(url, filename) {
     a.remove();
     setTimeout(function () { URL.revokeObjectURL(href); }, 1000);
   }).catch(function (e) {
+    if (onError) return onError(e);
     console.error('download failed:', e);
     alert('Download failed: ' + e.message);
   });
@@ -2301,7 +2379,7 @@ function setActiveView(name) {
 
 function readTabFromHash() {
   const m = /tab=([a-z]+)/.exec(location.hash || '');
-  return (m && ['overview','blue','red','settings'].indexOf(m[1]) >= 0) ? m[1] : 'overview';
+  return (m && ['overview','blue','red','research','settings'].indexOf(m[1]) >= 0) ? m[1] : 'overview';
 }
 
 document.querySelectorAll('.tab').forEach(function(t) {
@@ -3261,6 +3339,7 @@ function renderSessionDetail(d) {
       '</details>';
   }
   document.getElementById('sm-body').innerHTML = html;
+  if (d.id) ResearchIntel.attach(document.getElementById('sm-body'), 'Transfer and archive evidence', 'archive', {id: d.id});
 }
 
 async function openSession(sid) {
@@ -4693,9 +4772,8 @@ function vtCellHTML(sha) {
       'title="Look this hash up on VirusTotal (spends one of ~4 lookups/minute)">check</button>';
   }
   if (!v.found) {
-    // Genuinely interesting for a honeypot: nobody has ever submitted this.
     return '<a href="' + safeUrl(v.permalink || '#') + '" target="_blank" rel="noopener" class="vt-unknown" ' +
-      'style="text-decoration:none" onclick="event.stopPropagation()" title="VirusTotal has never seen this hash \u2014 possibly a novel sample">novel</a>';
+      'style="text-decoration:none" onclick="event.stopPropagation()" title="VirusTotal did not return a report for this hash at the recorded lookup">Not found in VirusTotal</a>';
   }
   var label = v.threatLabel ? ' \u00b7 ' + v.threatLabel : '';
   var title = v.malicious + '/' + v.totalEngines + ' engines flagged malicious' + label +
@@ -5004,6 +5082,7 @@ function renderPayloadDetail(d) {
   }
   var bzBtn = bzInner ? '<div class="pm-share">'+bzInner+'</div>' : '';
   document.getElementById('pm-body').innerHTML = mismatchBlock + grid + errBlock + stringsBlock + hexBlock + bzBtn;
+  if (d.sha256) ResearchIntel.attach(document.getElementById('pm-body'), 'Timestamped verdict evidence', 'verdicts', {sha: d.sha256});
 }
 
 function closePayload() { var m = document.getElementById('payload-modal'); if (m.open) m.close(); }

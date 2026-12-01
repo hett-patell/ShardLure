@@ -62,6 +62,11 @@ type cowrieLine struct {
 	// as session-keyed bindings and joined onto the sessions view at read time.
 	DurationMs any    `json:"duration_ms"`
 	Arch       string `json:"arch"`
+	// Optional ShardLure decoy instrumentation. These exact typed fields feed a
+	// dedicated side table; they are never mapped to a models.EventKind, so a
+	// decoy read cannot pollute commands, downloads, shares, or actor flags.
+	DecoyAsset string `json:"decoy_asset"`
+	DecoyMode  string `json:"decoy_mode"`
 }
 
 // IngestFile is the full-replace ingest: it parses the whole file and replaces
@@ -316,6 +321,14 @@ func persistBindings(st *store.Store, bindings sideBindings) error {
 			TTYSHA:    b.SHA,
 			TTYTS:     b.TS,
 		})
+	}
+	// Decoy evidence is a separate typed table, not a session binding. Its
+	// primary key dedups a re-read line, and a failure must leave the input
+	// offset unchanged so the next tick retries.
+	if len(bindings.decoys) > 0 {
+		if _, err := st.RecordDecoyObservations(context.Background(), bindings.decoys); err != nil {
+			return err
+		}
 	}
 	return st.RecordSessionBindings(batch)
 }
@@ -573,6 +586,9 @@ type sideBindings struct {
 	hassh    map[string]string // session id -> hassh
 	duration map[string]int64  // session id -> duration_ms (cowrie.session.closed)
 	arch     map[string]string // session id -> client arch (cowrie.session.params)
+	// Optional decoy-file evidence. This is a side channel by construction:
+	// no decoy line becomes a models.Event or reaches actor aggregation.
+	decoys []store.DecoyObservation
 }
 
 func (b *sideBindings) addHASSH(sessionID, hassh string) {
@@ -718,7 +734,7 @@ func parseReader(r io.Reader, processFinalPartial bool) ([]*models.Event, int, i
 					if rec, ok := decodeCowrieLine(line, &bindings); ok {
 						if e, ok := toEvent(rec, line); ok {
 							out = append(out, e)
-						} else {
+						} else if rec.EventID != decoyFileEventID {
 							skipped++
 						}
 					} else {
@@ -747,7 +763,7 @@ func parseReader(r io.Reader, processFinalPartial bool) ([]*models.Event, int, i
 			if rec, ok := decodeCowrieLine(line, &bindings); ok {
 				if e, ok := toEvent(rec, line); ok {
 					out = append(out, e)
-				} else {
+				} else if rec.EventID != decoyFileEventID {
 					skipped++
 				}
 			} else {
@@ -768,6 +784,8 @@ func parseReader(r io.Reader, processFinalPartial bool) ([]*models.Event, int, i
 //   - cowrie.log.closed:  ttylog sha -> session
 //   - cowrie.client.kex:  session -> HASSH (the ONLY event carrying hassh;
 //     the fingerprint is stamped onto the session's real events downstream)
+//   - cowrie.shardlure.decoy_file: exact typed decoy-file evidence, stored in
+//     its own table and never mapped to an EventKind
 //
 // Returns ok=false on malformed JSON.
 func decodeCowrieLine(line string, bindings *sideBindings) (cowrieLine, bool) {
@@ -794,6 +812,11 @@ func decodeCowrieLine(line string, bindings *sideBindings) (cowrieLine, bool) {
 	}
 	if rec.EventID == "cowrie.session.params" && rec.Session != "" {
 		bindings.addArch(rec.Session, strings.TrimSpace(rec.Arch))
+	}
+	if rec.EventID == decoyFileEventID {
+		if obs, ok := decoyObservationFromLine(rec); ok {
+			bindings.decoys = append(bindings.decoys, obs)
+		}
 	}
 	return rec, true
 }
