@@ -17,6 +17,9 @@ var cobeGlobeJS []byte
 //go:embed cobe-boot.js
 var cobeBootJS []byte
 
+//go:embed intel-research.js
+var intelResearchJS []byte
+
 //go:embed vendor/vis-network.min.js
 var visNetworkJS []byte
 

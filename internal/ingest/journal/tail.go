@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
-	"strings"
 	"sync/atomic"
 	"time"
 
@@ -79,9 +78,6 @@ func consumeTail(st *store.Store, r io.Reader, admin *netmatch.Set) error {
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := sc.Text()
-		if !strings.Contains(line, "sshd[") {
-			continue
-		}
 		e, ok := ParseLine(line)
 		if !ok {
 			continue

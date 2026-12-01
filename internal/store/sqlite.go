@@ -54,18 +54,27 @@ type Store struct {
 	onceThreatFox    sync.Once
 	oncePayloadIntel sync.Once
 	onceFileCapture  sync.Once
+	// research_coverage is a small optional operational series, created on the
+	// first recorder write rather than by a migration rung: an unchanged
+	// deployment never pays DDL on Open, and old snapshots stay valid.
+	onceResearchCoverage sync.Once
+	// Decoy evidence is an optional side channel installed only with the
+	// explicit Cowrie instrumentation; create its table on first use too.
+	onceDecoy sync.Once
 	// errs from the once-bodies, so a failed creation still surfaces.
-	errArtifacts    error
-	errEnrich       error
-	errBazaar       error
-	errTTY          error
-	errSessHASSH    error
-	errSessMeta     error
-	errAbuseReport  error
-	errURLhaus      error
-	errThreatFox    error
-	errPayloadIntel error
-	errFileCapture  error
+	errArtifacts        error
+	errEnrich           error
+	errBazaar           error
+	errTTY              error
+	errSessHASSH        error
+	errSessMeta         error
+	errAbuseReport      error
+	errURLhaus          error
+	errThreatFox        error
+	errPayloadIntel     error
+	errFileCapture      error
+	errResearchCoverage error
+	errDecoy            error
 
 	// getCampaignAfterSummary, when set (tests only, on the test's own
 	// Store), runs between GetCampaign's summary read and its member reads,
@@ -1464,7 +1473,8 @@ func (s *Store) LatestEventTime() (time.Time, error) {
 
 // MaintenancePurge deletes rows older than retentionDays from the
 // unbounded-growth tables: events, artifacts, ip_enrichment,
-// cowrie_tty_index, cowrie_session_hassh, and cowrie_session_meta.
+// cowrie_tty_index, cowrie_session_hassh, cowrie_session_meta, and the
+// optional decoy_file_observations side channel when it exists.
 // Actor identity tables (actors, actor_ips,
 // actor_users) are not pruned — their upper bound is the distinct
 // attacker set, not time. Runs as a single quick transaction so a
@@ -1475,7 +1485,9 @@ func (s *Store) LatestEventTime() (time.Time, error) {
 // so a brand-new install would fail this purge with "no such
 // table" until the first artifact/enrichment/cowrie download
 // happens. Pre-create them here so the very first purge call
-// against a fresh DB is a clean no-op rather than an error.
+// against a fresh DB is a clean no-op rather than an error. The optional
+// decoy table is the exception: it is probed, not created, so a deployment
+// without the opt-in Cowrie instrumentation never gains it from maintenance.
 func (s *Store) MaintenancePurge(retentionDays int) error {
 	return s.MaintenancePurgeContext(context.Background(), retentionDays)
 }
@@ -1542,6 +1554,16 @@ func (s *Store) MaintenancePurgeContext(ctx context.Context, retentionDays int) 
 		{"cowrie_session_hassh", "observed_at"},
 		{"cowrie_session_meta", "observed_at"},
 		{"payload_intel", "fetched_at"},
+	}
+	// Optional decoy evidence ages out with the same configured retention as
+	// the other observation tables. Probe, don't create: without the opt-in
+	// instrumentation there is no table, and a maintenance pass must not add
+	// one. `ts` is canonical RFC3339 text, so the bounded purge below validates
+	// and deletes expired rows exactly.
+	if exists, err := s.decoyTableExists(); err != nil {
+		return err
+	} else if exists {
+		cacheTargets = append(cacheTargets, struct{ table, column string }{"decoy_file_observations", "ts"})
 	}
 	// Malformed cache times stop retention before anything is mutated (fail
 	// closed), checked by SQLite itself outside the writer lock rather than by
@@ -1796,7 +1818,8 @@ func validTextTimeTarget(table, column string) error {
 	valid := (table == "ip_enrichment" && column == "fetched_at") ||
 		(table == "cowrie_tty_index" && column == "ts") ||
 		((table == "cowrie_session_hassh" || table == "cowrie_session_meta") && column == "observed_at") ||
-		(table == "payload_intel" && column == "fetched_at")
+		(table == "payload_intel" && column == "fetched_at") ||
+		(table == "decoy_file_observations" && column == "ts")
 	if !valid {
 		return fmt.Errorf("unsupported retention timestamp %s.%s", table, column)
 	}
@@ -1886,7 +1909,7 @@ func (s *Store) purgeTextTimeRows(ctx context.Context, table, column string, cut
 
 func deleteRowsByRowID(tx *sql.Tx, table string, ids []int64) error {
 	switch table {
-	case "ip_enrichment", "cowrie_tty_index", "cowrie_session_hassh", "cowrie_session_meta", "payload_intel":
+	case "ip_enrichment", "cowrie_tty_index", "cowrie_session_hassh", "cowrie_session_meta", "payload_intel", "decoy_file_observations":
 	default:
 		return fmt.Errorf("unsupported rowid purge table %q", table)
 	}

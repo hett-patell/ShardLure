@@ -67,6 +67,9 @@ var snapshotTables = [...]struct {
 	// scriptVersionCarrySchema), so a v25 database may legitimately lack it.
 	{"script_version_carry", 26},
 	{"refetch_schedule", 27},
+	// These feature-owned ledgers are optional even on the current schema.
+	{"research_coverage", 27}, {"decoy_file_observations", 27},
+	{"payload_intel_history", 27}, {"payload_intel_claims", 27},
 }
 
 const latestSnapshotSchema = 27
