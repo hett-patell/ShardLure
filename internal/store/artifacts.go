@@ -189,6 +189,37 @@ func (s *Store) ArtifactCaptureRecord(url string) (exists bool, session string, 
 	return err == nil, session, err
 }
 
+// CaptureSourceTimes reads one reconciliation page. A missing or unparseable
+// timestamp cannot skip the authoritative publication/repair path.
+func (s *Store) CaptureSourceTimes(ctx context.Context, keys []string) (map[string]time.Time, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if err := s.ensureArtifactsTable(); err != nil {
+		return nil, err
+	}
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = key
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT url, ts FROM artifacts WHERE fetch_epoch=0 AND url IN (?`+strings.Repeat(",?", len(keys)-1)+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	times := make(map[string]time.Time, len(keys))
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
+			return nil, err
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			times[key] = ts
+		}
+	}
+	return times, rows.Err()
+}
+
 func artifactTimes(a Artifact) (ts, first, seen string, attempted, fetched any) {
 	if a.TS.IsZero() {
 		a.TS = time.Now()
@@ -764,6 +795,49 @@ ON CONFLICT(sha256) DO UPDATE SET
   ts=excluded.ts`,
 		sha, sessionID, ts.UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+type CowrieTTYBinding struct {
+	SHA256, SessionID string
+	TS                time.Time
+}
+
+// RepairCowrieTTYBindings backfills missing links without overwriting a
+// mapping from live ingest. Update already archived rows too: their Cowrie
+// source files may have expired before historical metadata is repaired.
+func (s *Store) RepairCowrieTTYBindings(ctx context.Context, batch []CowrieTTYBinding) error {
+	if len(batch) == 0 {
+		return nil
+	}
+	if err := s.ensureCowrieTTYIndex(); err != nil {
+		return err
+	}
+	if err := s.ensureArtifactsTable(); err != nil {
+		return err
+	}
+	return s.WithCaptureFileAccess(ctx, func() error {
+		return s.WithTxContext(ctx, func(tx *sql.Tx) error {
+			for _, b := range batch {
+				sha := strings.ToLower(strings.TrimSpace(b.SHA256))
+				session := strings.TrimSpace(b.SessionID)
+				if sha == "" || session == "" {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx, `
+INSERT INTO cowrie_tty_index (sha256, session_id, ts) VALUES (?, ?, ?)
+ON CONFLICT (sha256) DO NOTHING`, sha, session, b.TS.UTC().Format(time.RFC3339Nano)); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `
+UPDATE artifacts
+SET session_id=(SELECT session_id FROM cowrie_tty_index WHERE sha256=?)
+WHERE url=? AND fetch_epoch=0 AND origin='cowrie_tty' AND COALESCE(session_id,'')=''`, sha, "cowrie-tty:"+sha); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	})
 }
 
 // SessionIDForCowrieTTYShasum returns the session id that owns the

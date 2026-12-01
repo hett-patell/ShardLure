@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/networkshard/shardlure/internal/safefile"
 	"github.com/networkshard/shardlure/internal/store"
@@ -18,32 +20,82 @@ import (
 // space returns picks them up.
 var errSpacePaused = errors.New("capture paused: evidence free space below floor")
 
-func (r *Runner) syncCowrieDownloads() (int, error) {
-	return r.syncCowrieSources(context.Background(), false)
+// ReadNames keeps a real directory position; starting over at each page
+// would starve the end of large directories. Restarting the process replays
+// safely from the beginning because only SQLite decides what was archived.
+const sourcePageSize = 64
+const sourceReconcileGap = 5 * time.Minute
+
+type sourceScan struct {
+	root   *safefile.Root
+	next   time.Time
+	failed bool
 }
-func (r *Runner) syncCowrieTTY() (int, error) { return r.syncCowrieSources(context.Background(), true) }
+
+func (s *sourceScan) close() {
+	if s.root != nil {
+		s.root.Close()
+		s.root = nil
+	}
+	s.failed = false
+}
+
+func (r *Runner) syncCowrieDownloads() (int, error) {
+	return r.syncCowrieSources(context.Background(), false, true)
+}
+func (r *Runner) syncCowrieTTY() (int, error) {
+	return r.syncCowrieSources(context.Background(), true, true)
+}
 
 // Directory scans keep only one bounded batch. Durable rows, not an unbounded
 // process memo, decide whether an entry has already been archived.
-func (r *Runner) syncCowrieSources(ctx context.Context, tty bool) (int, error) {
-	dir, prefix, origin, sub := r.cowrieDownloadsDir(), "cowrie-download:", "cowrie_download", "cowrie"
+func (r *Runner) syncCowrieSources(ctx context.Context, tty, full bool) (int, error) {
+	scan := &r.downloads
+	if tty {
+		scan = &r.tty
+	}
+	if !full && time.Now().Before(scan.next) {
+		return 0, nil
+	}
+	dir, prefix, origin, sub := "", "cowrie-download:", "cowrie_download", "cowrie"
 	if tty {
 		dir, prefix, origin, sub = r.cowrieTTYDir(), "cowrie-tty:", "cowrie_tty", "cowrie-tty"
+	} else {
+		dir = r.cowrieDownloadsDir()
 	}
 	source, err := safefile.OpenRoot(dir)
+	if err != nil {
+		scan.close()
+	}
 	if errors.Is(err, safefile.ErrNotExist) {
+		// A newly created source directory should be picked up on the next tick.
+		scan.next = time.Time{}
 		return 0, nil
 	}
 	if err != nil {
 		return 0, safeCaptureError(err, "capture source directory unavailable")
 	}
-	defer source.Close()
+	if scan.root != nil {
+		previous, e1 := scan.root.Info()
+		current, e2 := source.Info()
+		if full || e1 != nil || e2 != nil || !os.SameFile(previous, current) {
+			scan.close()
+		}
+	}
+	if scan.root == nil {
+		scan.root = source
+	} else {
+		source.Close()
+		source = scan.root
+	}
 	output := filepath.Join(r.fetch.EvidenceDir, sub)
 	if captureRootsOverlap(dir, output) {
+		scan.close()
 		return 0, safeCaptureError(nil, "capture roots overlap")
 	}
 	dest, err := safefile.EnsureDirectory(output)
 	if err != nil {
+		scan.close()
 		return 0, safeCaptureError(err, "capture output directory unavailable")
 	}
 	defer dest.Close()
@@ -53,12 +105,41 @@ func (r *Runner) syncCowrieSources(ctx context.Context, tty bool) (int, error) {
 		if err := ctx.Err(); err != nil {
 			return n, err
 		}
-		names, readErr := source.ReadNames(64)
+		names, readErr := source.ReadNames(sourcePageSize)
+		// Unchanged downloads need just one indexed ledger read per page.
+		// TTY reconciliation also repairs missing transcripts/session links.
+		var times map[string]time.Time
+		if !tty && len(names) != 0 {
+			keys := make([]string, 0, len(names))
+			for _, name := range names {
+				if looksLikeSHA256(name) {
+					keys = append(keys, prefix+name)
+				}
+			}
+			var err error
+			times, err = r.st.CaptureSourceTimes(ctx, keys)
+			if err != nil {
+				scan.close()
+				return n, safeCaptureError(err, "capture ledger lookup failed")
+			}
+		}
 		for _, name := range names {
 			if !looksLikeSHA256(name) {
 				continue
 			}
 			key := prefix + name
+			if ts, ok := times[key]; ok {
+				// A read-only fast path only. A change falls through to a
+				// fresh ledger check under captureMu, never a cached write.
+				f, openErr := source.OpenRegular(name)
+				if openErr == nil {
+					info, statErr := f.Stat()
+					f.Close()
+					if statErr == nil && !info.ModTime().After(ts) {
+						continue
+					}
+				}
+			}
 			err := r.st.WithCaptureFileAccess(ctx, func() error {
 				exists, session, err := r.st.ArtifactCaptureRecord(key)
 				if err != nil {
@@ -134,17 +215,29 @@ func (r *Runner) syncCowrieSources(ctx context.Context, tty bool) (int, error) {
 				return nil
 			})
 			if errors.Is(err, errSpacePaused) {
+				scan.close()
+				scan.next = time.Time{}
 				return n, firstErr
 			}
 			if err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
-		if readErr == io.EOF {
+		scan.failed = scan.failed || firstErr != nil
+		if readErr != nil && readErr != io.EOF {
+			scan.close()
+			return n, safeCaptureError(readErr, "capture directory enumeration failed")
+		}
+		if readErr == io.EOF || len(names) < sourcePageSize {
+			scan.next = time.Time{}
+			if !scan.failed {
+				scan.next = time.Now().Add(sourceReconcileGap)
+			}
+			scan.close()
 			break
 		}
-		if readErr != nil {
-			return n, safeCaptureError(readErr, "capture directory enumeration failed")
+		if !full {
+			break
 		}
 	}
 	return n, firstErr

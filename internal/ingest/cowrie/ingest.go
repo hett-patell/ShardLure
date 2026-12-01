@@ -134,7 +134,7 @@ func IngestFileAppendContext(ctx context.Context, st *store.Store, path string, 
 	}
 	inode := fileInode(fi)
 
-	prev, _, err := st.GetIngestState(models.SourceCowrie, path)
+	prev, found, err := st.GetIngestState(ctx, models.SourceCowrie, path)
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +156,9 @@ func IngestFileAppendContext(ctx context.Context, st *store.Store, path string, 
 	}
 	if prev.Inode != inode || fi.Size() < startOffset || rotatedInPlace {
 		startOffset = 0
+	}
+	if found && prev.Inode == inode && prev.HeadSig == headSig && prev.Offset == fi.Size() {
+		return &Result{}, nil // unchanged rotation; no parser or SQLite commit needed
 	}
 	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
 		return nil, err
@@ -260,7 +263,7 @@ func batchDedupCowrie(st *store.Store, candidates []*models.Event) ([]*models.Ev
 		tsList = append(tsList, t)
 	}
 	existing := make(map[store.EventIdentity]struct{}, len(tsList))
-	if err := st.IterateEventIdentitiesByTS(models.SourceCowrie, tsList, func(id store.EventIdentity) {
+	if err := st.IterateEventIdentitiesByTS(context.Background(), models.SourceCowrie, tsList, func(id store.EventIdentity) {
 		existing[id] = struct{}{}
 	}); err != nil {
 		return nil, err

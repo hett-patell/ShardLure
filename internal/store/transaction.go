@@ -204,6 +204,11 @@ func clearSourceTx(tx *sql.Tx, source models.Source) error {
 			return err
 		}
 	}
+	if source == models.SourceJournal {
+		if _, err := tx.Exec("DELETE FROM ingest_state WHERE source=?", source); err != nil {
+			return err
+		}
+	}
 	_, err := tx.Exec("DELETE FROM events WHERE source=?", source)
 	return err
 }
@@ -257,48 +262,64 @@ func (s *Store) AppendJournalEventAtomic(e *models.Event, update *JournalActorUp
 	return true, nil
 }
 
-// AppendJournalEventsAtomic appends one bounded batch without reconstructing
-// lifetime counters from retention-limited events. Replays and concurrent live
-// appends share the same transaction-local identity/counter code.
-func (s *Store) AppendJournalEventsAtomic(events []*models.Event) (count int, resultErr error) {
-	return s.AppendJournalEventsAtomicContext(context.Background(), events)
-}
-func (s *Store) AppendJournalEventsAtomicContext(ctx context.Context, events []*models.Event) (count int, resultErr error) {
+// AppendJournalPage commits a bounded journal page and its optional unit
+// checkpoint together. Even a page of ignored or duplicate rows may advance.
+func (s *Store) AppendJournalPage(ctx context.Context, events []*models.Event, position *IngestState) (count int, resultErr error) {
 	defer func() { s.observeIngest(models.SourceJournal, count, resultErr) }()
 	if len(events) > 500 {
 		return 0, errors.New("journal batch exceeds 500 events")
 	}
-	stored := make([]models.Event, len(events))
-	for i, e := range events {
-		if e == nil {
-			return 0, errors.New("store: nil journal event")
-		}
-		stored[i] = *e
-		stored[i].ID = 0
-	}
+	// Publish only committed IDs, not a second in-memory page of full events.
+	ids := make([]int64, len(events))
 	inserted := 0
 	err := s.WithTxContext(ctx, func(tx *sql.Tx) error {
-		for i := range stored {
-			e := &stored[i]
-			ok, err := appendJournalEventTx(tx, e, e.ActorID != "" && e.Kind != models.KindAccepted)
+		for i, input := range events {
+			if input == nil {
+				return errors.New("store: nil journal event")
+			}
+			e := *input
+			e.ID = 0
+			ok, err := appendJournalEventTx(tx, &e, e.ActorID != "" && e.Kind != models.KindAccepted)
 			if err != nil {
 				return err
 			}
 			if ok {
+				ids[i] = e.ID
 				inserted++
 			}
+		}
+		if position != nil {
+			_, err := tx.ExecContext(ctx, upsertIngestState, models.SourceJournal, position.Path, 0, position.Offset, position.HeadSig, time.Now().UTC().Format(time.RFC3339Nano))
+			return err
 		}
 		return nil
 	})
 	if err != nil {
 		return 0, err
 	}
-	for i := range stored {
-		if stored[i].ID != 0 {
-			events[i].ID = stored[i].ID
+	for i, id := range ids {
+		if id != 0 {
+			events[i].ID = id
 		}
 	}
 	return inserted, nil
+}
+
+// Different journalctl releases spell short-iso's numeric offset as +0530
+// or +05:30. Treat only that punctuation as equivalent; the PID, port and
+// every byte of the SSH message still distinguish same-second attempts.
+// Return the direction of the colon edit without copying the (possibly large)
+// message. SQLite evaluates the alternate only for an otherwise matching row.
+func journalZoneEdit(raw string) int {
+	if len(raw) >= 25 && raw[10] == 'T' && (raw[19] == '+' || raw[19] == '-') {
+		if raw[24] == ' ' && raw[22] != ':' {
+			return 1 // insert after the offset hour
+		}
+		if len(raw) > 25 && raw[25] == ' ' && raw[22] == ':' {
+			return -1 // remove the offset colon
+		}
+	}
+	return 0
 }
 
 func appendJournalEventTx(tx *sql.Tx, stored *models.Event, withActor bool) (bool, error) {
@@ -315,8 +336,9 @@ WHERE ts IN (?, ?)
   AND COALESCE(src_ip, '') = ?
   AND COALESCE(src_port, 0) = ?
   AND COALESCE(username, '') = ?
-  AND COALESCE(raw, '') = ?
-LIMIT 1`, CanonicalEventTime(stored.TS), stored.TS.UTC().Format(time.RFC3339Nano), stored.Source, stored.Kind, stored.SrcIP, stored.SrcPort, stored.Username, stored.Raw).Scan(&exists)
+  AND (COALESCE(raw, '') = :raw OR (:zone != 0 AND raw = substr(:raw,1,22) ||
+       CASE WHEN :zone=1 THEN ':' || substr(:raw,23) ELSE substr(:raw,24) END))
+LIMIT 1`, CanonicalEventTime(stored.TS), stored.TS.UTC().Format(time.RFC3339Nano), stored.Source, stored.Kind, stored.SrcIP, stored.SrcPort, stored.Username, sql.Named("raw", stored.Raw), sql.Named("zone", journalZoneEdit(stored.Raw))).Scan(&exists)
 	if err == nil {
 		return false, nil
 	}

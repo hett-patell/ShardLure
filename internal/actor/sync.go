@@ -137,19 +137,23 @@ func adminSetsEqual(a, b *netmatch.Set) bool {
 // Steady-state work is counter-only. Hydration uses one indexed scalar read,
 // never an attacker-sized username map. Store transactions own exact counters;
 // the resident collector is a bounded diagnostic cache, not derived evidence.
-func SyncJournalEvent(st *store.Store, e *models.Event, admin *netmatch.Set) (inserted bool, err error) {
+func SyncJournalEvent(ctx context.Context, st *store.Store, e *models.Event, admin *netmatch.Set, position *store.IngestState) (inserted bool, err error) {
 	if e == nil {
 		return false, nil
+	}
+	commit := func() (bool, error) {
+		n, err := st.AppendJournalPage(ctx, []*models.Event{e}, position)
+		return n != 0, err
 	}
 	liveCollectorMu.Lock()
 	if liveCollector != nil && !adminSetsEqual(liveCollectorAdmin, admin) {
 		liveCollectorMu.Unlock()
 		return false, fmt.Errorf("actor: SyncJournalEvent admin set changed between calls; restart process to pick up new admin IPs")
 	}
-	if e.SrcIP == "" || admin.Has(e.SrcIP) {
+	if e.SrcIP == "" || admin.Has(e.SrcIP) || e.Kind == models.KindAccepted {
 		liveCollectorMu.Unlock()
 		e.ActorID = ""
-		return st.AppendJournalEventAtomic(e, nil)
+		return commit()
 	}
 	if liveCollector == nil {
 		liveCollector = newLiveJournalCollector(admin)
@@ -165,25 +169,15 @@ func SyncJournalEvent(st *store.Store, e *models.Event, admin *netmatch.Set) (in
 	// or after eviction. Done outside c.mu to avoid holding the
 	// collector lock across the SELECTs.
 	if !c.has(e.SrcIP) {
-		stored, err := st.LoadJournalCounters(context.Background(), JournalActorID(e.SrcIP), e.SrcIP)
+		stored, err := st.LoadJournalCounters(ctx, e.ActorID, e.SrcIP)
 		if err != nil {
 			return false, fmt.Errorf("hydrate journal ip stats: %w", err)
 		}
 		c.hydrate(e.SrcIP, stored)
 	}
 
-	a, ipStat, userCount := c.addAndFinalize(e)
-	if a == nil {
-		return false, nil
-	}
-	inserted, err = st.AppendJournalEventAtomic(e, &store.JournalActorUpdate{
-		Actor:     a,
-		IPFirst:   ipStat.First,
-		IPLast:    ipStat.Last,
-		IPCount:   ipStat.Count,
-		Username:  e.Username,
-		UserCount: userCount,
-	})
+	c.record(e)
+	inserted, err = commit()
 	if err != nil || !inserted {
 		c.invalidate(e.SrcIP)
 	}
@@ -245,17 +239,13 @@ func (c *liveJournalCollector) hydrate(ip string, stored store.JournalCounters) 
 	c.evictIfNeededLocked(now)
 }
 
-// addAndFinalize records one event and returns the rebuilt Actor row, the
-// per-IP stat snapshot, and the post-update username count for the event's
-// username. It deliberately returns scalars/value types only — the previous
-// version built a full AggregatedActor per event, copying the entire per-IP
-// users map (up to maxUsers entries) and allocating a one-entry IPs map that
-// the caller immediately unpacked and discarded.
-func (c *liveJournalCollector) addAndFinalize(e *models.Event) (*models.Actor, IPStat, int) {
+// record updates only the bounded diagnostics. The database derives its own
+// counters from the committed event; no actor or username map is copied here.
+func (c *liveJournalCollector) record(e *models.Event) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.admin.Has(e.SrcIP) {
-		return nil, IPStat{}, 0
+		return
 	}
 	now := c.now()
 	ent, ok := c.byIP[e.SrcIP]
@@ -280,17 +270,6 @@ func (c *liveJournalCollector) addAndFinalize(e *models.Event) (*models.Actor, I
 	if e.TS.After(ent.stats.Last) {
 		ent.stats.Last = e.TS
 	}
-	userCount := 0
-	if e.Username != "" && e.Username != "?" {
-		// This diagnostic count is never persisted as an absolute counter.
-		if v, ok := ent.stats.Users[e.Username]; ok {
-			userCount = v
-		}
-	}
-	a := &models.Actor{ID: JournalActorID(e.SrcIP), Source: models.SourceJournal, PrimaryIP: e.SrcIP,
-		EventCount: ent.stats.Count, FirstSeen: ent.stats.First, LastSeen: ent.stats.Last}
-	ipStat := IPStat{Count: ent.stats.Count, First: ent.stats.First, Last: ent.stats.Last}
-	return a, ipStat, userCount
 }
 
 // bumpUserLocked increments the per-IP username cache, counting omitted

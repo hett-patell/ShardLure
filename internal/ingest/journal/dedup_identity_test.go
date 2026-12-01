@@ -21,18 +21,20 @@ func TestBatchDedupPreservesParallelJournalAttempts(t *testing.T) {
 	second.Raw = "port 124"
 	third := base
 	third.Raw = "port 123 repeated pid"
-	fresh, _, err := batchDedupJournal(s, []*models.Event{&base, &second, &third, &base})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(fresh) != 3 {
-		t.Fatalf("fresh=%d, want 3 distinct parallel attempts", len(fresh))
-	}
-	if err := s.AppendEventsAndUpsertActorsAgg(fresh, nil); err != nil {
-		t.Fatal(err)
-	}
-	fresh, _, err = batchDedupJournal(s, []*models.Event{&base, &second, &third})
-	if err != nil || len(fresh) != 0 {
-		t.Fatalf("replay fresh=%d error=%v", len(fresh), err)
+	for pass := range 2 {
+		page := newJournalPage(s, nil, true)
+		for _, e := range []*models.Event{&base, &second, &third, &base} {
+			row := *e
+			if err := page.add(t.Context(), &row, len(row.Raw), store.IngestState{}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := page.flush(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		r := page.result
+		if pass == 0 && (r.Events != 3 || r.Duplicates != 1 || r.Actors != 1) || pass == 1 && (r.Events != 0 || r.Duplicates != 4 || r.Actors != 0) {
+			t.Fatalf("distinct and replayed rows on pass %d: %+v", pass, r)
+		}
 	}
 }

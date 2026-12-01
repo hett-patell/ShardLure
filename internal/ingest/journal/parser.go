@@ -101,11 +101,8 @@ func ParseLine(line string) (*models.Event, bool) {
 
 	ts, err := time.Parse(time.RFC3339, m.ts)
 	if err != nil {
-		// journalctl -o short-iso emits the numeric zone WITHOUT a colon
-		// ("2026-07-02T15:04:05+0530"), which RFC3339 rejects. (The old
-		// fallback here used "-07:00" — a strict subset of RFC3339's
-		// "Z07:00" — so it could never succeed and every short-iso line
-		// with a no-colon offset was silently dropped.)
+		// Older systemd releases use a compact numeric zone (+0530);
+		// newer ones emit RFC3339's +05:30. Both describe the same instant.
 		ts, err = time.Parse("2006-01-02T15:04:05-0700", m.ts)
 		if err != nil {
 			return nil, false

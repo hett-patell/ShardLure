@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/networkshard/shardlure/internal/actor"
+	"github.com/networkshard/shardlure/internal/netmatch"
 	"github.com/networkshard/shardlure/internal/store"
 	"github.com/networkshard/shardlure/pkg/models"
 )
@@ -27,12 +28,19 @@ func IngestFile(st *store.Store, path string, adminIPs []string, replace bool) (
 	}
 	defer f.Close()
 
+	if !replace {
+		p := newJournalPage(st, adminIPs, true)
+		if err := p.readShort(context.Background(), f, nil); err != nil {
+			return nil, err
+		}
+		return &p.result, p.flush(context.Background())
+	}
 	events, skippedLines, err := parseReaderCounting(f)
 	if err != nil {
 		return nil, err
 	}
 
-	res, err := persistJournalEvents(st, events, adminIPs, replace)
+	res, err := replaceJournal(st, events, adminIPs)
 	if res != nil {
 		res.SkippedLines = skippedLines
 	}
@@ -65,7 +73,7 @@ func parseReaderCounting(r io.Reader) ([]*models.Event, int, error) {
 }
 
 func looksLikeSSHD(line string) bool {
-	for _, marker := range []string{"sshd[", "Invalid user", "Failed password", "Failed publickey", "Accepted "} {
+	for _, marker := range []string{"sshd[", "sshd-session[", "sshd-auth[", "Invalid user", "Failed password", "Failed publickey", "Accepted "} {
 		if strings.Contains(line, marker) {
 			return true
 		}
@@ -73,143 +81,176 @@ func looksLikeSSHD(line string) bool {
 	return false
 }
 
-func persistJournalEvents(st *store.Store, events []*models.Event, adminIPs []string, replace bool) (*Result, error) {
-	return persistJournalEventsContext(context.Background(), st, events, adminIPs, replace)
-}
-func persistJournalEventsContext(ctx context.Context, st *store.Store, events []*models.Event, adminIPs []string, replace bool) (*Result, error) {
-	if err := ctx.Err(); err != nil {
+// Explicit replace intentionally holds the input until parsing and the child
+// process succeed: replacing the entire source is one atomic operation.
+func replaceJournal(st *store.Store, events []*models.Event, adminIPs []string) (*Result, error) {
+	admin := actor.AdminSet(adminIPs)
+	res := &Result{}
+	stored := events[:0]
+	collector := actor.NewJournalCollector(admin)
+	for _, e := range events {
+		if prepareEvent(e, admin) {
+			stored = append(stored, e)
+			if e.ActorID != "" {
+				collector.Add(e)
+			}
+		} else {
+			res.SkippedAdmin++
+		}
+	}
+	actors := collector.Finalize()
+	if err := st.ReplaceSourceEventsAndActorsAgg(models.SourceJournal, stored, actors); err != nil {
 		return nil, err
 	}
-	admin := actor.AdminSet(adminIPs)
-	skippedAdmin := 0
-	stored := make([]*models.Event, 0, len(events))
-	attack := make([]*models.Event, 0, len(events))
-	for _, e := range events {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		if e.Kind == models.KindAccepted && admin.Has(e.SrcIP) {
-			skippedAdmin++
-			continue
-		}
-		if e.Kind == models.KindAccepted {
-			// Non-allowlisted success is stored as telemetry but does not form an attacker actor.
-			stored = append(stored, e)
-			continue
-		}
-		attack = append(attack, e)
-		stored = append(stored, e)
-	}
-	actor.AssignJournalActorIDs(attack, admin)
+	res.Events, res.Actors = len(stored), len(actors)
+	return res, nil
+}
 
-	var aggActors []*models.AggregatedActor
-	actorCount := 0
-	var duplicates int
-	if replace {
-		aggActors = actor.BuildFromJournalAggregated(attack, admin)
-		actorCount = len(aggActors)
-		if err := st.ReplaceSourceEventsAndActorsAgg(models.SourceJournal, stored, aggActors); err != nil {
-			return nil, err
+func prepareEvent(e *models.Event, admin *netmatch.Set) bool {
+	e.ActorID = ""
+	e.ID = 0 // ingestion marks only this pass's committed inserts
+	if e.Kind == models.KindAccepted {
+		return !admin.Has(e.SrcIP)
+	}
+	if e.SrcIP != "" && !admin.Has(e.SrcIP) {
+		e.ActorID = actor.JournalActorID(e.SrcIP)
+	}
+	return true
+}
+
+const journalLineLimit = 1 << 20
+const journalPageSize = 500
+
+type journalPage struct {
+	st             *store.Store
+	admin          *netmatch.Set
+	actors         map[string]struct{} // CLI result only; daemon memory is independent of history
+	result         Result
+	pending        []*models.Event
+	position       store.IngestState
+	records, bytes int
+	replayingShort bool
+}
+
+func newJournalPage(st *store.Store, adminIPs []string, countActors bool) *journalPage {
+	p := &journalPage{st: st, admin: actor.AdminSet(adminIPs)}
+	if countActors {
+		p.actors = make(map[string]struct{})
+	}
+	return p
+}
+
+func (p *journalPage) add(ctx context.Context, e *models.Event, size int, pos store.IngestState) error {
+	if p.records > 0 && p.bytes+size > journalLineLimit {
+		if err := p.flush(ctx); err != nil {
+			return err
 		}
-	} else {
-		// Batched dedup: build the set of identities already in the DB for
-		// this source in one query, then filter in memory. Previously this
-		// was an N+1 (one EventExists per candidate event).
-		freshStored, dupes, err := batchDedupJournal(st, stored)
+	}
+	if e != nil {
+		if prepareEvent(e, p.admin) {
+			p.pending = append(p.pending, e)
+		} else {
+			p.result.SkippedAdmin++
+		}
+	}
+	p.records++
+	p.bytes += size
+	p.position = pos
+	if p.records == journalPageSize || p.bytes >= journalLineLimit {
+		return p.flush(ctx)
+	}
+	return nil
+}
+
+// Native short-iso can replay an entire existing history on upgrade. Keep
+// the duplicate-only path read-only and bound memory to this input page, even
+// if the database contains many unrelated records in one of these seconds.
+func (p *journalPage) removeStored(ctx context.Context) error {
+	keys := make([]string, len(p.pending))
+	ids := make([]store.EventIdentity, len(p.pending))
+	want := make(map[store.EventIdentity]bool, len(p.pending))
+	for i, e := range p.pending {
+		keys[i] = store.CanonicalEventTime(e.TS)
+		ids[i] = store.EventIdentity{TS: keys[i], Kind: e.Kind, SrcIP: e.SrcIP, SrcPort: e.SrcPort, Username: e.Username, Raw: e.Raw}
+		want[ids[i]] = true
+	}
+	if err := p.st.IterateEventIdentitiesByTS(ctx, models.SourceJournal, keys, func(id store.EventIdentity) { delete(want, id) }); err != nil {
+		return err
+	}
+	fresh := p.pending[:0]
+	for i, id := range ids {
+		if want[id] {
+			fresh = append(fresh, p.pending[i])
+			delete(want, id)
+		}
+	}
+	p.result.Duplicates += len(p.pending) - len(fresh)
+	clear(p.pending[len(fresh):])
+	p.pending = fresh
+	return nil
+}
+
+func (p *journalPage) flush(ctx context.Context) error {
+	if p.replayingShort && len(p.pending) > 0 {
+		if err := p.removeStored(ctx); err != nil {
+			return err
+		}
+	}
+	var checkpoint *store.IngestState
+	if p.position.HeadSig != "" {
+		checkpoint = &p.position
+	}
+	if len(p.pending) > 0 || checkpoint != nil {
+		n, err := p.st.AppendJournalPage(ctx, p.pending, checkpoint)
 		if err != nil {
-			return nil, err
+			return err
 		}
-		duplicates = dupes
-		// Nothing new — skip the full actor rebuild (which streams the
-		// entire persisted journal history and rewrites every journal
-		// actor row). This is the common case on daemon restart, where
-		// the 30-day journalctl seed re-offers already-ingested lines.
-		if len(freshStored) == 0 {
-			return &Result{
-				Events:       0,
-				Actors:       0,
-				SkippedAdmin: skippedAdmin,
-				Duplicates:   duplicates,
-			}, nil
-		}
-		// Lifetime state may outlive retained events. Fold only fresh rows into
-		// durable counters, under the same post-dedup transaction as live ingest.
-		// Each writer batch is bounded; retry safely deduplicates committed pages.
-		touched := map[string]struct{}{}
-		for start := 0; start < len(freshStored); start += 500 {
-			page := freshStored[start:min(start+500, len(freshStored))]
-			n, err := st.AppendJournalEventsAtomicContext(ctx, page)
-			if err != nil {
-				return nil, err
-			}
-			duplicates += len(page) - n
-			for _, e := range page {
-				if e.ActorID != "" && e.ID != 0 {
-					touched[e.ActorID] = struct{}{}
+		p.result.Events += n
+		p.result.Duplicates += len(p.pending) - n
+		if p.actors != nil {
+			for _, e := range p.pending {
+				if e.ID != 0 && e.ActorID != "" {
+					p.actors[e.ActorID] = struct{}{}
 				}
 			}
+			p.result.Actors = len(p.actors)
 		}
-		actorCount = len(touched)
 	}
-
-	return &Result{
-		Events:       len(stored) - duplicates,
-		Actors:       actorCount,
-		SkippedAdmin: skippedAdmin,
-		Duplicates:   duplicates,
-	}, nil
+	clear(p.pending)
+	p.pending = p.pending[:0]
+	p.bytes, p.records = 0, 0
+	p.position = store.IngestState{}
+	return nil
 }
 
-// batchDedupJournal returns the subset of candidates that does NOT match an
-// existing row in the events table, along with the duplicate count. Batches
-// by ts (the most selective column for journal ingest because journalctl
-// times are second-precision and unique per line) via the shared
-// store.IterateEventIdentitiesByTS — which owns the planner workaround that
-// previously lived in two diverging copies (this one had regressed into a
-// full-source scan; the cowrie copy hadn't).
-//
-// Journal events carry no session id, so SessionID is "" on both sides of
-// the identity comparison and never mismatches.
-func batchDedupJournal(st *store.Store, candidates []*models.Event) ([]*models.Event, int, error) {
-	if len(candidates) == 0 {
-		return nil, 0, nil
-	}
-	tsSet := make(map[string]struct{}, len(candidates))
-	for _, e := range candidates {
-		tsSet[store.CanonicalEventTime(e.TS)] = struct{}{}
-	}
-	tsList := make([]string, 0, len(tsSet))
-	for t := range tsSet {
-		tsList = append(tsList, t)
-	}
-	existing := make(map[store.EventIdentity]struct{}, len(tsList))
-	if err := st.IterateEventIdentitiesByTS(models.SourceJournal, tsList, func(id store.EventIdentity) {
-		existing[id] = struct{}{}
-	}); err != nil {
-		return nil, 0, err
-	}
-	fresh := make([]*models.Event, 0, len(candidates))
-	dupes := 0
-	for _, e := range candidates {
-		id := identityForEvent(e)
-		if _, ok := existing[id]; ok {
-			dupes++
+// The first upgraded seed reads native short-iso to match the exact Raw
+// identity of retained events. Only journalctl's own EOF cursor is trusted.
+func (p *journalPage) readShort(ctx context.Context, r io.Reader, trailer *store.IngestState) error {
+	p.replayingShort = true
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64<<10), journalLineLimit)
+	for sc.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		line := sc.Text()
+		if trailer != nil {
+			if cursor, ok := strings.CutPrefix(line, "-- cursor: "); ok {
+				trailer.HeadSig = cursor
+				continue
+			}
+			trailer.HeadSig = "" // only the final line can be a cursor
+		}
+		e, ok := ParseLine(line)
+		if !ok {
+			if looksLikeSSHD(line) {
+				p.result.SkippedLines++
+			}
 			continue
 		}
-		// Defensive: also dedupe within the candidate batch itself.
-		existing[id] = struct{}{}
-		fresh = append(fresh, e)
+		if err := p.add(ctx, e, len(line), store.IngestState{}); err != nil {
+			return err
+		}
 	}
-	return fresh, dupes, nil
-}
-
-func identityForEvent(e *models.Event) store.EventIdentity {
-	return store.EventIdentity{
-		TS:       store.CanonicalEventTime(e.TS),
-		Kind:     e.Kind,
-		SrcIP:    e.SrcIP,
-		SrcPort:  e.SrcPort,
-		Raw:      e.Raw,
-		Username: e.Username,
-	}
+	return sc.Err()
 }

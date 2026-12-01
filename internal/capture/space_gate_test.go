@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -39,7 +40,7 @@ func budgetGate(open int64) (*SpaceGate, func()) {
 	return g, func() { closed.Store(0); calls.Store(-1 << 40) }
 }
 
-func newGatedRunner(t *testing.T) (*store.Store, *Runner) {
+func newGatedRunner(t testing.TB) (*store.Store, *Runner) {
 	t.Helper()
 	dir := t.TempDir()
 	st, err := store.Open(filepath.Join(dir, "capture.db"))
@@ -49,10 +50,12 @@ func newGatedRunner(t *testing.T) (*store.Store, *Runner) {
 	t.Cleanup(func() { st.Close() })
 	cfg := config.Config{DataDir: dir}
 	cfg.Capture.Enabled = true
-	return st, NewRunner(st, cfg)
+	r := NewRunner(st, cfg)
+	t.Cleanup(r.Close)
+	return st, r
 }
 
-func writeDownload(t *testing.T, r *Runner, body []byte) string {
+func writeDownload(t testing.TB, r *Runner, body []byte) string {
 	t.Helper()
 	sum := sha256.Sum256(body)
 	name := hex.EncodeToString(sum[:])
@@ -275,5 +278,64 @@ func TestTTYTranscriptWaitsForSpace(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(out, name+".txt")); err != nil {
 		t.Fatalf("transcript must be written once space returns: %v", err)
+	}
+}
+
+func TestPollDiscoversBeforeReconciliationAndFinishesBothPages(t *testing.T) {
+	st, r := newGatedRunner(t)
+	writeDownload(t, r, []byte("already archived"))
+	if _, err := r.Run(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	for i := range sourcePageSize + 7 {
+		name = writeDownload(t, r, []byte(fmt.Sprintf("inert sample %d", i)))
+	}
+	if err := st.InsertEvent(&models.Event{TS: time.Now(), Source: models.SourceCowrie, Kind: models.KindFileDown, Filename: name, SHA256: name}); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(r.fetch.EvidenceDir, "cowrie")
+	poll := func() int {
+		t.Helper()
+		if _, err := r.Poll(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		return countEvidence(t, dir)
+	}
+	if n := poll(); n != 1 {
+		t.Fatalf("idle poll unexpectedly swept %d source files", n-1)
+	}
+	if jobs, err := st.ClaimFileCaptures(t.Context(), time.Now(), 1, time.Minute); err != nil || len(jobs) != 1 {
+		t.Fatalf("new event not discovered on idle poll: %+v %v", jobs, err)
+	}
+	r.downloads.next = time.Time{}
+	if n := poll(); n < sourcePageSize || n > sourcePageSize+1 {
+		t.Fatalf("first reconciliation poll archived %d total; expected one page", n)
+	}
+	if n := poll(); n != sourcePageSize+8 {
+		t.Fatalf("second poll did not reach the rest of the directory: %d", n)
+	}
+}
+
+func BenchmarkCaptureReconciliation(b *testing.B) {
+	_, r := newGatedRunner(b)
+	for i := range 128 {
+		writeDownload(b, r, []byte(fmt.Sprintf("inert retained file %d", i)))
+	}
+	ctx := b.Context()
+	if _, err := r.Run(ctx); err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		full bool
+	}{{"retained_sweep", true}, {"idle_tick", false}} {
+		b.Run(tc.name, func(b *testing.B) {
+			for b.Loop() {
+				if _, err := r.syncCowrieSources(ctx, false, tc.full); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }

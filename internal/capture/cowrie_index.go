@@ -2,11 +2,13 @@ package capture
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -24,19 +26,76 @@ type cowrieLogClosed struct {
 	Timestamp string `json:"timestamp"`
 }
 
-// indexTTYBindingsFromFile scans path for cowrie.log.closed events and
-// records each sha256->session binding. Missing rotated siblings are normal;
-// other I/O and persistence failures are returned so the caller can retry.
-func indexTTYBindingsFromFile(st *store.Store, path string) error {
+// RepairTTYIndex fills missing historical bindings once per configured log
+// path. Ordinary Cowrie ingest owns all new log records. Only this worker
+// updates the repair cursor; it does not gate serving or file capture.
+func (r *Runner) RepairTTYIndex(ctx context.Context) error {
+	path := r.cfg.Cowrie.JSONLog
+	if path == "" {
+		return nil
+	}
+	pos, _, err := r.st.GetIngestState(ctx, "capture", "cowrie-tty-index-v1:"+path)
+	if err != nil {
+		return safeCaptureError(err, "capture TTY index checkpoint failed")
+	}
+	if pos.Offset == 1 {
+		return nil
+	}
 	root, err := safefile.OpenRoot(filepath.Dir(path))
 	if errors.Is(err, safefile.ErrNotExist) {
 		return nil
 	}
 	if err != nil {
-		return safeCaptureError(err, "capture TTY index access failed")
+		return safeCaptureError(err, "capture TTY index directory failed")
 	}
 	defer root.Close()
-	return indexTTYBindingsFromRoot(context.Background(), st, root, filepath.Base(path))
+	base := filepath.Base(path)
+	var names []string
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		page, err := root.ReadNames(64)
+		for _, name := range page {
+			if name > pos.HeadSig && (name == base || strings.HasPrefix(name, base+".")) {
+				names = append(names, name)
+			}
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return safeCaptureError(err, "capture TTY index enumeration failed")
+		}
+	}
+	sort.Strings(names)
+	for i, name := range names {
+		if err := indexTTYBindingsFromRoot(ctx, r.st, root, name); err != nil {
+			return err
+		}
+		pos.HeadSig = name
+		if err := r.st.SetIngestState(pos); err != nil {
+			return safeCaptureError(err, "capture TTY index checkpoint failed")
+		}
+		if i+1 < len(names) {
+			// One historical log at a time; yield to live readers/writers.
+			timer := time.NewTimer(time.Second)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pos.Offset = 1
+	if err := r.st.SetIngestState(pos); err != nil {
+		return safeCaptureError(err, "capture TTY index checkpoint failed")
+	}
+	return nil
 }
 
 func indexTTYBindingsFromRoot(ctx context.Context, st *store.Store, root *safefile.Root, name string) error {
@@ -49,41 +108,57 @@ func indexTTYBindingsFromRoot(ctx context.Context, st *store.Store, root *safefi
 	}
 	defer f.Close()
 	reader := bufio.NewReaderSize(f, 64<<10)
+	var batch [64]store.CowrieTTYBinding
+	n := 0
+	flush := func() error {
+		if n == 0 {
+			return nil
+		}
+		return st.RepairCowrieTTYBindings(ctx, batch[:n])
+	}
+	var long []byte
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		var line []byte
-		oversized := false
-		for {
-			part, more, err := reader.ReadLine()
-			if err == io.EOF {
-				return nil
+		line, err := reader.ReadSlice('\n')
+		if errors.Is(err, bufio.ErrBufferFull) {
+			long = append(long[:0], line...)
+			for errors.Is(err, bufio.ErrBufferFull) {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				line, err = reader.ReadSlice('\n')
+				if len(long)+len(line) <= 2<<20 {
+					long = append(long, line...)
+				} else {
+					long = long[:0]
+					break
+				}
 			}
-			if err != nil {
-				return safeCaptureError(err, "capture TTY index read failed")
+			if len(long) == 0 {
+				for errors.Is(err, bufio.ErrBufferFull) {
+					if ctx.Err() != nil {
+						return ctx.Err()
+					}
+					_, err = reader.ReadSlice('\n')
+				}
+				if err == nil {
+					continue
+				}
 			}
-			if len(line)+len(part) > 2<<20 {
-				oversized = true
-			}
-			if !oversized {
-				line = append(line, part...)
-			}
-			if !more {
-				break
-			}
-			if err := ctx.Err(); err != nil {
-				return err
-			}
+			line = long
 		}
-		if oversized {
-			continue
+		if err == io.EOF {
+			if err := flush(); err != nil {
+				return safeCaptureError(err, "capture TTY index recording failed")
+			}
+			return nil // an unterminated tail belongs to normal ingest
 		}
-		// Cheap pre-filter: skip lines that don't even mention
-		// log.closed before parsing JSON. Cowrie.json is large
-		// and JSON parsing per line is expensive enough to be
-		// worth this short-circuit.
-		if !containsBytes(line, []byte("cowrie.log.closed")) {
+		if err != nil {
+			return safeCaptureError(err, "capture TTY index read failed")
+		}
+		if !bytes.Contains(line, []byte("cowrie.log.closed")) {
 			continue
 		}
 		var rec cowrieLogClosed
@@ -97,26 +172,13 @@ func indexTTYBindingsFromRoot(ctx context.Context, st *store.Store, root *safefi
 		if err != nil || !looksLikeSHA256(rec.SHA) {
 			continue
 		}
-		if err := st.RecordCowrieTTYBinding(rec.SHA, rec.Session, ts); err != nil {
-			return safeCaptureError(err, "capture TTY index recording failed")
-		}
-	}
-}
-
-// containsBytes is a tiny wrapper to keep the hot pre-filter explicit
-// (avoids the strings/bytes import dance for a single call site).
-func containsBytes(haystack, needle []byte) bool {
-	if len(needle) == 0 || len(haystack) < len(needle) {
-		return false
-	}
-outer:
-	for i := 0; i <= len(haystack)-len(needle); i++ {
-		for j := 0; j < len(needle); j++ {
-			if haystack[i+j] != needle[j] {
-				continue outer
+		batch[n] = store.CowrieTTYBinding{SHA256: rec.SHA, SessionID: rec.Session, TS: ts}
+		n++
+		if n == len(batch) {
+			if err := flush(); err != nil {
+				return safeCaptureError(err, "capture TTY index recording failed")
 			}
+			n = 0
 		}
-		return true
 	}
-	return false
 }

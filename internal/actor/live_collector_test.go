@@ -43,7 +43,7 @@ func TestLiveCollectorEvictsByLRU(t *testing.T) {
 			ActorID:  JournalActorID(ip),
 			Raw:      "{}",
 		}
-		if _, err := SyncJournalEvent(st, e, admin); err != nil {
+		if _, err := SyncJournalEvent(t.Context(), st, e, admin, nil); err != nil {
 			t.Fatalf("sync %d: %v", i, err)
 		}
 	}
@@ -78,10 +78,10 @@ func TestLiveCollectorInvalidateRemovesExactEntry(t *testing.T) {
 	const keepIP = "203.0.113.10"
 	const invalidateIP = "203.0.113.11"
 	c.hydrate(invalidateIP, store.JournalCounters{})
-	c.addAndFinalize(event(invalidateIP, base))
+	c.record(event(invalidateIP, base))
 	c.hydrate(keepIP, store.JournalCounters{})
-	c.addAndFinalize(event(keepIP, base.Add(time.Second)))
-	c.addAndFinalize(event(invalidateIP, base.Add(2*time.Second)))
+	c.record(event(keepIP, base.Add(time.Second)))
+	c.record(event(invalidateIP, base.Add(2*time.Second)))
 
 	if tail := c.lru.Back(); tail == nil || tail.Value != keepIP {
 		t.Fatalf("LRU tail = %v, want untouched IP %q", tail, keepIP)
@@ -133,7 +133,7 @@ func TestLiveCollectorHydratesEvictedIP(t *testing.T) {
 			ActorID:  JournalActorID(target),
 			Raw:      "{}",
 		}
-		if _, err := SyncJournalEvent(st, e, admin); err != nil {
+		if _, err := SyncJournalEvent(t.Context(), st, e, admin, nil); err != nil {
 			t.Fatalf("sync target #%d: %v", i, err)
 		}
 	}
@@ -148,7 +148,7 @@ func TestLiveCollectorHydratesEvictedIP(t *testing.T) {
 			ActorID:  JournalActorID(ip),
 			Raw:      "{}",
 		}
-		if _, err := SyncJournalEvent(st, e, admin); err != nil {
+		if _, err := SyncJournalEvent(t.Context(), st, e, admin, nil); err != nil {
 			t.Fatalf("sync filler #%d: %v", i, err)
 		}
 	}
@@ -170,7 +170,7 @@ func TestLiveCollectorHydratesEvictedIP(t *testing.T) {
 		ActorID:  JournalActorID(target),
 		Raw:      "{}",
 	}
-	if _, err := SyncJournalEvent(st, e, admin); err != nil {
+	if _, err := SyncJournalEvent(t.Context(), st, e, admin, nil); err != nil {
 		t.Fatalf("sync post-evict: %v", err)
 	}
 
@@ -231,7 +231,7 @@ func TestLiveCollectorHydratesJournalRowWhenCowrieIsNewer(t *testing.T) {
 		ActorID:  journalID,
 		Raw:      "{}",
 	}
-	if _, err := SyncJournalEvent(st, e, AdminSet(nil)); err != nil {
+	if _, err := SyncJournalEvent(t.Context(), st, e, AdminSet(nil), nil); err != nil {
 		t.Fatalf("sync journal event: %v", err)
 	}
 
@@ -289,7 +289,7 @@ func TestLiveCollectorPerIPUserCap(t *testing.T) {
 			ActorID:  JournalActorID(ip),
 			Raw:      "{}",
 		}
-		if _, err := SyncJournalEvent(st, e, admin); err != nil {
+		if _, err := SyncJournalEvent(t.Context(), st, e, admin, nil); err != nil {
 			t.Fatalf("sync: %v", err)
 		}
 	}
