@@ -746,6 +746,14 @@ Neither `--since` nor `--sha` bypasses `Vet`; they only choose which local artif
 
 **Why MalwareBazaar?** It's the de-facto sharing hub for honeypot-captured Linux malware. Their submission policy (confirmed malware only, no PUPs/adware, no file infectors, samples must not be older than 10 days) is enforced by the vetting gate described above before any upload, and again server-side by abuse.ch. Repeated violations get accounts banned — see `internal/intel/bazaar/vet.go` for the policy gate and `internal/intel/bazaar/client.go` for the fatal-status handling that halts the run on `user_blacklisted`. `--since`, the size cap, tags and endpoint default from the dashboard Settings panel (MalwareBazaar section) when set there, otherwise from `intel.bazaar.*` in the config — the same values the dashboard upload button uses. Each sample is judged from its freshest fetched row that has a file on disk, as the dashboard does.
 
+## OTX Campaign Sharing
+
+Set the **AlienVault OTX** API key under **Intel → Settings** (or set `SHARDLURE_OTX_KEY`), then open **Intel → Red Team → Campaigns**. Choose a campaign and click **Preview OTX Pulse**. Edit the title, description, and tags, then select **Review Pulse**. Check the final text and the read-only URLs, SHA-256 hashes, and UTC capture times before approving public publication.
+
+ShardLure only includes URL-to-file matches backed by both a recorded campaign download and independently archived bytes whose hash still matches. URLs are marked inactive: these are historical observations, not a live blocklist. ShardLure does not copy raw logs, commands, credentials, source IPs, samples, or private campaign notes into the draft. Don't paste private details into the public text.
+
+Publishing is manual. ShardLure saves the public Pulse link; edit an already published Pulse on OTX. If OTX might have received the submission but didn't confirm it, use **Check OTX** to look for the Pulse without resending it. The pending attempt stays recorded even if ShardLure restarts.
+
 ## URLhaus URL Submission
 
 MalwareBazaar receives the payload **files**; [URLhaus](https://urlhaus.abuse.ch/) receives the **URLs those payloads were served from**. Since ShardLure's capture runner fetches attacker-supplied URLs itself (`origin=quarantine_fetch`), a successful fetch is first-hand proof that the URL was live and serving a payload — exactly what URLhaus wants.

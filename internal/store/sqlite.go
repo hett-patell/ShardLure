@@ -822,6 +822,32 @@ CREATE INDEX IF NOT EXISTS idx_cowrie_session_meta_observed_at ON cowrie_session
 			return err
 		}
 	}
+	// v28: a durable OTX reservation is written before publication and
+	// retained even when the remote result cannot be confirmed.
+	if current < 28 {
+		if err := s.WithTx(func(tx *sql.Tx) error {
+			if _, err := tx.Exec(otxSchema); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(28,?)`, now)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	// v29 keeps the published title of an edited Pulse for reconciliation,
+	// without replacing the stable evidence identity in existing reservations.
+	if current < 29 {
+		if err := s.WithTx(func(tx *sql.Tx) error {
+			if err := migrateOTXDraft(tx); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(29,?)`, now)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
 	// After the ladder, on every Open: the v26 rung was amended in place
 	// after branch builds had already stamped databases 26 (see v26Objects),
 	// and `current < 26` never lets those databases see the later objects.

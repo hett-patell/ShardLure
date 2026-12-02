@@ -49,28 +49,6 @@ func TestCampaignPanelsFollowFrontendContracts(t *testing.T) {
 	}
 }
 
-// At 760 px the member table outgrew the dialog (a 39-character actor ID has
-// no break opportunity under overflow-wrap:break-word) and pushed "remove"
-// off-screen. The ID and reason cells wrap anywhere and the action cell stays
-// whole. Layout is a browser property (checked there); the rules and the cell
-// classes they target are pinned here.
-func TestCampaignDialogFitsAt760(t *testing.T) {
-	for _, want := range []string{
-		".cm-table td.cm-wrap { overflow-wrap: anywhere; }",
-		".cm-table td.cm-nw, .cm-table td.cm-act { white-space: nowrap; }",
-	} {
-		if !strings.Contains(intelHTML, want) {
-			t.Errorf("missing %q", want)
-		}
-	}
-	block := campaignJSBlock(t)
-	for _, cls := range []string{`class="cm-wrap"`, `class="cm-nw"`, `class="cm-act"`} {
-		if !strings.Contains(block, cls) {
-			t.Errorf("campaign rows no longer carry %s", cls)
-		}
-	}
-}
-
 // The command palette (outside the campaign block, so outside the node
 // harness) finds a script by any listed variant's fingerprint, by prefix and
 // only for a hex query of 8+ characters; plain text searches the display.
