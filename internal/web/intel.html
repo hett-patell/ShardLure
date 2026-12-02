@@ -432,7 +432,7 @@
 
   /* ==== Inputs ==== */
   .enrich-input, .deobf-input, .replay-select, .set-control input[type=text], .set-control input[type=password],
-  .set-control input[type=number], .cm-row input, .cm-notes {
+  .set-control input[type=number], .cm-row input, .cm-notes, .cm-otx-fields :is(input,textarea) {
     min-width: 0; height: 32px; padding: 0 10px;
     background: var(--glass); color: var(--text);
     border: 1px solid var(--line-strong); border-radius: var(--radius-sm);
@@ -572,15 +572,64 @@
      the global fixed layout would ellipsise exactly what the analyst needs. */
   .cm-table { table-layout: auto; }
   .cm-table td { white-space: normal; overflow-wrap: break-word; text-overflow: clip; vertical-align: top; }
-  /* Member rows at 760 px: only overflow-wrap:anywhere lowers a cell's
-     min-content width, so the actor-ID and reason cells (39-character
-     cowrie:<hassh> IDs, key comments with no spaces) use it and wrap; with
-     break-word the table outgrew the dialog and pushed "remove" off-screen.
-     Short tokens (IP, playbook) and the action button stay on one line. */
   .cm-table td.cm-wrap { overflow-wrap: anywhere; }
-  .cm-table td.cm-nw, .cm-table td.cm-act { white-space: nowrap; }
+  .cm-table td.cm-act { white-space: nowrap; }
   .cm-table td.cm-act { width: 1%; }
   .cm-more { color: var(--dim); font: 400 var(--fs-xs)/1.4 var(--sans); }
+  .cm-btn[aria-disabled=true] { opacity: .55; cursor: progress; }
+  #campaign-modal { padding: clamp(8px, 3vw, 32px); align-items: center; }
+  #campaign-modal:modal, #cm-body { overscroll-behavior: contain; }
+  #campaign-modal::backdrop { overflow: hidden; overscroll-behavior: contain; }
+  #campaign-modal .sm-card { max-width: 58rem; max-height: 100%; }
+  #campaign-modal .sm-head { align-items: start; }
+  .cm-heading { flex: 1; min-width: 0; }
+  #campaign-modal .sm-title { font-size: var(--fs-lg); }
+  #cm-sub { margin-top: 4px; overflow-wrap: anywhere; }
+  #cm-overview, #cm-otx-panel { font-family: var(--sans); overflow-wrap: anywhere; }
+  #cm-overview section + section, #cm-overview section + .cm-disclosure { margin-top: 20px; }
+  .cm-intro, .cm-member-line, .cm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+  .cm-intro > div, .cm-member-line > div { flex: 1 1 14rem; min-width: 0; }
+  .cm-intro, .cm-members > li { padding-block: 12px; border-bottom: 1px solid var(--line); }
+  .cm-intro { padding-top: 0; }
+  .cm-intro h3, .cm-otx-head h3 { margin: 0; font: 600 var(--fs-md)/1.3 var(--sans); }
+  .cm-intro p, .cm-otx-head p, .cm-help { color: var(--dim); margin: 4px 0 0; }
+  .cm-member-line strong, .cm-member-line code { color: var(--text); }
+  .cm-member-meta { display: flex; flex-wrap: wrap; gap: 2px 12px; color: var(--dim); }
+  .cm-members { list-style: none; margin: 0; padding: 0; }
+  .cm-member details { margin-top: 6px; }
+  .cm-disclosure { border-bottom: 1px solid var(--line); }
+  .cm-disclosure > summary { padding-block: 12px; font-weight: 600; }
+  :is(#cm-overview, #cm-otx-panel) summary { cursor: pointer; }
+  .cm-disclosure > summary + * { margin-bottom: 12px; }
+  .cm-signals { margin: 4px 0 0; padding-inline-start: 1.25em; font: var(--fs-xs)/1.6 var(--mono); }
+  #campaign-modal .cm-primary:not(:disabled):not([aria-disabled=true]) {
+    background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 700;
+  }
+  #campaign-modal .cm-primary:not(:disabled):not([aria-disabled=true]):hover { opacity: .88; }
+  .cm-otx-head { margin-bottom: 12px; }
+  .cm-otx-head h3 { margin-top: 8px; }
+  #cm-otx-status:empty { display: none; }
+  #cm-otx-status { margin-bottom: 12px; }
+  .cm-otx-fields { border: 0; min-width: 0; margin: 0; padding: 0; display: grid; gap: 12px; }
+  .cm-otx-fields label { display: grid; gap: 4px; font-weight: 600; }
+  .cm-otx-fields :is(input,textarea) { width: 100%; font: var(--fs-sm)/1.5 var(--sans); }
+  .cm-otx-fields textarea { height: auto; min-height: 7rem; padding: 8px 10px; resize: vertical; }
+  .cm-otx-fields .cm-help { margin: 0; font-weight: 400; }
+  .cm-pulse-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .cm-pulse-review { margin: 0; display: grid; gap: 4px 12px; }
+  .cm-pulse-review dt { font-weight: 600; }
+  .cm-pulse-review dd { margin: 0 0 8px; }
+  .cm-indicators { padding: 0; margin: 0; list-style: none; }
+  .cm-indicators li { padding: 8px 0; border-top: 1px solid var(--line); }
+  .cm-indicators summary code { white-space: normal; }
+  .cm-indicators summary .cm-more { margin-inline-start: 6px; }
+  .cm-indicators p { margin: 4px 0 0; }
+  .cm-review-actions { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 12px; }
+  .cm-approve { display: flex; gap: 8px; align-items: baseline; margin-bottom: 12px; cursor: pointer; }
+  .cm-approve input { flex: none; margin: 0; }
+  @media (min-width: 38rem) {
+    .cm-pulse-review { grid-template-columns: max-content 1fr; }
+  }
 
   /* URLhaus and ThreatFox sharing. Attacker URLs are long and untrusted, so the
      cell truncates with an ellipsis (full value stays in the title attribute)
@@ -1717,8 +1766,10 @@
 <dialog class="sess-modal" id="campaign-modal" aria-labelledby="cm-title">
   <div class="sm-card">
     <div class="sm-head">
-      <h2 class="sm-title" id="cm-title">campaign</h2>
-      <div class="sm-sub" id="cm-sub"></div>
+      <div class="cm-heading">
+        <h2 class="sm-title" id="cm-title">Campaign</h2>
+        <div class="sm-sub" id="cm-sub"></div>
+      </div>
       <button type="button" class="sm-close" id="cm-close">Close</button>
     </div>
     <div class="sm-body" id="cm-body" tabindex="0"></div>
@@ -4268,11 +4319,11 @@ var _lastCampaigns = [], _lastScripts = [];
 
 function kindLabel(k) { return ({ ssh_key: 'SSH key', payload: 'payload', script: 'script' })[k] || String(k || ''); }
 function shortTime(s) { return s ? String(s).slice(0, 10) : '—'; }
-function actionButton(action, label, attrs, aria) {
+function actionButton(action, label, attrs, aria, disabled, primary) {
   var a = '';
   Object.keys(attrs).forEach(function (k) { a += ' data-' + k + '="' + esc(attrs[k]) + '"'; });
-  return '<button type="button" class="cm-btn" data-action="' + esc(action) + '"' + a +
-    (aria ? ' aria-label="' + esc(aria) + '"' : '') + '>' + esc(label) + '</button>';
+  return '<button type="button" class="cm-btn' + (primary ? ' cm-primary' : '') + '" data-action="' + esc(action) + '"' + a +
+    (aria ? ' aria-label="' + esc(aria) + '"' : '') + (disabled ? ' disabled' : '') + '>' + esc(label) + '</button>';
 }
 // listCount is a list panel's meta text. The API caps both lists (200 by
 // default) and sends the true total, so a capped list says "showing N of M"
@@ -4349,11 +4400,14 @@ function cmBody(html) { document.getElementById('cm-body').innerHTML = html; }
 // alone. _cmRendered holds the editable fields' values as last rendered (or
 // last saved), so a reload never discards typing that has not been saved.
 var _cmView = 0, _cmRendered = null;
+let _cmOTX = null;
+const cmOTXFlights = new Map();
 
 function showCampaignDialog(title) {
   const modal = document.getElementById('campaign-modal');
   _cmView++;
   _cmRendered = null;
+  _cmOTX = null;
   document.getElementById('cm-title').textContent = title;
   document.getElementById('cm-sub').textContent = '';
   cmBody('<div class="empty">loading…</div>');
@@ -4363,6 +4417,7 @@ function showCampaignDialog(title) {
 
 function cmDirty() {
   if (!_cmRendered) return false;
+  if (_cmOTX?.open) return true;
   const n = document.getElementById('cm-name'), t = document.getElementById('cm-notes'), m = document.getElementById('cm-merge');
   return (n && n.value !== _cmRendered.name) || (t && t.value !== _cmRendered.notes) || (m && m.value !== _cmRendered.merge);
 }
@@ -4375,7 +4430,7 @@ async function errorText(r) {
   return (t || 'request failed') + ' (' + r.status + ')';
 }
 
-async function openCampaign(id) {
+async function openCampaign(id, managed) {
   const view = showCampaignDialog('campaign ' + id);
   try {
     const r = await fetch('/api/intel/campaign?id=' + encodeURIComponent(id) + '&_=' + Date.now(), { cache: 'no-store' });
@@ -4385,7 +4440,10 @@ async function openCampaign(id) {
       return;
     }
     const c = await r.json();
-    if (view === _cmView) renderCampaign(c);
+    if (view === _cmView) {
+      renderCampaign(c);
+      if (managed) document.getElementById('cm-manage').open = true;
+    }
   } catch (e) { if (view === _cmView) cmBody('<div class="empty">error: ' + esc(e.message) + '</div>'); }
 }
 
@@ -4397,23 +4455,32 @@ function ofTotal(shown, total) {
 }
 
 function renderCampaign(c) {
+  _cmOTX = { id: c.id, open: false, base: null, data: null, draft: null, busy: false };
   document.getElementById('cm-title').textContent = c.name || c.suggestedName || c.id;
-  document.getElementById('cm-sub').textContent = c.id + ' · ' + fmt(c.actors) + ' actors · ' + fmt(c.ips) + ' IPs · ' + fmt(c.sessions) +
-    ' sessions · ' + shortTime(c.firstSeen) + ' → ' + shortTime(c.lastSeen);
+  document.getElementById('cm-sub').textContent = (c.name || c.suggestedName ? c.id + ' · ' : '') +
+    fmt(c.actors) + (c.actors === 1 ? ' actor cluster · ' : ' actor clusters · ') +
+    fmt(c.ips) + (c.ips === 1 ? ' IP · ' : ' IPs · ') + fmt(c.sessions) + (c.sessions === 1 ? ' session · ' : ' sessions · ') +
+    shortTime(c.firstSeen) + ' → ' + shortTime(c.lastSeen);
   const values = {};
   const members = (c.members || []).map(function (m) {
     (m.reasons || []).forEach(function (r) { values[r.kind + ':' + r.value] = r; });
-    const why = (m.reasons || []).map(function (r) { return kindLabel(r.kind) + ' ' + (r.label || String(r.value || '').slice(0, 16)); }).join('; ');
-    return '<tr><td class="cm-wrap">' + actionButton('actor', m.actorId, { actor: m.actorId }, 'open actor ' + m.actorId) + '</td><td class="cm-nw">' + esc(m.primaryIp) + '</td><td class="cm-nw">' + esc(m.playbook) +
-      '</td><td class="num">' + fmt(m.sessions) + '</td><td class="cm-wrap">' + esc(why) + '</td><td class="cm-act">' +
-      actionButton('remove_actor', 'remove', { id: c.id, arg: m.actorId }, 'remove actor ' + m.actorId + ' from this campaign') + '</td></tr>';
+    const signals = (m.reasons || []).map(function (r) {
+      return '<li>' + esc(kindLabel(r.kind)) + ' ' + esc(r.label || r.value) + '</li>';
+    }).join('');
+    return '<li class="cm-member"><div class="cm-member-line"><div>' +
+      actionButton('actor', m.actorId, { actor: m.actorId }, 'open actor ' + m.actorId) +
+      '<div class="cm-member-meta">' + (m.primaryIp ? '<code>' + esc(m.primaryIp) + '</code>' : '') +
+      (m.playbook ? '<span>' + esc(m.playbook) + '</span>' : '') +
+      '<strong>' + fmt(m.sessions) + (m.sessions === 1 ? ' session' : ' sessions') + '</strong></div></div>' +
+      actionButton('remove_actor', 'Remove', { id: c.id, arg: m.actorId }, 'remove actor ' + m.actorId + ' from this campaign') + '</div>' +
+      (signals ? '<details><summary>Linking signals · ' + fmt(m.reasons.length) + '</summary><ul class="cm-signals">' + signals + '</ul></details>' : '') + '</li>';
   }).join('');
   const evidence = Object.keys(values).sort().map(function (k) {
     const r = values[k];
     const val = r.kind === 'script'
       ? actionButton('script', String(r.value || '').slice(0, 16), { fp: r.value }, 'open script ' + String(r.value || '').slice(0, 12))
       : '<code>' + esc(r.value) + '</code>';
-    return '<tr><td>' + esc(kindLabel(r.kind)) + '</td><td>' + val + '</td><td>' + esc(r.label) + '</td><td class="cm-act">' +
+    return '<tr><td>' + esc(kindLabel(r.kind)) + '</td><td class="cm-wrap">' + val + '</td><td class="cm-wrap">' + esc(r.label) + '</td><td class="cm-act">' +
       actionButton('ignore_evidence', 'ignore', { id: c.id, arg: k }, 'ignore this ' + kindLabel(r.kind) + ' as linking evidence') + '</td></tr>';
   }).join('');
   // The API caps each list (500) and reports the true total beside it; say
@@ -4426,6 +4493,17 @@ function renderCampaign(c) {
     return '<tr><td class="range">' + esc(shortTime(e.createdAt)) + '</td><td>' + esc(e.action) + '</td><td>' + esc(arg) + '</td><td>' + esc(e.who) + '</td></tr>';
   }).join('');
   cmBody(
+    '<div id="cm-overview"><section class="cm-intro" aria-labelledby="cm-sharing-title"><div>' +
+    '<h3 id="cm-sharing-title">Share to AlienVault OTX</h3><p>Draft a public Pulse from verified campaign indicators.</p>' +
+    '<div id="cm-share-feedback" role="status"></div></div>' +
+    actionButton('otx_preview', 'Preview OTX Pulse', {}, null, false, true) + '</section>' +
+    '<section><h3 class="cm-h">Members' + ofTotal((c.members || []).length, c.membersTotal) + '</h3>' +
+    (members ? '<ul class="cm-members">' + members + '</ul>' : '<p class="empty">No members.</p>') + '</section>' +
+    '<details class="cm-disclosure"><summary>Campaign evidence</summary><div>' +
+    '<h3 class="cm-h">Member evidence</h3><div class="cm-scroll" tabindex="0" role="region" aria-label="Member evidence">' +
+    '<table class="dense cm-table"><tbody>' + (evidence || '<tr><td class="empty">none</td></tr>') + '</tbody></table></div>' +
+    '<h3 class="cm-h">Context (not used to link actors)</h3>' + (ctx || '<div class="empty">none</div>') + '</div></details>' +
+    '<details id="cm-manage" class="cm-disclosure"><summary>Manage campaign</summary><div>' +
     '<div id="cm-status" class="cm-status" role="status"></div>' +
     '<div class="cm-row"><label for="cm-name">name</label> <input id="cm-name" maxlength="200" value="' + esc(c.name || '') + '"' +
       (c.suggestedName ? ' placeholder="' + esc(c.suggestedName) + '"' : '') + '> ' +
@@ -4435,14 +4513,215 @@ function renderCampaign(c) {
       (c.name ? ' ' + actionButton('clear_name', 'clear name', { id: c.id }, 'clear the name; the suggested name shows again') : '') + '</div>' +
     '<div class="cm-row"><label for="cm-merge">merge into campaign ID</label> <input id="cm-merge" maxlength="14" placeholder="c-…" autocomplete="off"> ' +
       actionButton('merge', 'merge', { id: c.id }) + '</div>' +
-    '<h3 class="cm-h">members' + ofTotal((c.members || []).length, c.membersTotal) + '</h3><div class="cm-scroll"><table class="dense cm-table"><tbody>' + (members || '<tr><td class="empty">none</td></tr>') + '</tbody></table></div>' +
-    '<h3 class="cm-h">linking evidence</h3><div class="cm-scroll"><table class="dense cm-table"><tbody>' + (evidence || '<tr><td class="empty">none</td></tr>') + '</tbody></table></div>' +
-    '<h3 class="cm-h">context (never links)</h3>' + (ctx || '<div class="empty">none</div>') +
-    '<h3 class="cm-h">notes</h3><textarea id="cm-notes" class="cm-notes" maxlength="4000" aria-label="Campaign notes">' + esc(c.notes) + '</textarea> ' +
-      actionButton('notes', 'save notes', { id: c.id }) +
-    (edits ? '<h3 class="cm-h">edit history</h3><div class="cm-scroll"><table class="dense cm-table"><tbody>' + edits + '</tbody></table></div>' : ''));
+    '<h3 class="cm-h">Notes</h3><textarea id="cm-notes" class="cm-notes" maxlength="4000" aria-label="Campaign notes">' + esc(c.notes) + '</textarea> ' +
+    actionButton('notes', 'save notes', { id: c.id }) +
+    (edits ? '<h3 class="cm-h">Edit history</h3><div class="cm-scroll" tabindex="0" role="region" aria-label="Edit history"><table class="dense cm-table"><tbody>' + edits + '</tbody></table></div>' : '') +
+    '</div></details></div><section id="cm-otx-panel" hidden aria-labelledby="cm-otx-title"><header class="cm-otx-head">' +
+    actionButton('otx_cancel', '← Back to campaign', {}) +
+    '<h3 id="cm-otx-title" tabindex="-1">OTX Pulse</h3><p>Public on AlienVault OTX · TLP: white</p></header>' +
+    '<div id="cm-otx-status" class="cm-status" role="status"></div><div id="cm-otx-content"></div></section>');
   // Baseline from the DOM: the browser normalises textarea newlines.
   _cmRendered = { name: document.getElementById('cm-name').value, notes: document.getElementById('cm-notes').value, merge: '' };
+}
+
+function campaignOTXIndicators(pulse) {
+  const urls = pulse.indicators.filter(i => i.type === 'URL').length;
+  const hashes = pulse.indicators.length - urls;
+  return '<details class="cm-disclosure"><summary>Verified indicators · ' + fmt(urls) + (urls === 1 ? ' URL, ' : ' URLs, ') +
+    fmt(hashes) + (hashes === 1 ? ' SHA-256 hash' : ' SHA-256 hashes') + '</summary><ul class="cm-indicators">' +
+    pulse.indicators.map(function (i) {
+      const activity = i.type === 'URL' ? 'URL · Inactive (historical)' : i.type;
+      return '<li><details><summary><code>' + esc(i.indicator) + '</code><span class="cm-more">' + esc(activity) + '</span></summary>' +
+        '<p><strong>' + esc(i.title) + '</strong></p><p class="cm-pulse-text">' + esc(i.description) + '</p></details></li>';
+    }).join('') + '</ul></details>';
+}
+
+function campaignOTXEditor(current) {
+  const p = current.draft || current.base.pulse;
+  return '<fieldset class="cm-otx-fields"><label for="cm-otx-name">Title' +
+    '<input id="cm-otx-name" maxlength="64" value="' + esc(p.name) + '"></label>' +
+    '<label for="cm-otx-description">Description<textarea id="cm-otx-description" rows="6" maxlength="1024">' +
+    esc(p.description) + '</textarea></label><label for="cm-otx-tags">Tags' +
+    '<input id="cm-otx-tags" value="' + esc((p.tags || []).join(', ')) + '" aria-describedby="cm-otx-tags-help"></label>' +
+    '<p class="cm-help" id="cm-otx-tags-help">Comma-separated. Leave blank for no tags.</p></fieldset>' +
+    campaignOTXIndicators(current.base.pulse) +
+    '<div class="cm-review-actions cm-actions">' + actionButton('otx_review', 'Review Pulse', {}, null, false, true) + '</div>';
+}
+
+function campaignOTXReadDraft() {
+  return {
+    name: document.getElementById('cm-otx-name').value.trim(),
+    description: document.getElementById('cm-otx-description').value.trim(),
+    tags: document.getElementById('cm-otx-tags').value.split(',').map(t => t.trim()).filter(Boolean)
+  };
+}
+
+function campaignOTXReviewed(pulse) {
+  return '<dl class="cm-pulse-review"><dt>Title</dt><dd class="cm-pulse-text">' + esc(pulse.name) +
+    '</dd><dt>Description</dt><dd class="cm-pulse-text">' + esc(pulse.description) + '</dd><dt>Tags</dt><dd>' +
+    (pulse.tags.length ? pulse.tags.map(t => '<code>' + esc(t) + '</code>').join(' · ') : 'None') + '</dd></dl>' +
+    campaignOTXIndicators(pulse) +
+    '<div class="cm-review-actions"><label class="cm-approve" for="cm-otx-confirm">' +
+    '<input id="cm-otx-confirm" type="checkbox" autocomplete="off"> I reviewed this Pulse and confirm public publication on OTX.</label>' +
+    '<div class="cm-actions">' + actionButton('otx_submit', 'Publish public Pulse', {}, null, true, true) +
+    actionButton('otx_edit', 'Back to editor', {}) + '</div></div>';
+}
+
+function showCampaignOTX(open) {
+  document.getElementById('cm-overview').hidden = open;
+  document.getElementById('cm-otx-panel').hidden = !open;
+  document.getElementById('cm-body').scrollTop = 0;
+}
+
+function renderCampaignOTX(current, message) {
+  const data = current.data;
+  let html = '', status = '';
+  if (current.base && data && data.state === 'ready') {
+    status = 'Review what will be public, including the verified indicators.';
+    html = campaignOTXReviewed(data.pulse);
+  } else if (current.base) {
+    status = 'Edit the Pulse text below. Verified indicators are read-only. Do not include private details.';
+    html = campaignOTXEditor(current);
+  } else if (data && data.state === 'pending') {
+    status = 'Publication pending. ' + (data.reason || (data.configured ? 'Check OTX for a receipt; this will not resend the Pulse.'
+      : 'Restore the OTX API key, then reopen this campaign to check.'));
+    if (data.configured) html = actionButton('otx_reconcile', 'Check OTX', {});
+  } else if (data && data.state === 'published') {
+    // Never link to an indicator, a provider redirect, or a URL on another origin.
+    const receipt = /^https:\/\/otx\.alienvault\.com\/pulse\/([0-9a-f]{24})$/.exec(data.url || '');
+    status = 'Published on AlienVault OTX.';
+    if (receipt && receipt[0] === data.url) html = '<a class="ec-link" target="_blank" rel="noopener noreferrer" href="https://otx.alienvault.com/pulse/' +
+      receipt[1] + '">View or edit on OTX ↗</a>';
+    else status += ' No valid receipt link is available.';
+  } else {
+    if (data) status = data.reason || (!data.configured
+      ? 'The OTX API key is not configured (SHARDLURE_OTX_KEY).'
+      : data.state === 'unavailable' ? 'This campaign has no vetted evidence eligible for OTX.' : 'No public Pulse is available to review.');
+    html = actionButton('otx_preview', 'Refresh OTX status', {});
+  }
+  document.getElementById('campaign-modal').querySelector('#cm-otx-panel button[data-action="otx_cancel"]').textContent =
+    current.base ? '← Discard draft' : '← Back to campaign';
+  document.getElementById('cm-otx-status').textContent = message || status;
+  document.getElementById('cm-otx-content').innerHTML = html;
+}
+
+async function fetchCampaignOTX(id, action, dataBefore, draft) {
+  const submit = action === 'otx_submit';
+  const review = action === 'otx_review';
+  const reconcile = action === 'otx_reconcile';
+  const post = submit || review || reconcile;
+  const route = submit ? '/submit' : review ? '/review' : reconcile ? '/reconcile' : '';
+  const ctl = new AbortController();
+  const timer = setTimeout(function () { ctl.abort(); }, submit ? 90000 : reconcile ? 85000 : 12000);
+  const opts = { cache: 'no-store', signal: ctl.signal };
+  if (post) opts.method = 'POST';
+  if (submit || review) {
+    opts.headers = { 'Content-Type': 'application/json' };
+    opts.body = JSON.stringify(submit ? { digest: dataBefore.digest, public: true, draft: draft || undefined } :
+      { digest: dataBefore.digest, draft: draft });
+  }
+  let error;
+  try {
+    const r = await fetch('/api/intel/campaign/otx' + route + '?id=' + encodeURIComponent(id), opts);
+    const data = await r.json().catch(function () { return null; });
+    if (review && r.status === 422) return { keepEditor: true, message: data?.reason || 'Check the Pulse fields and review again.' };
+    if (post && r.status === 409 && !(data && ['pending', 'published'].includes(data.state))) {
+      return { message: (data && data.reason) || 'The review is no longer current. Open a fresh preview before publishing.' };
+    }
+    if (data && ['ready', 'unavailable', 'pending', 'published'].includes(data.state) && (r.ok || data.state !== 'ready')) {
+      return { data: data };
+    }
+    error = 'HTTP ' + r.status;
+  } catch (e) {
+    error = e.name === 'AbortError' ? 'request timed out' : 'connection failed';
+  } finally {
+    clearTimeout(timer);
+  }
+  if (submit) return { message: 'Publication could not be confirmed (' + error + '). Preview again to check its status before publishing.' };
+  if (review) return { keepEditor: true, message: 'Could not review the Pulse (' + error + '). Your draft has not been sent to OTX.' };
+  if (reconcile) return { data: dataBefore, message: 'Could not check OTX (' + error + '). The Pulse is still pending; Check OTX does not resend it.' };
+  return { message: 'Could not load the OTX preview (' + error + '). Refresh OTX status to try again.' };
+}
+
+async function campaignOTXAction(action) {
+  const current = _cmOTX;
+  const modal = document.getElementById('campaign-modal');
+  if (!current || current.busy || !modal.open) return;
+  if (action === 'otx_cancel') {
+    _cmOTX = { id: current.id, open: false, base: null, data: null, draft: null, busy: false };
+    showCampaignOTX(false);
+    document.getElementById('cm-share-feedback').textContent = current.base ? 'Draft dismissed. Nothing was sent.' : '';
+    modal.querySelector('#cm-overview button[data-action="otx_preview"]').focus();
+    return;
+  }
+  if (action === 'otx_edit') {
+    if (!current.base) return;
+    current.data = null;
+    renderCampaignOTX(current);
+    document.getElementById('cm-body').scrollTop = 0;
+    document.getElementById('cm-otx-name').focus();
+    return;
+  }
+  const data = current.data;
+  const confirm = document.getElementById('cm-otx-confirm');
+  const submit = action === 'otx_submit';
+  const review = action === 'otx_review';
+  const preview = action === 'otx_preview';
+  if (submit && (!current.base || !data || data.state !== 'ready' || !confirm?.checked)) return;
+  if (review && (!current.base || data)) return;
+  if (action === 'otx_reconcile' && (!data || data.state !== 'pending' || !data.configured)) return;
+  if (review) current.draft = campaignOTXReadDraft();
+  if (preview && !current.open) {
+    current.open = true;
+    showCampaignOTX(true);
+    document.getElementById('cm-otx-title').focus();
+  }
+  current.busy = true;
+  const content = document.getElementById('cm-otx-content');
+  content.setAttribute('aria-busy', 'true');
+  content.querySelectorAll('button').forEach(function (b) { b.setAttribute('aria-disabled', 'true'); });
+  const fields = content.querySelector('fieldset');
+  if (fields) fields.disabled = true;
+  if (confirm) confirm.disabled = true;
+  const back = modal.querySelector('#cm-otx-panel button[data-action="otx_cancel"]');
+  back.disabled = true;
+  document.getElementById('cm-otx-status').textContent = preview ? 'Loading the OTX preview…'
+    : review ? 'Checking the edited Pulse…' : submit ? 'Submitting the public Pulse…' : 'Checking OTX for a receipt…';
+  // Closing the dialog doesn't cancel an in-flight publication.
+  // Only publication can mutate OTX. Never share a draft review with another
+  // view, but let reopening the campaign observe an in-flight submit.
+  let flight = cmOTXFlights.get(current.id);
+  if (!flight) {
+    const draft = submit && current.base.digest === data.digest ? null : current.draft;
+    flight = fetchCampaignOTX(current.id, action, review ? current.base : data, draft);
+    if (submit) {
+      flight = flight.finally(function () { cmOTXFlights.delete(current.id); });
+      cmOTXFlights.set(current.id, flight);
+    }
+  }
+  const result = await flight;
+  if (_cmOTX !== current || !modal.open) return;
+  current.busy = false;
+  back.disabled = false;
+  content.removeAttribute('aria-busy');
+  if (result.keepEditor) {
+    if (fields) fields.disabled = false;
+    content.querySelectorAll('button').forEach(function (b) { b.removeAttribute('aria-disabled'); });
+    document.getElementById('cm-otx-status').textContent = result.message;
+    return;
+  }
+  const next = result.data || null;
+  if (preview && next?.state === 'ready') {
+    current.base = next;
+    current.data = null;
+  } else {
+    current.data = next;
+    if (!review || next?.state !== 'ready') current.base = null;
+    if (next && ['published', 'pending'].includes(next.state)) current.draft = null;
+  }
+  renderCampaignOTX(current, result.message);
+  document.getElementById('cm-body').scrollTop = 0;
+  document.getElementById('cm-otx-title').focus();
 }
 
 async function openScript(fp) {
@@ -4566,7 +4845,10 @@ function scheduleCampaignReload(view, target) {
     if (_cmPending === entry) _cmPending = null;
     refreshCampaigns();
     const modal = document.getElementById('campaign-modal');
-    if (entry.target && modal.open && entry.view === _cmView && !cmDirty()) openCampaign(entry.target);
+    if (entry.target && modal.open && entry.view === _cmView && !cmDirty()) {
+      const managed = document.getElementById('cm-manage')?.open;
+      openCampaign(entry.target, managed);
+    }
   }, 6000);
   _cmPending = entry;
 }
@@ -4668,6 +4950,7 @@ function campaignDialogClosed() {
   if (document.getElementById('campaign-modal').open) return;
   _cmView++;
   _cmRendered = null;
+  _cmOTX = null;
   _cmHeld = null;
   if (_cmPending) {
     // Nothing left to reload into, but the lists still owe the edit's result.
@@ -4684,6 +4967,11 @@ function closeCampaign() {
 
 document.getElementById('campaign-modal').addEventListener('close', campaignDialogClosed);
 document.getElementById('cm-close').addEventListener('click', closeCampaign);
+document.getElementById('campaign-modal').addEventListener('change', function (e) {
+  if (e.target.id !== 'cm-otx-confirm') return;
+  const submit = document.querySelector('#cm-otx-content button[data-action="otx_submit"]');
+  if (submit) submit.disabled = !e.target.checked;
+});
 document.getElementById('campaign-modal').addEventListener('click', function (e) {
   // Light dismiss: a click on the <dialog> itself (frame or ::backdrop). Esc is native.
   if (e.target.id === 'campaign-modal') { closeCampaign(); return; }
@@ -4693,6 +4981,7 @@ document.getElementById('campaign-modal').addEventListener('click', function (e)
   if (a === 'session') { closeCampaign(); openSession(b.dataset.session); return; }
   if (a === 'actor') { closeCampaign(); setActiveView('overview'); selectedActor = b.dataset.actor; loadActorDetail(b.dataset.actor); return; }
   if (a === 'script') { openScript(b.dataset.fp); return; }
+  if (a?.startsWith('otx_')) { campaignOTXAction(a); return; }
   if (a === 'clear_name') {
     // Recorded as a rename with an empty name. campaignEdit empties the field
     // once the server has accepted it, so the saved baseline ('') matches and

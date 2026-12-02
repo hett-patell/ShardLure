@@ -67,12 +67,13 @@ var snapshotTables = [...]struct {
 	// scriptVersionCarrySchema), so a v25 database may legitimately lack it.
 	{"script_version_carry", 26},
 	{"refetch_schedule", 27},
+	{"otx_submissions", 28},
 	// These feature-owned ledgers are optional even on the current schema.
 	{"research_coverage", 27}, {"decoy_file_observations", 27},
 	{"payload_intel_history", 27}, {"payload_intel_claims", 27},
 }
 
-const latestSnapshotSchema = 27
+const latestSnapshotSchema = 29
 
 // LatestSnapshotSchema is the newest schema a snapshot can carry; backup
 // manifest validation uses it as the schema ceiling.
@@ -147,10 +148,19 @@ func readSnapshotInfo(ctx context.Context, q snapshotQueryer) (SnapshotInfo, err
 			return SnapshotInfo{}, err
 		}
 		if !present {
+			// A v28+ snapshot without the durable OTX reservations cannot
+			// show whether an unconfirmed pulse may already exist.
+			if table.name == "otx_submissions" {
+				return SnapshotInfo{}, ErrSnapshotSchema
+			}
 			continue
 		}
 		var n int64
-		if err := q.QueryRowContext(ctx, "SELECT COUNT(*) FROM \""+table.name+"\"").Scan(&n); err != nil {
+		count := "*"
+		if table.name == "otx_submissions" && schema >= 29 {
+			count = "public_title" // NOT NULL; also require the title needed to recover pending edits.
+		}
+		if err := q.QueryRowContext(ctx, "SELECT COUNT("+count+") FROM \""+table.name+"\"").Scan(&n); err != nil {
 			return SnapshotInfo{}, err
 		}
 		info.TableCounts[table.name] = n

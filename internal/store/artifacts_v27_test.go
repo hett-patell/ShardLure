@@ -31,9 +31,6 @@ func TestV27ArtifactsKeyedByURLAndEpoch(t *testing.T) {
 	if depth != 0 || parent != nil {
 		t.Fatalf("defaults: depth=%d parent=%v", depth, parent)
 	}
-	if latestSnapshotSchema != 27 {
-		t.Fatalf("latestSnapshotSchema = %d", latestSnapshotSchema)
-	}
 }
 
 // The rebuild keeps every row, its id and the AUTOINCREMENT high-water mark,
@@ -120,11 +117,12 @@ func TestV27AmendmentAddsLastRefetchAt(t *testing.T) {
 		if _, err := st.db.Exec(`ALTER TABLE artifacts DROP COLUMN last_refetch_at`); err != nil {
 			t.Fatal(err)
 		}
+		version := 27
 		if !stamp {
-			// The intermediate shape: v27 table, stamp removed, so the rung re-runs.
-			if _, err := st.db.Exec(`DELETE FROM schema_migrations WHERE version=27`); err != nil {
-				t.Fatal(err)
-			}
+			version = 26 // intermediate table shape, no v27 stamp yet
+		}
+		if _, err := st.db.Exec(`DELETE FROM schema_migrations WHERE version>?`, version); err != nil {
+			t.Fatal(err)
 		}
 		st.Close()
 		st, err = Open(path)

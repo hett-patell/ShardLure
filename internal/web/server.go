@@ -70,6 +70,8 @@ type Server struct {
 	// onCampaignEdit wakes the campaign worker after an operator edit; nil
 	// when no worker runs (the edit is still recorded).
 	onCampaignEdit func()
+	evidenceDir    string
+	newOTXClient   func(string) otxPublisher // test seam; production uses OTX's fixed endpoint
 	monitor        *observability.Monitor
 	st             *store.Store
 	addr           string
@@ -708,6 +710,7 @@ type Options struct {
 	OnListening func(net.Addr)
 	// OnCampaignEdit is called after a campaign edit is recorded.
 	OnCampaignEdit  func()
+	EvidenceDir     string // capture archive root for reviewing historical OTX indicators
 	Monitor         *observability.Monitor
 	HomeLat         float64
 	HomeLon         float64
@@ -828,6 +831,7 @@ func New(st *store.Store, keys *settings.Keystore, addr string, opts ...Options)
 	server := &Server{
 		onListening:           firstOpt.OnListening,
 		onCampaignEdit:        firstOpt.OnCampaignEdit,
+		evidenceDir:           firstOpt.EvidenceDir,
 		monitor:               firstOpt.Monitor,
 		st:                    st,
 		addr:                  addr,
@@ -1881,6 +1885,10 @@ func (s *Server) registerCampaignRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/intel/scripts", s.guardRead(s.handleScripts))
 	mux.HandleFunc("/api/intel/script", s.guardRead(s.handleScript))
 	mux.HandleFunc("/api/intel/campaign/edit", s.guard(s.handleCampaignEdit))
+	mux.HandleFunc("/api/intel/campaign/otx", s.guardRead(s.handleCampaignOTX))
+	mux.HandleFunc("/api/intel/campaign/otx/review", s.guard(s.handleCampaignOTXReview))
+	mux.HandleFunc("/api/intel/campaign/otx/submit", s.guard(s.handleCampaignOTXSubmit))
+	mux.HandleFunc("/api/intel/campaign/otx/reconcile", s.guard(s.handleCampaignOTXReconcile))
 }
 
 func (s *Server) guard(h http.HandlerFunc) http.HandlerFunc {

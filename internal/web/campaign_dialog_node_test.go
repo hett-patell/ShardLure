@@ -249,7 +249,7 @@ func TestCampaignDialogDisclosesCaps(t *testing.T) {
 	var got struct{ Body string }
 	decodeJS(t, out, &got)
 	for _, want := range []string{
-		`members <span class="cm-more">(showing 1 of 600)</span>`,
+		`Members <span class="cm-more">(showing 1 of 600)</span>`,
 		`<b>HASSH:</b> h1 <span class="cm-more">(showing 1 of 3)</span>`,
 		`<b>clients:</b> SSH-2.0-x</div>`,
 		`<b>download hosts:</b> 198.51.100.7 <span class="cm-more">(showing 1 of 9)</span>`,
