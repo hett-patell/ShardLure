@@ -7,8 +7,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/networkshard/shardlure/internal/intel/bazaar"
 	"github.com/networkshard/shardlure/internal/intel/threatfox"
+	"github.com/networkshard/shardlure/internal/store"
 )
 
 // threatfoxSubmissionRow is one recorded IOC submission, shaped for the UI.
@@ -67,34 +67,14 @@ func (s *Server) threatfoxCandidates(activeDays int) ([]threatfox.Candidate, []t
 	cands := make([]threatfox.Candidate, 0, len(rows))
 	view := make([]threatfoxCandidateRow, 0, len(rows))
 	for _, r := range rows {
-		// Classify for BOTH file kind and malware family — the family is
-		// ThreatFox's mandatory Malpedia label, and a candidate whose family
-		// doesn't resolve is rejected by Vet.
-		kind, family := "", ""
-		if r.LocalPath != "" {
-			if cls, cerr := bazaar.Classify(r.LocalPath); cerr == nil {
-				kind = cls.FileKind
-				family = cls.Family
-			}
-		}
-		c := threatfox.Candidate{
-			URL:       r.URL,
-			SHA256:    r.SHA256,
-			SizeBytes: r.SizeBytes,
-			Origin:    r.Origin,
-			Status:    r.Status,
-			FetchedAt: r.FetchedAt,
-			FileKind:  kind,
-			Family:    family,
-			Depth:     r.Depth,
-		}
+		c := projectThreatFoxCandidate(r, classifyReportingArtifact(r.LocalPath))
 		ok, malware, iocs, reason := threatfox.Vet(c, now, threatfox.VetOptions{ActiveDays: activeDays})
 		vr := threatfoxCandidateRow{
 			URL:       c.URL,
 			SHA256:    c.SHA256,
 			SizeBytes: c.SizeBytes,
-			FileKind:  kind,
-			Family:    family,
+			FileKind:  c.FileKind,
+			Family:    c.Family,
 			Malware:   malware,
 			IOCCount:  len(iocs),
 			Eligible:  ok,
@@ -109,6 +89,20 @@ func (s *Server) threatfoxCandidates(activeDays int) ([]threatfox.Candidate, []t
 		}
 	}
 	return cands, view, nil
+}
+
+func projectThreatFoxCandidate(r store.ThreatFoxCandidateRow, cls reportingArtifactClassification) threatfox.Candidate {
+	return threatfox.Candidate{
+		URL:       r.URL,
+		SHA256:    r.SHA256,
+		SizeBytes: r.SizeBytes,
+		Origin:    r.Origin,
+		Status:    r.Status,
+		FetchedAt: r.FetchedAt,
+		FileKind:  cls.kind,
+		Family:    cls.family,
+		Depth:     r.Depth,
+	}
 }
 
 func threatfoxActiveDaysFromQuery(raw string) int {

@@ -129,8 +129,9 @@ func (s *Store) ThreatFoxSubmissionStats(activeDays int) (ThreatFoxStats, error)
 // Unlike URLhaus it is deliberately not one-row-per-URL: an IOC set is per
 // payload hash, so a URL that served two binaries (two v27 epochs) is two
 // candidates (TestThreatFoxListsEachPayloadBehindAURL).
-const threatfoxPendingSQL = `
-SELECT COUNT(1) FROM artifacts a
+const threatfoxPendingSQL = `SELECT COUNT(1) FROM artifacts a` + threatfoxCandidateWhere
+
+const threatfoxCandidateWhere = `
 WHERE a.origin = 'quarantine_fetch'
   AND a.status = 'fetched'
   AND a.sha256 IS NOT NULL AND a.sha256 != ''
@@ -203,14 +204,7 @@ func (s *Store) ThreatFoxCandidates(activeDays, limit int) ([]ThreatFoxCandidate
 	q := `
 SELECT a.url, COALESCE(a.sha256,''), COALESCE(a.size_bytes,0), a.origin, a.status,
        a.last_successful_fetch_at, COALESCE(a.local_path,''), COALESCE(a.depth,0)
-FROM artifacts a
-WHERE a.origin = 'quarantine_fetch'
-  AND a.status = 'fetched'
-  AND a.sha256 IS NOT NULL AND a.sha256 != ''
-  AND a.size_bytes >= 64
-  AND (a.url LIKE 'http://%' OR a.url LIKE 'https://%')
-  AND julianday(a.last_successful_fetch_at) >= julianday(?)
-  AND a.url NOT IN (SELECT ioc FROM threatfox_submissions)
+FROM artifacts a` + threatfoxCandidateWhere + `
 ORDER BY julianday(a.last_successful_fetch_at) DESC`
 	args := []any{cutoff}
 	if limit > 0 {
