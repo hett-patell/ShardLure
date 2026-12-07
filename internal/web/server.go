@@ -228,12 +228,15 @@ type Server struct {
 	// upload invalidates it.
 	bazaarCands swrCache[*bazaarCandidateSet]
 
-	// Threat-gauge window aggregate. Same reasoning as the caches above: one
-	// indexed pass over the 24h window (~16ms cold on 670k rows), memoized so a
-	// 5s poll from several open tabs does not repeat it.
-	threatMu     sync.Mutex
-	threatCached *threatBlock
-	threatAt     time.Time
+	// Live sensor counts are shared by both dashboards. The historical
+	// baseline is optional and refreshes outside cold request/readiness work.
+	sensorMu            sync.Mutex
+	sensorCached        *sensorActivityBlock
+	sensorAt            time.Time
+	sensorBaseline      *store.ActivityBaseline
+	sensorBaselineEnd   time.Time
+	sensorBaselineTried time.Time
+	sensorBaselineBusy  bool
 
 	// Windowed per-actor attack rates; see report_candidate.go.
 	ratesCache swrCache[*recentCounts]
@@ -246,33 +249,64 @@ type Server struct {
 	reportEvidenceMu     sync.Mutex
 	reportEvidenceCache  map[string]reportEvidenceEntry
 	reportEvidenceFlight chan struct{}
-
-	// Per-actor primary-IP last-seen for the report staleness gate; see
-	// report_candidate.go for why this is not actors.last_seen.
-	ipSeenMu     sync.Mutex
-	ipSeenCached map[string]time.Time
-	ipSeenAt     time.Time
+	reportPoolIPs        []string
+	reportPoolAt         time.Time
 }
 
-// threatBlockCached returns the memoized windowed threat score.
-//
-// On error it returns the previous value rather than a zero block: a transient
-// query failure should leave the gauge showing its last reading, not drop it to
-// 0/LOW, which would read as "the attack stopped".
-func (s *Server) threatBlockCached() (*threatBlock, error) {
-	s.threatMu.Lock()
-	defer s.threatMu.Unlock()
-	if s.threatCached != nil && time.Since(s.threatAt) < statsTTL {
-		return s.threatCached, nil
+const sensorBaselineRetry = 5 * time.Minute
+
+func (s *Server) sensorActivityCached(refreshBaseline bool) *sensorActivityBlock {
+	s.sensorMu.Lock()
+	defer s.sensorMu.Unlock()
+	now := time.Now().UTC()
+	since := now.Add(-sensorActivityWindow)
+	end := store.ActivityBaselineEnd(since)
+	if refreshBaseline {
+		s.refreshSensorBaseline(now, end)
 	}
-	act, err := s.st.WindowActivitySince(time.Now().Add(-threatWindow))
+	if s.sensorCached != nil && now.Sub(s.sensorAt) < statsTTL {
+		return s.sensorCached
+	}
+	act, err := s.st.WindowActivityBetween(since, now)
 	if err != nil {
-		return s.threatCached, err
+		// Keep the last timestamped reading; never report a query failure as
+		// a quiet sensor.
+		logOperationError("sensor activity", err)
+		return s.sensorCached
 	}
-	b := buildThreatBlock(act, threatWindow)
-	s.threatCached = &b
-	s.threatAt = time.Now()
-	return s.threatCached, nil
+	var baseline *store.ActivityBaseline
+	if s.sensorBaselineEnd.Equal(end) {
+		baseline = s.sensorBaseline
+	}
+	b := buildSensorActivityBlock(act, baseline)
+	s.sensorCached = &b
+	s.sensorAt = now
+	return s.sensorCached
+}
+
+// refreshSensorBaseline is called with sensorMu held. Retrying admits delayed
+// backfill, but never blocks live counts or publishes a partial read on drain.
+func (s *Server) refreshSensorBaseline(now, end time.Time) {
+	if s.sensorBaselineBusy ||
+		(s.sensorBaselineEnd.Equal(end) && now.Sub(s.sensorBaselineTried) < sensorBaselineRetry) ||
+		!s.bg.enter() {
+		return
+	}
+	if !s.sensorBaselineEnd.Equal(end) {
+		s.sensorBaseline = nil
+	}
+	s.sensorBaselineEnd, s.sensorBaselineTried, s.sensorBaselineBusy = end, now, true
+	ctx := s.bg.context()
+	go func() {
+		defer s.bg.leave()
+		b, err := s.st.ReadActivityBaseline(ctx, end)
+		s.sensorMu.Lock()
+		defer s.sensorMu.Unlock()
+		s.sensorBaselineBusy = false
+		if err == nil && ctx.Err() == nil {
+			s.sensorBaseline = &b
+		}
+	}()
 }
 
 type dashExtra struct {
@@ -1113,6 +1147,11 @@ func (s *Server) routes() *http.ServeMux {
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(cobeBootJS)
 	})
+	mux.HandleFunc("/sensor-activity.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(sensorActivityJS)
+	})
 	mux.HandleFunc("/intel-research.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
@@ -1170,34 +1209,26 @@ func (s *Server) RunContext(ctx context.Context) error {
 		s.testRoutes(mux)
 	}
 
-	// With SHARDLURE_DASH_TOKEN unset every /api/* endpoint is open —
-	// including the credential/password wordlist export. (/debug/* is the
-	// exception: guardDebug still requires a loopback peer in open mode.)
-	// The dashboard is meant to live on Tailscale/loopback.
-	//
-	// Fail CLOSED for the one config that's almost certainly a mistake: an
-	// unauthenticated bind to a public, routable address (exposing credential
-	// exports to the internet). Loopback / private / CGNAT (Tailscale) / and
-	// the bare ":port" / 0.0.0.0 "behind a firewall" case stay a warning, to
-	// preserve the documented "token is optional defense-in-depth" behavior.
+	// Tokenless mode still exposes operational data to callers on the
+	// allowed network. The credential wordlist always requires a token and
+	// debug endpoints require loopback in open mode. Keep wildcard and
+	// explicit public binds fail-closed.
 	if s.dashboardToken() == "" {
 		if host := listenHostIP(s.addr); host != nil && isPublicIP(host) {
 			return fmt.Errorf("refusing to start: dashboard would bind a PUBLIC address (%s) with no "+
-				"SHARDLURE_DASH_TOKEN set - credential exports would be world-readable. "+
+				"SHARDLURE_DASH_TOKEN set. "+
 				"Set a token, or bind to loopback/Tailscale", s.addr)
 		}
 		// Also fail for wildcard / unresolved addresses without a token.
 		if listenHostIP(s.addr) == nil {
 			return fmt.Errorf("refusing to start: dashboard would bind a WILDCARD address (%s) with no "+
-				"SHARDLURE_DASH_TOKEN set - credential exports would be world-readable. "+
+				"SHARDLURE_DASH_TOKEN set. "+
 				"Set a token, or bind to an explicit loopback address", s.addr)
 		}
-		// Note: /debug/* is NOT part of this exposure — guardDebug restricts it
-		// to loopback peers whenever the token is unset, so the warning
-		// deliberately no longer claims pprof is world-readable.
+		// Other operational data is still visible to anyone on the allowed bind.
 		fmt.Fprintln(os.Stderr,
 			"shardlure: WARNING dashboard is UNAUTHENTICATED (SHARDLURE_DASH_TOKEN unset) — "+
-				"credential exports are world-readable to anyone who can reach this port "+
+				"wordlists are locked; other dashboard data is visible to anyone who can reach this port "+
 				"(/debug/* stays loopback-only). "+
 				"Keep it on Tailscale/loopback or set SHARDLURE_DASH_TOKEN.")
 	}
@@ -1487,24 +1518,20 @@ func (s *Server) requirePageAuth(w http.ResponseWriter, r *http.Request) bool {
 }
 
 type dashboardResponse struct {
-	GeneratedAt  string            `json:"generatedAt"`
-	Summary      summaryBlock      `json:"summary"`
-	Recent       []recentRecord    `json:"recent"`
-	Connection   *globeConnection  `json:"connection,omitempty"`
-	Sessions     []shellSessionRow `json:"sessions"`
-	TopIPs       []topIPRow        `json:"topIps"`
-	TopUsers     []topUserRow      `json:"topUsers"`
-	TopCommands  []topCommandRow   `json:"topCommands"`
-	TopCountries []topCountryRow   `json:"topCountries"`
-	Hourly       []hourPoint       `json:"hourly"`
-	IntentCounts []labelCountRow   `json:"intentCounts"`
-	KindCounts   []labelCountRow   `json:"kindCounts"`
-	Home         homePoint         `json:"home"`
-	// Threat is the SAME server-scored block /api/intel serves, from the same
-	// 10s cache. Both dashboards render a Threat Level panel, and they used to
-	// each compute it in their own template - so the fix for the frozen gauge
-	// landed in one page and left the other reading a stale formula.
-	Threat *threatBlock `json:"threat,omitempty"`
+	GeneratedAt    string               `json:"generatedAt"`
+	Summary        summaryBlock         `json:"summary"`
+	Recent         []recentRecord       `json:"recent"`
+	Connection     *globeConnection     `json:"connection,omitempty"`
+	Sessions       []shellSessionRow    `json:"sessions"`
+	TopIPs         []topIPRow           `json:"topIps"`
+	TopUsers       []topUserRow         `json:"topUsers"`
+	TopCommands    []topCommandRow      `json:"topCommands"`
+	TopCountries   []topCountryRow      `json:"topCountries"`
+	Hourly         []hourPoint          `json:"hourly"`
+	IntentCounts   []labelCountRow      `json:"intentCounts"`
+	KindCounts     []labelCountRow      `json:"kindCounts"`
+	Home           homePoint            `json:"home"`
+	SensorActivity *sensorActivityBlock `json:"sensor_activity,omitempty"`
 }
 
 // globeConnection is the latest connection: the newest public source in the
@@ -1651,12 +1678,7 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	cowrieUptime := int64(-1) // -1 = unknown; never silently render 0
 	var topIPs, topUsers, topCommands []store.CountRow
 	var intentCounts, kindCounts []labelCountRow
-	// Shares /api/intel's cache entry, so serving both dashboards costs one
-	// query per 10s regardless of how many tabs are open.
-	var threat *threatBlock
-	if tb, err := s.threatBlockCached(); err == nil {
-		threat = tb
-	}
+	sensorActivity := s.sensorActivityCached(true)
 	if stats, err := s.summaryStatsCached(); err == nil {
 		ec, ac, uniqueIPs, countries = stats.Events, stats.Actors, stats.UniqueIPs, stats.Countries
 		topIPs, topUsers, topCommands = stats.TopIPs, stats.TopUsers, stats.TopCommands
@@ -1682,10 +1704,10 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			EventCount: ec,
 			ActorCount: ac,
 		},
-		IntentCounts: intentCounts,
-		KindCounts:   kindCounts,
-		Threat:       threat,
-		Home:         s.homeLive(),
+		IntentCounts:   intentCounts,
+		KindCounts:     kindCounts,
+		SensorActivity: sensorActivity,
+		Home:           s.homeLive(),
 	}
 
 	countryStats := map[string]*topCountryRow{}
@@ -1891,6 +1913,7 @@ func (s *Server) registerCampaignRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/intel/campaign/evidence", s.guardRead(s.handleCampaignTrail))
 	mux.HandleFunc("/api/intel/scripts", s.guardRead(s.handleScripts))
 	mux.HandleFunc("/api/intel/script", s.guardRead(s.handleScript))
+	mux.HandleFunc("/api/intel/behavior-leads", s.guardRead(s.handleBehaviorLeads))
 	mux.HandleFunc("/api/intel/campaign/edit", s.guard(s.handleCampaignEdit))
 	mux.HandleFunc("/api/intel/campaign/otx", s.guardRead(s.handleCampaignOTX))
 	mux.HandleFunc("/api/intel/campaign/otx/review", s.guard(s.handleCampaignOTXReview))

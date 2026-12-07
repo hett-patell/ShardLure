@@ -29,7 +29,7 @@ func campaignServer(t *testing.T) (*Server, *http.ServeMux) {
 
 func TestCampaignRoutesMethods(t *testing.T) {
 	_, mux := campaignServer(t)
-	for _, p := range []string{"/api/intel/campaigns", "/api/intel/scripts", "/api/intel/campaign?id=c-0123456789ab"} {
+	for _, p := range []string{"/api/intel/campaigns", "/api/intel/scripts", "/api/intel/campaign?id=c-0123456789ab", "/api/intel/behavior-leads"} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, nil))
 		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") == "" {
@@ -55,7 +55,7 @@ func TestCampaignRoutesRequireTokenWhenSet(t *testing.T) {
 	}
 	mux := http.NewServeMux()
 	s.registerCampaignRoutes(mux)
-	for _, p := range []string{"/api/intel/campaigns", "/api/intel/campaign?id=c-0123456789ab", "/api/intel/scripts", "/api/intel/script?fp=" + strings.Repeat("a", 64)} {
+	for _, p := range []string{"/api/intel/campaigns", "/api/intel/campaign?id=c-0123456789ab", "/api/intel/behavior-leads", "/api/intel/scripts", "/api/intel/script?fp=" + strings.Repeat("a", 64)} {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
 		if rec.Code != http.StatusUnauthorized {
@@ -66,6 +66,73 @@ func TestCampaignRoutesRequireTokenWhenSet(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/intel/campaign/edit", strings.NewReader("id=c-0123456789ab&action=rename&arg=x")))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("edit without token = %d", rec.Code)
+	}
+}
+
+func TestCampaignCorroborationObservedLinksJSON(t *testing.T) {
+	s, mux := campaignServer(t)
+	const id = "c-0123456789ab"
+	rows := []store.CampaignRow{{ID: id, AnchorKind: "ssh_key", AnchorValue: "presentation-only", Actors: 2,
+		Members: []store.CampaignMemberRow{
+			{ActorID: "cowrie:a", Reasons: `[{"Kind":"ssh_key","Value":"presentation-only"},{"Kind":"payload","Value":"matching-payload"}]`},
+			{ActorID: "cowrie:b", Reasons: `[{"Kind":"payload","Value":"matching-payload"},{"Kind":"payload","Value":"matching-payload"}]`},
+		},
+	}}
+	if err := s.st.SaveGrouping(context.Background(), rows, nil, nil, 0); err != nil {
+		t.Fatal(err)
+	}
+	type rowJSON struct {
+		ObservedLinks map[string]int `json:"observedLinks"`
+	}
+	var list struct {
+		Campaigns []rowJSON `json:"campaigns"`
+	}
+	getJSON(t, mux, "/api/intel/campaigns", &list)
+	if len(list.Campaigns) != 1 {
+		t.Fatalf("campaigns = %+v", list.Campaigns)
+	}
+	var detail rowJSON
+	getJSON(t, mux, "/api/intel/campaign?id="+id, &detail)
+	for _, row := range []rowJSON{list.Campaigns[0], detail} {
+		if len(row.ObservedLinks) != 1 || row.ObservedLinks["payload"] != 1 {
+			t.Fatalf("observedLinks = %+v; want only one payload, not the anchor", row.ObservedLinks)
+		}
+	}
+}
+
+func TestCampaignCorroborationBehaviorLeadsJSON(t *testing.T) {
+	_, mux, _, raw := listTotalsServer(t)
+	fp := strings.Repeat("a", 64)
+	now := time.Now().UTC().Truncate(time.Second)
+	recent := now.Add(-10 * time.Minute)
+	stamp := store.CanonicalEventTime(recent)
+	const command = "test command not included in lead response"
+	if _, err := raw.Exec(`INSERT INTO scripts(fingerprint,normalized,display,command_count,distinctive,first_seen,last_seen)
+VALUES(?,?,?,5,1,?,?)`, fp, command, command, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`INSERT INTO session_scripts(session_id,actor_id,src_ip,first_seen,last_seen,updated_at,settled_at,fingerprint)
+VALUES('s1','cowrie:a','203.0.113.1',?1,?1,?1,?1,?2),('s2','cowrie:a','203.0.113.2',?1,?1,?1,?1,?2)`, stamp, fp); err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intel/behavior-leads?window=1h&limit=1", nil))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), command) {
+		t.Fatalf("behavior leads = %d %s", rec.Code, rec.Body)
+	}
+	var out struct {
+		GeneratedAt string             `json:"generatedAt"`
+		Since       string             `json:"since"`
+		Leads       []behaviorLeadJSON `json:"leads"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	generated, genErr := time.Parse(time.RFC3339, out.GeneratedAt)
+	since, sinceErr := time.Parse(time.RFC3339, out.Since)
+	want := behaviorLeadJSON{Fingerprint: fp, Sessions: 2, IPs: 2, Actors: 1, FirstSeen: campaignJSONTime(recent), LastSeen: campaignJSONTime(recent)}
+	if genErr != nil || sinceErr != nil || generated.Sub(since) != time.Hour || len(out.Leads) != 1 || out.Leads[0] != want {
+		t.Fatalf("behavior leads = %+v; want one lead %+v in one-hour scope", out, want)
 	}
 }
 

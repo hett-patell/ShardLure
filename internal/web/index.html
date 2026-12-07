@@ -365,16 +365,24 @@
   </section>
 
   <section class="panel landing-threat">
-    <h2 id="threat-title">Threat level</h2>
-    <div class="threat-meter" id="threat-gauge" data-level="1">
-      <div class="threat-read"><span class="threat-val" id="gauge-val">0</span><span class="threat-of">/ 100</span><span class="threat-lbl" id="gauge-lbl">Low</span></div>
-      <div class="threat-bar" id="gauge-bar" role="meter" aria-labelledby="threat-title" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="threat-fill" id="gauge-fill"></span></div>
-      <div class="gauge-breakdown" id="gauge-breakdown"></div>
+    <h2>Sensor activity</h2>
+    <div id="sensor-activity">
+      <div class="sensor-headline"><strong id="sensor-connected">—</strong><span>Connected Cowrie sessions · last 24h</span></div>
+      <p class="sensor-baseline" id="sensor-baseline">Loading local baseline…</p>
+      <dl class="sensor-signals">
+        <div><dt>Accepted</dt><dd id="sensor-accepted">—</dd></div>
+        <div><dt>Commands</dt><dd id="sensor-commands">—</dd></div>
+        <div><dt>Upload signals</dt><dd id="sensor-upload">—</dd></div>
+        <div><dt>Download signals</dt><dd id="sensor-download">—</dd></div>
+        <div><dt>Tunnel signals</dt><dd id="sensor-tunnel">—</dd></div>
+      </dl>
+      <p class="sensor-footer">Host SSH acceptances (separate): <strong id="sensor-journal">—</strong> · as of <time id="sensor-as-of">—</time></p>
     </div>
   </section>
 </main>
 <!-- geoip-attribution -->
 
+<script src="/sensor-activity.js"></script>
 <script>
 /* ==== Theme (Obsidian / Kiln) ==== */
 // Starts unset so the first applyTheme always runs and wakes the globe.
@@ -614,7 +622,7 @@ const scheduleWidgetLayout = (() => {
   const panelNames = new Map([
     ['.rail-feed', 'Live feed'], ['.sparkline', 'Events per hour'],
     ['.rail-topips', 'Top source addresses'], ['.landing-health', 'Honeypot'],
-    ['.landing-threat', 'Threat level'],
+    ['.landing-threat', 'Sensor activity'],
   ]);
   const reset = document.getElementById('reset-widgets');
   const status = document.getElementById('widget-move-status');
@@ -891,40 +899,6 @@ function renderFeed(rows) {
   });
 }
 
-function renderGauge(threat) {
-  /* Draw only. Scoring is server-side in internal/web/threat.go and shared with
-   * /api/intel, deliberately: this page and intel.html each used to compute the
-   * gauge in their own template from all-time cumulative totals, so the value
-   * ratcheted to a constant (52 for months) AND the fix had to be applied twice.
-   * Keeping the arithmetic in Go means there is one calibration, unit-tested
-   * against real history, and these two panels cannot disagree. */
-  if (!threat) return;                       // keep the last reading on a hiccup
-  var score = Math.max(0, Math.min(100, threat.score || 0));
-  var level = score <= 20 ? 2 : score <= 45 ? 3 : score <= 70 ? 4 : 5;
-  var label = sentence(threat.label || '');
-  document.getElementById('threat-gauge').dataset.level = level;
-  document.getElementById('gauge-fill').style.width = score + '%';
-  document.getElementById('gauge-val').textContent = score;
-  document.getElementById('gauge-lbl').textContent = label;
-  var bar = document.getElementById('gauge-bar');
-  bar.setAttribute('aria-valuenow', score);
-  bar.setAttribute('aria-valuetext', score + ' of 100, ' + label.toLowerCase());
-
-  var bd = document.getElementById('gauge-breakdown');
-  if (!bd) return;
-  var rows = (threat.components || []).map(function (c) {
-    /* A capped factor is flagged: at the ceiling further escalation cannot move
-     * the score, which is exactly the failure the old gauge hid. */
-    var cap = c.capped ? ' title="at ceiling: further escalation will not raise this factor"' : '';
-    var mark = c.capped ? ' \u2191' : '';
-    return '<div class="gb-row"' + cap + '><span>' + esc(c.label) + '</span>' +
-           '<span class="gb-val">' + c.score + '/' + c.max + mark + '</span></div>';
-  }).join('');
-  /* Footer reports the WINDOW measured, not lifetime totals. */
-  bd.innerHTML = rows +
-    '<div class="gb-row gb-foot"><span>last '+(threat.windowHours||24)+'h \u00b7 '+fmt(threat.events||0)+' events \u00b7 '+
-      fmt(threat.uniqueIps||0)+' IPs</span></div>';
-}
 
 /* Compact duration: 3d 15h / 2h 14m / 47s. Used by the Honeypot panel. */
 function dur(sec) {
@@ -1055,7 +1029,7 @@ async function refresh() {
     var gen = document.getElementById('gen-at');
     gen.textContent = new Date(d.generatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
     gen.setAttribute('datetime', d.generatedAt || '');
-    renderGauge(d.threat);
+    renderSensorActivity(d.sensor_activity);
 
     renderTopIPs(d.topIps);
     renderFeed(recent);

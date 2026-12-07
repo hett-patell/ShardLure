@@ -23,8 +23,22 @@ import (
 )
 
 func TestFunnelWindowCopiesEveryField(t *testing.T) {
-	c := store.FunnelCounts{Connected: 1, LoggedIn: 2, RanCommands: 3, DownloadAttempt: 4, Captured: 5, NewPayloads: 6, SharedBazaar: 7, SharedURLhaus: 8, SharedThreatFox: 9}
-	want := observability.FunnelWindow{Connected: 1, LoggedIn: 2, RanCommands: 3, DownloadAttempt: 4, Captured: 5, NewPayloads: 6, SharedBazaar: 7, SharedURLhaus: 8, SharedThreatFox: 9}
+	c := store.FunnelCounts{
+		Connected: 1, AuthFailed: 2, LoggedIn: 3, RanCommands: 4, Tunnel: 5, DownloadAttempt: 6,
+		Captured: 7, NewPayloads: 8, SharedBazaar: 9, SharedURLhaus: 10, SharedThreatFox: 11,
+		UploadEvents: 12, DownloadEvents: 13,
+		UploadArchived: 14, UploadPending: 15, UploadRejected: 16,
+		DownloadArchived: 17, DownloadPending: 18, DownloadRejected: 19,
+		UploadHashes: 20, DownloadHashes: 21,
+	}
+	want := observability.FunnelWindow{
+		Connected: 1, AuthFailed: 2, LoggedIn: 3, RanCommands: 4, Tunnel: 5, DownloadAttempt: 6,
+		Captured: 7, NewPayloads: 8, SharedBazaar: 9, SharedURLhaus: 10, SharedThreatFox: 11,
+		UploadEvents: 12, DownloadEvents: 13,
+		UploadArchived: 14, UploadPending: 15, UploadRejected: 16,
+		DownloadArchived: 17, DownloadPending: 18, DownloadRejected: 19,
+		UploadHashes: 20, DownloadHashes: 21,
+	}
 	if got := funnelWindow(c); got != want {
 		t.Fatalf("funnelWindow = %+v, want %+v", got, want)
 	}

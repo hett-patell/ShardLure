@@ -36,6 +36,9 @@ var cobeGlobeJS []byte
 //go:embed cobe-boot.js
 var cobeBootJS []byte
 
+//go:embed sensor-activity.js
+var sensorActivityJS []byte
+
 //go:embed intel-research.js
 var intelResearchJS []byte
 

@@ -10,7 +10,7 @@ func (s *Server) WarmCaches(ctx context.Context) error {
 	steps := []func(){
 		s.refreshHASSHCoverage,
 		func() { _, _ = s.summaryStatsCached() },
-		func() { _, _ = s.threatBlockCached() },
+		func() { s.sensorActivityCached(false) },
 		func() { s.dashExtraCachedValues() },
 		func() { s.topCountriesCached() },
 		func() { s.recentRatesCached() },

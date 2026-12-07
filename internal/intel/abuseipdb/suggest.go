@@ -103,7 +103,7 @@ func Suggest(inputs []SuggestInput, admin *netmatch.Set, minProbe int, limit int
 		if alreadyReported != nil && alreadyReported(cand.SrcIP) {
 			continue
 		}
-		pr, reasons := scoreOne(SuggestInput{Cand: cand}, now)
+		pr, reasons := scoreOne(SuggestInput{Cand: cand}, now, true)
 		out = append(out, Suggestion{
 			SrcIP:           cand.SrcIP,
 			Playbook:        cand.Playbook,
@@ -135,7 +135,7 @@ func Suggest(inputs []SuggestInput, admin *netmatch.Set, minProbe int, limit int
 }
 
 // scoreOne computes the 0-100 composite and the reasons that dominated it.
-func scoreOne(in SuggestInput, now time.Time) (int, []string) {
+func scoreOne(in SuggestInput, now time.Time, explain bool) (int, []string) {
 	c := in.Cand
 
 	confidence := float64(clampInt(c.ProbeScore, 0, 100)) / 100.0
@@ -157,6 +157,9 @@ func scoreOne(in SuggestInput, now time.Time) (int, []string) {
 	score := wConfidence*confidence + wRecency*recency +
 		wAggression*aggression + wBreadth*breadth + wVolume*volume
 	priority := clampInt(int(math.Round(score)), 0, 100)
+	if !explain {
+		return priority, nil
+	}
 
 	// Reasons: surface the two or three signals that contributed most, so the
 	// operator understands the ranking without reading the weights.

@@ -53,6 +53,7 @@ type CampaignSummary struct {
 	FirstSeen, LastSeen     time.Time
 	Kinds                   []string
 	Search                  string
+	ObservedLinks           CampaignObservedLinks
 }
 
 type CampaignMemberDetail struct {
@@ -608,14 +609,19 @@ func (s *Store) ListCampaigns(ctx context.Context, limit int) ([]CampaignSummary
 	if limit <= 0 || limit > 1000 {
 		limit = 200
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT `+campaignSummaryColumns+` FROM campaigns c ORDER BY c.last_seen DESC, c.id LIMIT ?`, limit)
+	// Choose the page before inspecting reasons; an unlisted campaign's
+	// memberships are not read by the observed-link aggregate.
+	rows, err := s.db.QueryContext(ctx, `WITH page AS MATERIALIZED (
+SELECT `+campaignSummaryColumns+` FROM campaigns c ORDER BY c.last_seen DESC, c.id LIMIT ?
+)
+SELECT `+campaignSummaryColumns+`, `+campaignObservedLinksColumn+` FROM page c ORDER BY c.last_seen DESC, c.id`, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []CampaignSummary
 	for rows.Next() {
-		c, err := scanCampaignSummary(rows)
+		c, err := scanCampaignSummaryWithLinks(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -695,9 +701,9 @@ WHERE lower(name)=lower(?1) OR lower(suggested_name)=lower(?1) ORDER BY id`)
 			return d, &AmbiguousCampaignError{Name: idOrName, IDs: ids}
 		}
 	}
-	row := tx.QueryRowContext(ctx, `SELECT `+campaignSummaryColumns+`, c.notes, c.anchor_kind, c.anchor_value FROM campaigns c
-WHERE c.id=?`, id)
-	summary, err := scanCampaignSummary(row, &d.Notes, &d.AnchorKind, &d.AnchorValue)
+	row := tx.QueryRowContext(ctx, `SELECT `+campaignSummaryColumns+`, `+campaignObservedLinksColumn+`,
+c.notes, c.anchor_kind, c.anchor_value FROM campaigns c WHERE c.id=?`, id)
+	summary, err := scanCampaignSummaryWithLinks(row, &d.Notes, &d.AnchorKind, &d.AnchorValue)
 	if err != nil {
 		return d, err // sql.ErrNoRows when absent
 	}

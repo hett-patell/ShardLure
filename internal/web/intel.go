@@ -15,22 +15,20 @@ import (
 )
 
 type intelResponse struct {
-	GeneratedAt    string          `json:"generatedAt"`
-	StartedAt      string          `json:"startedAt"`     // RFC3339 process start time
-	UptimeSeconds  int64           `json:"uptimeSeconds"` // seconds the live process has been running
-	Summary        summaryBlock    `json:"summary"`
-	TopCountries   []topCountryRow `json:"topCountries"` // true attack geography (all events by country)
-	Radar          []radarRow      `json:"radar"`        // top actors by attempts/hour (brute-force radar)
-	KindCounts     []labelCountRow `json:"kindCounts"`
-	IntentCounts   []labelCountRow `json:"intentCounts"`
-	PlaybookCounts []labelCountRow `json:"playbookCounts"`
-	SourceCounts   []labelCountRow `json:"sourceCounts"`
-	Heatmap        []heatmapCell   `json:"heatmap"`
-	Actors         []intelActorRow `json:"actors"`
-	RecentCommands []commandRow    `json:"recentCommands"`
-	// Threat is scored server-side over a bounded window; see threat.go for why
-	// the old client-side scoring over cumulative totals could not move.
-	Threat *threatBlock `json:"threat,omitempty"`
+	GeneratedAt    string               `json:"generatedAt"`
+	StartedAt      string               `json:"startedAt"`     // RFC3339 process start time
+	UptimeSeconds  int64                `json:"uptimeSeconds"` // seconds the live process has been running
+	Summary        summaryBlock         `json:"summary"`
+	TopCountries   []topCountryRow      `json:"topCountries"` // true attack geography (all events by country)
+	Radar          []radarRow           `json:"radar"`        // top actors by attempts/hour (brute-force radar)
+	KindCounts     []labelCountRow      `json:"kindCounts"`
+	IntentCounts   []labelCountRow      `json:"intentCounts"`
+	PlaybookCounts []labelCountRow      `json:"playbookCounts"`
+	SourceCounts   []labelCountRow      `json:"sourceCounts"`
+	Heatmap        []heatmapCell        `json:"heatmap"`
+	Actors         []intelActorRow      `json:"actors"`
+	RecentCommands []commandRow         `json:"recentCommands"`
+	SensorActivity *sensorActivityBlock `json:"sensor_activity,omitempty"`
 }
 
 type labelCountRow struct {
@@ -152,11 +150,7 @@ func (s *Server) handleIntel(w http.ResponseWriter, r *http.Request) {
 	// IP outside that slice — e.g. 64k hits from Brazil — vanished from the
 	// chart). Authoritative SQL aggregation joined to the geo cache, cached and
 	// shared with /api/dashboard so it isn't run twice per page load.
-	// Threat gauge. A failure here must not fail the whole intel page: the field
-	// is omitempty and the client keeps its previous reading.
-	if tb, err := s.threatBlockCached(); err == nil && tb != nil {
-		resp.Threat = tb
-	}
+	resp.SensorActivity = s.sensorActivityCached(true)
 	resp.TopCountries = append(resp.TopCountries, s.topCountriesCached()...)
 	// Brute-Force Radar: the most aggressive actors across ALL actors (was derived
 	// client-side from the recent-80 actor slice, so it showed ~171/h when the

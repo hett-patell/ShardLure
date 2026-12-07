@@ -2,6 +2,8 @@ package store
 
 import (
 	"context"
+	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
@@ -129,7 +131,10 @@ func TestPayloadFunnelCountsEachStage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := FunnelCounts{Connected: 4, LoggedIn: 2, RanCommands: 2, DownloadAttempt: 2, Captured: 2, NewPayloads: 1, SharedBazaar: 1, SharedURLhaus: 2, SharedThreatFox: 1}
+	// s4 is an upload event with no capture job: the event count and the
+	// untracked (pending) classification are telemetry, separate from stages.
+	want := FunnelCounts{Connected: 4, LoggedIn: 2, RanCommands: 2, DownloadAttempt: 2, Captured: 2, NewPayloads: 1, SharedBazaar: 1, SharedURLhaus: 2, SharedThreatFox: 1,
+		UploadEvents: 1, UploadPending: 1}
 	if got != want {
 		t.Fatalf("funnel = %+v, want %+v", got, want)
 	}
@@ -189,5 +194,210 @@ func TestPayloadFunnelHonoursCancellation(t *testing.T) {
 	cancel()
 	if _, err := s.PayloadFunnel(ctx, time.Now().Add(-time.Hour), SharePolicy{MinBytes: 64, Origins: []string{"quarantine_fetch"}}); err == nil {
 		t.Fatal("a cancelled context must abort the funnel query")
+	}
+}
+
+// funnelFileJob inserts a capture job for an event. The tests below exercise
+// classification only; no worker runs in them.
+func funnelFileJob(t *testing.T, s *Store, eventID int64, state, resultSHA string) {
+	t.Helper()
+	now := captureTime(time.Now().UTC())
+	if _, err := s.db.Exec(`INSERT INTO capture_file_jobs(event_id,state,result_sha256,next_attempt_at,created_at,updated_at)
+VALUES(?,?,?,?,?,?)`, eventID, state, resultSHA, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTransferTelemetryCountsDirectionsAndOutcomes pins the direction split
+// and the three archive-outcome buckets. Every file event is classified exactly
+// once, including events with no capture job (untracked counts as pending) and
+// events outside the window or from the journal, which must not count at all.
+func TestTransferTelemetryCountsDirectionsAndOutcomes(t *testing.T) {
+	s := newTestStore(t, "funnel-transfer.db")
+	if err := s.ensureFileCaptureTable(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	since := now.Add(-24 * time.Hour)
+	in := now.Add(-time.Hour)
+	old := now.Add(-48 * time.Hour)
+
+	uploadArch1 := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u1", "")
+	uploadArch2 := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u2", "")
+	uploadPending := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u3", "")
+	funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "", "") // untracked, without a session
+	uploadRejected := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u5", "")
+	uploadFailed := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u6", "")
+	uploadEmptyHash := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u7", "")
+
+	downloadArch := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileDown, "d1", "")
+	downloadPending := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileDown, "d2", "")
+	downloadUntracked := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileDown, "d3", "")
+	downloadFailed := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileDown, "d4", "")
+
+	outside := funnelEventFrom(t, s, old, models.SourceCowrie, models.KindFileUp, "u-old", "")
+	journal := funnelEventFrom(t, s, in, models.SourceJournal, models.KindFileDown, "j1", "")
+
+	funnelFileJob(t, s, uploadArch1, "archived", "aaaa")
+	funnelFileJob(t, s, uploadArch2, "archived", "aaaa")
+	funnelFileJob(t, s, uploadPending, "retry", "")
+	funnelFileJob(t, s, uploadRejected, "rejected", "")
+	funnelFileJob(t, s, uploadFailed, "failed", "")
+	funnelFileJob(t, s, uploadEmptyHash, "archived", "")
+	funnelFileJob(t, s, downloadArch, "archived", "bbbb")
+	funnelFileJob(t, s, downloadPending, "pending", "")
+	funnelFileJob(t, s, downloadFailed, "failed", "")
+	funnelFileJob(t, s, outside, "archived", "cccc")
+	funnelFileJob(t, s, journal, "archived", "dddd")
+	// The upload without a session is still an event, not an extra session.
+	_ = downloadUntracked // no job: counts as pending/untracked
+
+	// Session activity is independent of the transfer split; a tunnel and
+	// failed logins must not inflate accepted/command counts.
+	funnelEvent(t, s, in, models.KindFailedPass, "a1", "")
+	funnelEvent(t, s, in, models.KindInvalidUser, "a2", "")
+	funnelEvent(t, s, in, models.KindTunnel, "t1", "")
+
+	got, err := s.PayloadFunnel(context.Background(), since, funnelPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := FunnelCounts{
+		AuthFailed: 2, Tunnel: 1, DownloadAttempt: 10,
+		UploadEvents: 7, DownloadEvents: 4,
+		UploadArchived: 3, UploadPending: 2, UploadRejected: 2,
+		DownloadArchived: 1, DownloadPending: 2, DownloadRejected: 1,
+		UploadHashes: 1, DownloadHashes: 1,
+	}
+	if got != want {
+		t.Fatalf("telemetry = %+v, want %+v", got, want)
+	}
+	for _, dir := range []struct {
+		events, archived, pending, rejected int64
+		name                                string
+	}{
+		{got.UploadEvents, got.UploadArchived, got.UploadPending, got.UploadRejected, "upload"},
+		{got.DownloadEvents, got.DownloadArchived, got.DownloadPending, got.DownloadRejected, "download"},
+	} {
+		if dir.events != dir.archived+dir.pending+dir.rejected {
+			t.Fatalf("%s events = %d, want archived+pending+rejected = %d (%+v)", dir.name, dir.events, dir.archived+dir.pending+dir.rejected, got)
+		}
+	}
+}
+
+// TestTransferTelemetryPayloadDirections pins that an artifact hash's direction
+// comes from archived capture jobs linked to Cowrie events, not from the
+// artifact's origin or URL. Pending-only, out-of-window, journal and unhashed
+// jobs must stay unknown.
+func TestTransferTelemetryPayloadDirections(t *testing.T) {
+	s := newTestStore(t, "funnel-directions.db")
+	if err := s.ensureFileCaptureTable(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	since := now.Add(-24 * time.Hour)
+	in := now.Add(-time.Hour)
+	old := now.Add(-48 * time.Hour)
+
+	up1 := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u1", "")
+	up2 := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u2", "")
+	down := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileDown, "d1", "")
+	upOnly := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u3", "")
+	downOnly := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileDown, "d2", "")
+	pending := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "p1", "")
+	outside := funnelEventFrom(t, s, old, models.SourceCowrie, models.KindFileDown, "d-old", "")
+	journal := funnelEventFrom(t, s, in, models.SourceJournal, models.KindFileUp, "j1", "")
+	empty := funnelEventFrom(t, s, in, models.SourceCowrie, models.KindFileUp, "u4", "")
+
+	// aaaa was both uploaded twice and downloaded once: direction "both".
+	funnelFileJob(t, s, up1, "archived", "aaaa")
+	funnelFileJob(t, s, up2, "archived", "aaaa")
+	funnelFileJob(t, s, down, "archived", "aaaa")
+	funnelFileJob(t, s, upOnly, "archived", "eeee")
+	funnelFileJob(t, s, downOnly, "archived", "bbbb")
+	funnelFileJob(t, s, pending, "pending", "cccc")
+	funnelFileJob(t, s, outside, "archived", "dddd")
+	funnelFileJob(t, s, journal, "archived", "ffff")
+	funnelFileJob(t, s, empty, "archived", "")
+
+	got, err := s.PayloadTransferDirections(context.Background(), since,
+		[]string{"aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "", "aaaa"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]PayloadTransferDirection{
+		"aaaa": {Uploads: 2, Downloads: 1},
+		"bbbb": {Downloads: 1},
+		"eeee": {Uploads: 1},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("directions = %+v, want %+v", got, want)
+	}
+	for sha, d := range want {
+		if got[sha] != d {
+			t.Fatalf("%s = %+v, want %+v (all: %+v)", sha, got[sha], d, got)
+		}
+	}
+	for sha, label := range map[string]string{"aaaa": "both", "bbbb": "download", "eeee": "upload"} {
+		if l := got[sha].Label(); l != label {
+			t.Fatalf("%s label = %q, want %q", sha, l, label)
+		}
+	}
+	for _, unknown := range []string{"cccc", "dddd", "ffff", "0000"} {
+		if _, ok := got[unknown]; ok {
+			t.Fatalf("%s must stay unknown: %+v", unknown, got)
+		}
+		if l := got[unknown].Label(); l != "" {
+			t.Fatalf("missing %s label = %q, want empty", unknown, l)
+		}
+	}
+}
+
+func TestTransferTelemetryDirectionsMaximumLibraryPage(t *testing.T) {
+	s := newTestStore(t, "funnel-directions-page.db")
+	if err := s.ensureFileCaptureTable(); err != nil {
+		t.Fatal(err)
+	}
+	const n = 1000
+	now := time.Now().UTC()
+	hashes := make([]string, n)
+	if err := s.WithTx(func(tx *sql.Tx) error {
+		for i := 0; i < n; i++ {
+			e := &models.Event{TS: now.Add(-time.Hour), Source: models.SourceCowrie, Kind: models.KindFileUp, SrcIP: "203.0.113.9", SessionID: "batch"}
+			if err := insertEvent(tx, e); err != nil {
+				return err
+			}
+			sha := fmt.Sprintf("%064x", i)
+			hashes[i] = sha
+			stamp := captureTime(now)
+			if _, err := tx.Exec(`INSERT INTO capture_file_jobs(event_id,state,result_sha256,next_attempt_at,created_at,updated_at)
+VALUES(?, 'archived', ?, ?, ?, ?)`, e.ID, sha, stamp, stamp, stamp); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.PayloadTransferDirections(context.Background(), now.Add(-24*time.Hour), hashes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != n {
+		t.Fatalf("directions = %d, want %d", len(got), n)
+	}
+	for _, sha := range hashes {
+		if d := got[sha]; d.Uploads != 1 || d.Downloads != 0 {
+			t.Fatalf("%s = %+v, want one upload", sha, d)
+		}
+	}
+}
+
+func TestTransferTelemetryDirectionsCancellation(t *testing.T) {
+	s := newTestStore(t, "funnel-directions-cancel.db")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := s.PayloadTransferDirections(ctx, time.Now().Add(-time.Hour), []string{"aaaa"}); err == nil {
+		t.Fatal("a cancelled context must abort the direction query")
 	}
 }

@@ -239,7 +239,7 @@ func TestAggregateReadsDoNotAllocateEventHistory(t *testing.T) {
 			st := newTestStore(t, "aggregate-allocations.db")
 			since := time.Date(2026, 9, 17, 0, 0, 0, 0, time.UTC)
 			seedQueryRows(t, st, 10, 1)
-			if _, err := st.db.Exec("UPDATE events SET kind='failed_password',username='root',password='inert'"); err != nil {
+			if _, err := st.db.Exec("UPDATE events SET kind='accepted',username='root',password='inert',actor_id='cowrie:test',session_id=id"); err != nil {
 				t.Fatal(err)
 			}
 			if legacy {
@@ -252,13 +252,14 @@ func TestAggregateReadsDoNotAllocateEventHistory(t *testing.T) {
 				if err != nil || len(rows) != 1 {
 					t.Fatalf("rows=%+v err=%v", rows, err)
 				}
-				if _, err := st.WindowActivitySince(since); err != nil {
-					t.Fatal(err)
+				activity, err := st.WindowActivityBetween(since, since.AddDate(0, 0, 7))
+				if err != nil || activity.Cowrie.Accepted == 0 {
+					t.Fatalf("activity = %+v, %v", activity, err)
 				}
 			}
 			small := testing.AllocsPerRun(2, read)
 			seedQueryRows(t, st, 3000, 11)
-			if _, err := st.db.Exec("UPDATE events SET kind='failed_password',username='root',password='inert' WHERE id>10"); err != nil {
+			if _, err := st.db.Exec("UPDATE events SET kind='accepted',username='root',password='inert',actor_id='cowrie:test',session_id=id WHERE id>10"); err != nil {
 				t.Fatal(err)
 			}
 			large := testing.AllocsPerRun(2, read)

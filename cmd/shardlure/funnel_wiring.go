@@ -15,9 +15,14 @@ import (
 // field; observability may not import store.
 func funnelWindow(c store.FunnelCounts) observability.FunnelWindow {
 	return observability.FunnelWindow{
-		Connected: c.Connected, LoggedIn: c.LoggedIn, RanCommands: c.RanCommands, DownloadAttempt: c.DownloadAttempt,
+		Connected: c.Connected, AuthFailed: c.AuthFailed, LoggedIn: c.LoggedIn,
+		RanCommands: c.RanCommands, Tunnel: c.Tunnel, DownloadAttempt: c.DownloadAttempt,
 		Captured: c.Captured, NewPayloads: c.NewPayloads,
 		SharedBazaar: c.SharedBazaar, SharedURLhaus: c.SharedURLhaus, SharedThreatFox: c.SharedThreatFox,
+		UploadEvents: c.UploadEvents, DownloadEvents: c.DownloadEvents,
+		UploadArchived: c.UploadArchived, UploadPending: c.UploadPending, UploadRejected: c.UploadRejected,
+		DownloadArchived: c.DownloadArchived, DownloadPending: c.DownloadPending, DownloadRejected: c.DownloadRejected,
+		UploadHashes: c.UploadHashes, DownloadHashes: c.DownloadHashes,
 	}
 }
 

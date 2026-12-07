@@ -10,6 +10,17 @@ import (
 	"github.com/networkshard/shardlure/pkg/models"
 )
 
+func testReportEvidence(t *testing.T, st *store.Store, a *models.Actor, now time.Time) (*models.Actor, error) {
+	t.Helper()
+	var got models.Actor
+	err := ReportEvidenceForIPs(t.Context(), st, []string{a.PrimaryIP}, now, func(e *models.Actor) {
+		if e.Source == a.Source {
+			got = *e
+		}
+	})
+	return &got, err
+}
+
 func TestReportEvidencePreservesLargeUsernameCorpus(t *testing.T) {
 	st, err := store.Open(filepath.Join(t.TempDir(), "large-corpus.db"))
 	if err != nil {
@@ -32,7 +43,7 @@ func TestReportEvidencePreservesLargeUsernameCorpus(t *testing.T) {
 	if err := st.AppendEventsAndUpsertActorsAgg(events, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ReportEvidenceForIP(st, a, now)
+	got, err := testReportEvidence(t, st, a, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +69,7 @@ func TestReportEvidenceRecentRateDoesNotFlatterDormantBurst(t *testing.T) {
 	if err := st.AppendEventsAndUpsertActorsAgg(events, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, err := ReportEvidenceForIP(st, a, now)
+	got, err := testReportEvidence(t, st, a, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -76,7 +87,7 @@ func TestReportEvidenceRecentRateDoesNotFlatterDormantBurst(t *testing.T) {
 	if err := st.AppendEventsAndUpsertActorsAgg(fresh, nil); err != nil {
 		t.Fatal(err)
 	}
-	got, err = ReportEvidenceForIP(st, a, now)
+	got, err = testReportEvidence(t, st, a, now)
 	if err != nil {
 		t.Fatal(err)
 	}

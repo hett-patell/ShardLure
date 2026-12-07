@@ -218,45 +218,16 @@ func collectReportCandidates(st *store.Store, minProbe int) ([]abuseipdb.ReportC
 }
 
 func collectReportCandidatesContext(ctx context.Context, st *store.Store, minProbe int) ([]abuseipdb.ReportCandidate, error) {
-	since := time.Now().Add(-store.RecentRateWindow)
-	actors, err := st.ActorsForReportingContext(ctx, since, 1000)
+	now := time.Now()
+	ips, err := st.ReportingIPs(ctx, now, 0)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	out := make([]abuseipdb.ReportCandidate, 0, len(actors))
-	seen := make(map[string]bool)
-	for _, a := range actors {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		// The stored score describes lifetime/cluster activity, not the target's
-		// recent evidence. Only Vet may enforce the configured score floor.
-		if a.PrimaryIP == "" || seen[a.PrimaryIP] {
-			continue
-		}
-		seen[a.PrimaryIP] = true
-		for _, source := range []models.Source{models.SourceJournal, models.SourceCowrie} {
-			evidence, err := actor.ReportEvidenceForIPContext(ctx, st, &models.Actor{PrimaryIP: a.PrimaryIP, Source: source}, now)
-			if err != nil {
-				return nil, err
-			}
-			if evidence.EventCount == 0 {
-				continue // no first-hand evidence for the target in the report window
-			}
-			out = append(out, abuseipdb.ReportCandidate{
-				SrcIP:           evidence.PrimaryIP,
-				Playbook:        evidence.Playbook,
-				ProbeScore:      evidence.ProbeScore,
-				EventCount:      evidence.EventCount,
-				UniqueUsers:     evidence.UniqueUsers,
-				AttemptsPerHour: evidence.AttemptsPerHour,
-				// Required by Vet's staleness gate: the pool reaches past the window
-				// (ActorsForReporting unions in top actors by lifetime rate), so
-				// without this the CLI would offer month-dormant IPs.
-				LastSeen: evidence.LastSeen,
-			})
-		}
+	out := make([]abuseipdb.ReportCandidate, 0, len(ips))
+	if err := actor.ReportEvidenceForIPs(ctx, st, ips, now, func(a *models.Actor) {
+		out = append(out, abuseipdb.FromEvidence(a))
+	}); err != nil {
+		return nil, err
 	}
 	return abuseipdb.SelectCandidates(out, nil, minProbe, now), nil
 }

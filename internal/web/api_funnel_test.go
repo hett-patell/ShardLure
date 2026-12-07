@@ -29,10 +29,20 @@ func getFunnel(t *testing.T, s *Server) funnelJSON {
 
 // Every field carries a distinct value so a Day/Week swap, a reordered stage
 // or a truncated loop fails rather than matching by coincidence.
-var funnelTestDay = observability.FunnelWindow{Connected: 101, LoggedIn: 102, RanCommands: 103, DownloadAttempt: 104,
-	Captured: 105, NewPayloads: 106, SharedBazaar: 107, SharedURLhaus: 108, SharedThreatFox: 109}
-var funnelTestWeek = observability.FunnelWindow{Connected: 701, LoggedIn: 702, RanCommands: 703, DownloadAttempt: 704,
-	Captured: 705, NewPayloads: 706, SharedBazaar: 707, SharedURLhaus: 708, SharedThreatFox: 709}
+var funnelTestDay = observability.FunnelWindow{Connected: 101, AuthFailed: 110, LoggedIn: 102, RanCommands: 103,
+	Tunnel: 111, DownloadAttempt: 104, Captured: 105, NewPayloads: 106,
+	SharedBazaar: 107, SharedURLhaus: 108, SharedThreatFox: 109,
+	UploadEvents: 112, DownloadEvents: 113,
+	UploadArchived: 114, UploadPending: 115, UploadRejected: 116,
+	DownloadArchived: 117, DownloadPending: 118, DownloadRejected: 119,
+	UploadHashes: 120, DownloadHashes: 121}
+var funnelTestWeek = observability.FunnelWindow{Connected: 701, AuthFailed: 710, LoggedIn: 702, RanCommands: 703,
+	Tunnel: 711, DownloadAttempt: 704, Captured: 705, NewPayloads: 706,
+	SharedBazaar: 707, SharedURLhaus: 708, SharedThreatFox: 709,
+	UploadEvents: 712, DownloadEvents: 713,
+	UploadArchived: 714, UploadPending: 715, UploadRejected: 716,
+	DownloadArchived: 717, DownloadPending: 718, DownloadRejected: 719,
+	UploadHashes: 720, DownloadHashes: 721}
 
 func wantFunnelStages() []funnelStageJSON {
 	names := []string{"connected", "logged_in", "ran_commands", "download_attempt", "captured",
@@ -101,26 +111,6 @@ func TestIntelFunnelUnavailableStates(t *testing.T) {
 	}
 }
 
-func TestFunnelPanelIsWiredAndEscaped(t *testing.T) {
-	b, err := os.ReadFile("intel.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	page := string(b)
-	for _, want := range []string{`id="panel-funnel"`, `id="funnel-table"`, `async function refreshFunnel()`, `esc(FUNNEL_LABELS[s.stage] || s.stage)`} {
-		if !strings.Contains(page, want) {
-			t.Fatalf("intel.html missing %q", want)
-		}
-	}
-	if strings.Count(page, "refreshFunnel();") < 3 {
-		t.Fatal("refreshFunnel must run on entering Blue, on the Blue poll and on a #tab=blue deep link")
-	}
-	src, _ := os.ReadFile("server.go")
-	if !strings.Contains(string(src), `mux.HandleFunc("/api/intel/funnel", s.guardRead(s.handleIntelFunnel))`) {
-		t.Fatal("funnel route must be registered read-only with guardRead")
-	}
-}
-
 func TestSettingsStatusReportsCapturePause(t *testing.T) {
 	s := newIntelTestServer(t, nil)
 	// No monitor (static web mode): the key is present and false, never a
@@ -149,5 +139,37 @@ func TestSettingsStatusReportsCapturePause(t *testing.T) {
 	page, _ := os.ReadFile("intel.html")
 	if !strings.Contains(string(page), "d.capturePaused") {
 		t.Fatal("the Settings live-status strip must surface capturePaused")
+	}
+}
+
+// TestTransferTelemetryFunnelAPI pins the additive 24h/7d telemetry objects.
+// The fixed nine-stage list stays exactly as before; direction and archive
+// outcomes live in separate structured objects so the client cannot read them
+// as a sequential funnel.
+func TestTransferTelemetryFunnelAPI(t *testing.T) {
+	s := newIntelTestServer(t, nil)
+	now := time.Now().UTC()
+	s.monitor = observability.New(func() time.Time { return now }, 0)
+	s.monitor.RecordFunnel(observability.FunnelSample{At: now, Valid: true, Day: funnelTestDay, Week: funnelTestWeek})
+	got := getFunnel(t, s)
+	if len(got.Stages) != 9 {
+		t.Fatalf("stages = %d, want the fixed 9", len(got.Stages))
+	}
+	wantDay := funnelTelemetryJSON{
+		Activity: funnelActivityJSON{Connected: 101, AuthFailed: 110, Accepted: 102, Commands: 103, Tunnels: 111},
+		Transfers: funnelTransferJSON{
+			Uploads:   funnelDirectionJSON{Events: 112, Archived: 114, Pending: 115, Rejected: 116, ArchivedHashes: 120},
+			Downloads: funnelDirectionJSON{Events: 113, Archived: 117, Pending: 118, Rejected: 119, ArchivedHashes: 121},
+		},
+	}
+	wantWeek := funnelTelemetryJSON{
+		Activity: funnelActivityJSON{Connected: 701, AuthFailed: 710, Accepted: 702, Commands: 703, Tunnels: 711},
+		Transfers: funnelTransferJSON{
+			Uploads:   funnelDirectionJSON{Events: 712, Archived: 714, Pending: 715, Rejected: 716, ArchivedHashes: 720},
+			Downloads: funnelDirectionJSON{Events: 713, Archived: 717, Pending: 718, Rejected: 719, ArchivedHashes: 721},
+		},
+	}
+	if got.Day != wantDay || got.Week != wantWeek {
+		t.Fatalf("telemetry day=%+v week=%+v, want day=%+v week=%+v", got.Day, got.Week, wantDay, wantWeek)
 	}
 }

@@ -81,6 +81,60 @@ func (s *Store) TopCombosSince(since time.Time, limit int) ([]CredentialCount, e
 		ORDER BY c DESC, username ASC, password ASC`, since, limit)
 }
 
+// CredentialQuality describes coverage and TXT ambiguities without returning
+// credential values. Blank passwords are distinguished using retained Cowrie
+// JSON only; an absent, non-text or unreadable value is never counted as blank.
+type CredentialQuality struct {
+	CowrieAuthEvents        int `json:"cowrieAuthEvents"`
+	JournalAuthEvents       int `json:"journalAuthEvents"`
+	ExplicitBlankPasswords  int `json:"explicitBlankPasswords"`
+	BlankWithKnownUser      int `json:"blankWithKnownUser"`
+	UnrecordedPasswords     int `json:"unrecordedPasswords"`
+	UnreadablePasswordState int `json:"unreadablePasswordState"`
+	UnknownUserEvents       int `json:"unknownUserEvents"`
+	AmbiguousTXTPairs       int `json:"ambiguousTxtPairs"`
+}
+
+// CredentialQualitySince uses the same indexed authentication-event window
+// as the wordlists. Only empty stored Cowrie fields require reading raw JSON.
+func (s *Store) CredentialQualitySince(since time.Time) (CredentialQuality, error) {
+	window, args := globalEventTimeBranches("source,username,password,CASE WHEN source='cowrie' AND COALESCE(password,'')='' THEN raw END AS raw", &since,
+		"kind IN ("+credentialKindPlaceholders()+")", credentialKinds)
+	var q CredentialQuality
+	err := s.db.QueryRow("WITH auth AS ("+window+"), "+`
+		observations AS MATERIALIZED (
+			SELECT source,username,password,COALESCE(username,'') NOT IN ('','?') AS known_user,
+				CASE
+					WHEN source <> 'cowrie' OR COALESCE(password,'') <> '' THEN 'not_empty'
+					WHEN NOT COALESCE(json_valid(raw),0) THEN 'unreadable'
+					WHEN json_type(raw,'$.password') IS NULL OR json_type(raw,'$.password') <> 'text' THEN 'unrecorded'
+					WHEN json_extract(raw,'$.password') = '' THEN 'blank'
+					ELSE 'unreadable'
+				END AS password_state
+			FROM auth
+		)
+		SELECT COUNT(*) FILTER (WHERE source='cowrie'),
+		       COUNT(*) FILTER (WHERE source='journal'),
+		       COUNT(*) FILTER (WHERE password_state='blank'),
+		       COUNT(*) FILTER (WHERE password_state='blank' AND known_user),
+		       COUNT(*) FILTER (WHERE password_state='unrecorded'),
+		       COUNT(*) FILTER (WHERE password_state='unreadable'),
+		       COUNT(*) FILTER (WHERE NOT known_user),
+		       (SELECT COUNT(*) FROM (
+				SELECT 1 FROM observations
+				WHERE known_user AND COALESCE(password,'') <> ''
+				  AND (instr(username,':') > 0
+				    OR instr(username,char(0)) > 0 OR instr(password,char(0)) > 0
+				    OR instr(username,char(10)) > 0 OR instr(password,char(10)) > 0
+				    OR instr(username,char(13)) > 0 OR instr(password,char(13)) > 0)
+				GROUP BY username,password
+		       ))
+		FROM observations`, args...).Scan(&q.CowrieAuthEvents, &q.JournalAuthEvents,
+		&q.ExplicitBlankPasswords, &q.BlankWithKnownUser, &q.UnrecordedPasswords,
+		&q.UnreadablePasswordState, &q.UnknownUserEvents, &q.AmbiguousTXTPairs)
+	return q, err
+}
+
 // DistinctCredentialCount is the true number of distinct values in the window,
 // so the UI can report coverage without materialising the whole list.
 func (s *Store) DistinctCredentialCount(column string, since time.Time) (int, error) {

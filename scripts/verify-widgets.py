@@ -11,7 +11,7 @@ Every widget number is recomputed from `events`/`actors` with a query written
 independently of the application's own, so an agreeing pair is real evidence
 rather than the same bug read twice. It exists because a whole class of defect
 here is invisible to tests, vet and staticcheck: correct code computing the wrong
-quantity. The threat gauge sat frozen at 52 for months, and the Brute-Force Radar
+quantity. The old gauge sat frozen at 52 for months, and the Brute-Force Radar
 listed eight attackers that had been silent for weeks - both passing every test.
 
 
@@ -20,7 +20,7 @@ monotonic counters are compared with a drift allowance; the DELTA is printed so
 drift can never be mistaken for agreement. Label SETS are compared exactly -
 those cannot drift - while their counts get the same allowance.
 """
-import json, sqlite3, datetime
+import json, sqlite3, datetime, statistics
 
 DRIFT = 60          # events/sec * a few seconds of snapshot skew
 con = sqlite3.connect("file:/var/lib/shardlure/shardlure.db?mode=ro", uri=True)
@@ -114,21 +114,42 @@ for widget, cells, kindful in [("Events/hour (72h)", dash["hourly"], False),
     bad = [key(c) for c in cells if c["t"] not in edge and abs(truth.get(key(c), -1) - c["n"]) > 3]
     exact(widget, f"{len(cells)} buckets match", bad, [], note="edges excluded")
 
-# ── Threat gauge ─────────────────────────────────────────────────────────
-t = dash["threat"]
-num("Threat Level", "window events", t["events"], q1("SELECT COUNT(*) FROM events WHERE ts>=?", since))
-num("Threat Level", "window uniqueIps", t["uniqueIps"],
-    q1("SELECT COUNT(DISTINCT src_ip) FROM events WHERE ts>=?", since), tol=10)
-comp = {c["key"]: c["raw"] for c in t["components"]}
-num("Threat Level", "raw volume", comp["volume"], q1("SELECT COUNT(*) FROM events WHERE ts>=?", since))
-num("Threat Level", "raw diversity", comp["diversity"],
-    q1("SELECT COUNT(DISTINCT src_ip) FROM events WHERE ts>=?", since), tol=10)
-num("Threat Level", "raw intrusion", comp["intrusion"],
-    q1("SELECT COUNT(*) FROM events WHERE kind='accepted' AND ts>=?", since), tol=20)
-num("Threat Level", "raw weaponization", comp["weaponization"],
-    q1("SELECT COUNT(*) FROM events WHERE kind='command' AND ts>=?", since)
-    + 3*q1("SELECT COUNT(*) FROM events WHERE kind IN ('file_download','file_upload') AND ts>=?", since), tol=30)
-exact("Threat Level", "dashboard==intel block", dash["threat"], intel["threat"])
+# ── Sensor activity ───────────────────────────────────────────────────────
+def check_sensor_activity(surface, sample):
+    start, end = sample["window_start"], sample["window_end"]
+    if "T" not in start or "T" not in end:
+        rec(False, surface, "bounded sensor window", [start, end], "RFC3339 bounds")
+        return
+    actual = dict(qa("""
+        SELECT kind, COUNT(DISTINCT session_id) FROM events
+        WHERE source='cowrie' AND actor_id<>'' AND session_id<>''
+          AND julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?)
+        GROUP BY kind""", start, end))
+    for field, kind in {"connected":"connect", "accepted":"accepted", "commands":"command",
+                        "upload":"file_upload", "download":"file_download", "tunnel":"tunnel"}.items():
+        num(surface, field, sample["cowrie"][field], actual.get(kind, 0))
+    num(surface, "host SSH acceptances", sample["journal_accepted"], q1("""
+        SELECT COUNT(*) FROM events WHERE source='journal' AND kind='accepted'
+          AND julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?)""", start, end))
+    base = sample["baseline"]
+    if base is not None:
+        counts = qa("""
+            SELECT COUNT(DISTINCT session_id) FROM events
+            WHERE source='cowrie' AND kind='connect' AND actor_id<>'' AND session_id<>''
+              AND julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?)
+            GROUP BY date(ts)""", base["start"], base["end"])
+        exact(surface, "baseline observed days", base["observed_days"], len(counts))
+        median = statistics.median(n for (n,) in counts) if len(counts) >= base["minimum_days"] else None
+        exact(surface, "baseline median", base["median_connected"], median)
+        exact(surface, "connection ratio", base["connected_ratio"],
+              sample["cowrie"]["connected"] / median if median else None)
+
+landing_activity, intel_activity = dash["sensor_activity"], intel["sensor_activity"]
+check_sensor_activity("Sensor Activity / landing", landing_activity)
+if landing_activity["window_end"] == intel_activity["window_end"]:
+    exact("Sensor Activity", "same cached sample on both views", landing_activity, intel_activity)
+else:
+    check_sensor_activity("Sensor Activity / intel", intel_activity)
 
 # ── Brute-Force Radar ────────────────────────────────────────────────────
 dead, wrong = [], []

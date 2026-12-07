@@ -159,7 +159,7 @@ func (s *Server) queueAbuseIPDBCandidates(ctx context.Context, q *reportingQueue
 	}
 	var evidence map[string][2]abuseipdb.ReportCandidate
 	if p.Enabled && len(ips) > 0 {
-		evidence, err = s.loadReviewEvidence(ctx, ips, q.now)
+		evidence, err = s.loadReportEvidence(ctx, ips, q.now)
 		if err != nil {
 			p.unavailable(ctx, "Current IP evidence", err)
 		}

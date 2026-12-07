@@ -145,3 +145,49 @@ func TestCombosPairUsernameAndPassword(t *testing.T) {
 		t.Errorf("top combo = %+v, want root:toor x5", combos[0])
 	}
 }
+
+func TestCredentialQualitySeparatesBlankMissingAndAmbiguous(t *testing.T) {
+	st := newTestStore(t, "credential-quality.db")
+	now := time.Now().UTC()
+	rows := []models.Event{
+		{Username: "fixture", Raw: `{"password":""}`},
+		{Username: "?", Raw: `{"password":""}`},
+		{Username: "fixture", Raw: `{}`},
+		{Username: "fixture", Raw: `{"password":null}`},
+		{Username: "fixture", Raw: `{"password":17}`},
+		{Username: "fixture", Raw: `{"password":"`},
+		{Username: "fixture", Raw: `{"password":"present-but-unreadable-in-column"}`},
+		{Username: "fixture:with-separator", Password: "fixture", Raw: `{}`},
+		{Username: "fixture:with-separator", Password: "fixture", Raw: `{}`},
+		{Username: "fixture", Password: "a:b", Raw: `{}`},
+		{Username: "fixture", Password: "a\nb", Raw: `{}`},
+		{Username: "fixture", Password: "a\x00b", Raw: `{}`},
+		{Username: "fixture", Source: models.SourceJournal, Raw: `{"password":""}`},
+		{Username: "fixture", Kind: models.KindCommand, Raw: `{"password":""}`},
+		{Username: "fixture", TS: now.Add(-2 * time.Hour), Raw: `{"password":""}`},
+	}
+	for i, e := range rows {
+		if e.TS.IsZero() {
+			e.TS = now.Add(-time.Duration(i) * time.Second)
+		}
+		if e.Source == "" {
+			e.Source = models.SourceCowrie
+		}
+		if e.Kind == "" {
+			e.Kind = models.KindFailedPass
+		}
+		e.SrcIP = "192.0.2.1"
+		if err := st.InsertEvent(&e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := st.CredentialQualitySince(now.Add(-time.Hour))
+	want := CredentialQuality{
+		CowrieAuthEvents: 12, JournalAuthEvents: 1, ExplicitBlankPasswords: 2,
+		BlankWithKnownUser: 1, UnrecordedPasswords: 3, UnreadablePasswordState: 2,
+		UnknownUserEvents: 1, AmbiguousTXTPairs: 3,
+	}
+	if err != nil || got != want {
+		t.Fatalf("coverage = %+v, %v; want %+v", got, err, want)
+	}
+}
