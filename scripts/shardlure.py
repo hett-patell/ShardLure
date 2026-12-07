@@ -1475,6 +1475,7 @@ def patch_cowrie_cfg(text: str, honeypot_port: int) -> str:
             # time.tzset(), so the unit env is what reliably wins).
             ("timezone", "UTC"),
             ("sensor_name", "prod-app-server-01"),
+            ("internet_facing_ip", "10.0.0.14"),
             ("log_path", f"{home}/var/log/cowrie"),
             ("state_path", f"{home}/var/lib/cowrie"),
             ("download_path", f"{home}/var/lib/cowrie/downloads"),

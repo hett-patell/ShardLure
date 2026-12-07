@@ -49,6 +49,7 @@ partial_who_persona="$tmp_root/cowrie-partial-who-persona"
 partial_awk_patterns="$tmp_root/cowrie-partial-awk-patterns"
 partial_python3_emulation="$tmp_root/cowrie-partial-python3-emulation"
 partial_shell_parse_bounds="$tmp_root/cowrie-partial-shell-parse-bounds"
+partial_collection="$tmp_root/cowrie-partial-collection"
 git init -q "$cowrie"
 git -C "$cowrie" remote add origin https://github.com/cowrie/cowrie.git
 git -C "$cowrie" fetch -q --depth 1 origin "$EXPECTED_PIN"
@@ -81,6 +82,7 @@ cp -a "$cowrie" "$partial_who_persona"
 cp -a "$cowrie" "$partial_awk_patterns"
 cp -a "$cowrie" "$partial_python3_emulation"
 cp -a "$cowrie" "$partial_shell_parse_bounds"
+cp -a "$cowrie" "$partial_collection"
 
 # Build exact incomplete states from the patch scripts' literal blocks:
 # passwd has the piped-stdin branch without its early return, and builtins
@@ -130,7 +132,8 @@ python3 - \
   "$partial_who_persona/src/cowrie/commands/base.py" \
   "$partial_awk_patterns/src/cowrie/commands/awk.py" \
   "$partial_python3_emulation/src/cowrie/commands/python.py" \
-  "$partial_shell_parse_bounds/src/cowrie/shell/bashparse.py" <<'PY'
+  "$partial_shell_parse_bounds/src/cowrie/shell/bashparse.py" \
+  "$partial_collection/src/cowrie/ssh/session.py" <<'PY'
 import ast
 import sys
 from pathlib import Path
@@ -349,6 +352,10 @@ content = replace_once(shell_parse_bounds_path, bounds["OLD_LIMITS"], bounds["NE
 expected = {"OLD_LIMITS": 0, "NEW_LIMITS": 1, "OLD": 1, "NEW": 0}
 if any(content.count(bounds[name]) != count for name, count in expected.items()):
     raise SystemExit(f"shell-parse-bounds partial fixture has unexpected block counts in {shell_parse_bounds_path}")
+
+# Only the SSH channel has its new hooks; transfer methods are still pristine.
+collection = string_constants(root / "install/persona/patches/collection-observations.py")
+replace_once(Path(sys.argv[24]), collection["OLD"], collection["NEW"], "collection partial")
 PY
 
 # Every entry point must reject extra or misplaced arguments rather than
@@ -377,7 +384,8 @@ for patch in \
   "$ROOT/install/persona/patches/awk-patterns.py" \
   "$ROOT/install/persona/patches/python3-emulation.py" \
   "$ROOT/install/persona/patches/shell-parse-bounds.py" \
-  "$ROOT/install/persona/patches/sftp-capture-permissions.py"; do
+  "$ROOT/install/persona/patches/sftp-capture-permissions.py" \
+  "$ROOT/install/persona/patches/collection-observations.py"; do
   if python3 "$patch" "$args_checkout" --unexpected; then
     echo "[cowrie-patches] $(basename "$patch") accepted an unexpected argument" >&2
     exit 1
@@ -589,6 +597,11 @@ for mode in individual-check individual-apply orchestrator-check orchestrator-ap
     "$partial_shell_parse_bounds" \
     "$ROOT/install/persona/patches/shell-parse-bounds.py" \
     "$mode"
+  assert_partial_rejected_unchanged \
+    "collection-observations" \
+    "$partial_collection" \
+    "$ROOT/install/persona/patches/collection-observations.py" \
+    "$mode"
 done
 if ((partial_failures != 0)); then
   exit 1
@@ -631,6 +644,7 @@ expected_changed=(
   "src/cowrie/shell/protocol.py"
   "src/cowrie/shell/script.py"
   "src/cowrie/shell/session.py"
+  "src/cowrie/ssh/session.py"
 )
 mapfile -t actual_changed < <(git -C "$cowrie" diff --name-only --)
 if [[ "${actual_changed[*]}" != "${expected_changed[*]}" ]]; then
@@ -680,6 +694,7 @@ done
 python3 "$ROOT/install/persona/test_capture_permissions.py" "$cowrie" -v
 # Same approach for the scp sink: -t targets and unchanged capture.
 python3 "$ROOT/install/persona/test_scp_sink_target.py" "$cowrie" -v
+python3 "$ROOT/scripts/test_cowrie_collection_observations.py" "$cowrie" -v
 # And for connection-shared-fs's redirection backing rule: a redirection never
 # writes into another channel's in-flight upload or a finished capture.
 python3 "$ROOT/install/persona/test_shared_fs_backing.py" "$cowrie" -v
@@ -770,4 +785,4 @@ if [[ "$drifted_after" != "$drifted_before" ]]; then
   exit 1
 fi
 
-echo "[cowrie-patches] pin, 88 partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"
+echo "[cowrie-patches] pin, 92 partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, collection observations, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"

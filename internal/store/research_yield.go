@@ -1,0 +1,102 @@
+package store
+
+import (
+	"context"
+	"fmt"
+	"time"
+)
+
+// ArchiveSample is a Cowrie archive record, not a verdict about the bytes.
+// The reader opens only the canonical content-addressed file under its root.
+type ArchiveSample struct {
+	SHA256   string
+	Size     int64
+	Archived time.Time
+}
+
+const researchArchivePredicate = `origin='cowrie_file_download' AND status='fetched'
+AND local_path<>'' AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'`
+
+// ResearchArchiveSamples returns newest distinct Cowrie archive hashes by
+// archive time. One extra result lets the caller report a bounded sample.
+func (s *Store) ResearchArchiveSamples(ctx context.Context, since, until time.Time, limit int) ([]ArchiveSample, error) {
+	rows, err := s.db.QueryContext(ctx, `WITH recent AS (
+  SELECT id,sha256,size_bytes,created_at,
+    ROW_NUMBER() OVER (PARTITION BY sha256 ORDER BY created_at DESC,id DESC) AS rank
+  FROM artifacts WHERE created_at>=? AND created_at<? AND `+researchArchivePredicate+`
+)
+SELECT sha256,size_bytes,created_at FROM recent WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?`,
+		captureTime(since), captureTime(until), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ArchiveSample
+	for rows.Next() {
+		var row ArchiveSample
+		var raw string
+		if err := rows.Scan(&row.SHA256, &row.Size, &raw); err != nil {
+			return nil, err
+		}
+		if row.Archived, err = parseTime(raw); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// ResearchHourYield contains aggregate evidence counts, never identifiers.
+// Receipts are counted only for confirmed new contributions, separately by
+// provider. Archive counts alone do not establish completeness or novelty.
+type ResearchHourYield struct {
+	Start                                        time.Time
+	NewArchiveHashes, Bazaar, URLhaus, ThreatFox int64
+}
+
+// ResearchHourYieldBetween assigns each hash to its first retained Cowrie
+// archive timestamp so selecting overlapping covered hours cannot count it
+// again. Provider ledgers already store one row per indicator; the recorded
+// acceptance time assigns it to an hour independently of archive time.
+func (s *Store) ResearchHourYieldBetween(ctx context.Context, since, until time.Time) ([]ResearchHourYield, error) {
+	if !until.After(since) || until.Sub(since) > ResearchCoverageMaxWindow {
+		return nil, ErrResearchCoverageWindow
+	}
+	archive := `SELECT substr(first_archive,1,13) AS hour,COUNT(*) AS new_archive,0 AS bazaar,0 AS urlhaus,0 AS threatfox FROM (
+  SELECT sha256, MIN(created_at) AS first_archive
+  FROM artifacts WHERE created_at>=?1 AND created_at<?2 AND ` + researchArchivePredicate + `
+  GROUP BY sha256
+) a WHERE NOT EXISTS (
+ SELECT 1 FROM artifacts WHERE sha256=a.sha256 AND created_at<?1 AND ` + researchArchivePredicate + `
+) GROUP BY hour`
+	ledger := func(id submissionLedger, verdict, fields string) string {
+		d := submissionLedgers[id]
+		return `SELECT substr(mark,1,13),` + fields + ` FROM (
+ SELECT ` + d.key + ` AS mark FROM ` + d.table + ` WHERE ` + d.key + `>=?1 AND ` + d.key + `<?2 AND ` + verdict + `
+ UNION ALL SELECT shardlure_time_key(` + d.timestamp + `) AS mark FROM ` + d.table + ` WHERE ` + d.key + ` IS NULL AND ` + verdict + `
+ AND shardlure_time_key(` + d.timestamp + `)>=?1 AND shardlure_time_key(` + d.timestamp + `)<?2
+) GROUP BY 1`
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT hour,SUM(new_archive),SUM(bazaar),SUM(urlhaus),SUM(threatfox) FROM (`+archive+
+		` UNION ALL `+ledger(bazaarLedger, `response_status='inserted'`, `0,COUNT(*),0,0`)+
+		` UNION ALL `+ledger(urlhausLedger, `status IN ('ok','submitted')`, `0,0,COUNT(*),0`)+
+		` UNION ALL `+ledger(threatfoxLedger, `status IN ('ok','submitted')`, `0,0,0,COUNT(*)`)+
+		`) GROUP BY hour ORDER BY hour`, captureTime(since), captureTime(until))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ResearchHourYield
+	for rows.Next() {
+		var item ResearchHourYield
+		var hour string
+		if err := rows.Scan(&hour, &item.NewArchiveHashes, &item.Bazaar, &item.URLhaus, &item.ThreatFox); err != nil {
+			return nil, err
+		}
+		if item.Start, err = time.Parse("2006-01-02T15", hour); err != nil {
+			return nil, fmt.Errorf("research yield hour: %w", err)
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}

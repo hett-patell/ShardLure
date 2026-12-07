@@ -245,7 +245,8 @@ func TestIntermediateV26DatabaseHeals(t *testing.T) {
 			}
 			// Un-stamp the later rungs so the database really is stamped 26;
 			// reopening must then run v27+ on top of the healed v26 objects.
-			drop := append(append([]string{}, shape.drop...), "DELETE FROM schema_migrations WHERE version > 26")
+			drop := append(append([]string{}, shape.drop...),
+				"DROP TABLE research_sensor_evidence", "DELETE FROM schema_migrations WHERE version > 26")
 			for _, q := range drop {
 				if _, err := st.db.Exec(q); err != nil {
 					t.Fatalf("%s: %v", q, err)

@@ -1036,6 +1036,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/intel/research/coverage", s.guardRead(s.handleResearchCoverage))
 	mux.HandleFunc("/api/intel/research/outcomes", s.guardRead(s.handleResearchOutcomes))
 	mux.HandleFunc("/api/intel/research/archive", s.guardRead(s.handleResearchArchive))
+	mux.HandleFunc("/api/intel/research/archive-integrity", s.guardRead(s.handleResearchArchiveIntegrity))
 	mux.HandleFunc("/api/intel/research/behavior", s.guardRead(s.handleResearchBehavior))
 	mux.HandleFunc("/api/intel/research/auth", s.guardRead(s.handleResearchAuth))
 	mux.HandleFunc("/api/intel/research/verdicts", s.guardRead(s.handleResearchVerdicts))

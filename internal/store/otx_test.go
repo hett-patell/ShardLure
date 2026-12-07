@@ -216,7 +216,8 @@ func TestOTXDraftMigrationRetainsV28Reservations(t *testing.T) {
 	}
 	if _, err := old.db.Exec(`DROP INDEX idx_otx_public_title;
 ALTER TABLE otx_submissions DROP COLUMN public_title;
-DELETE FROM schema_migrations WHERE version=29;
+DROP TABLE research_sensor_evidence;
+DELETE FROM schema_migrations WHERE version > 28;
 INSERT INTO otx_submissions(campaign_id,title,digest,pulse_id)
 VALUES ('c-pending','Original pending title','digest-1',''),
        ('c-done','Original published title','digest-2','confirmed');`); err != nil {

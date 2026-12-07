@@ -154,6 +154,7 @@
   .research-form { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; margin: 8px 0; }
   .research-form label { display: grid; gap: 4px; min-width: 0; }
   .research-form input { min-width: 0; max-width: 100%; }
+  .research-form .research-check { display: flex; align-items: center; align-self: center; }
   .research-inspector { margin-block: 12px; }
   td.ip, td.url { color: var(--text); }
   td.cmd { white-space: normal; word-break: break-all; line-height: 1.4; }
@@ -909,6 +910,10 @@
     .set-actions { flex-wrap: wrap; }
     .replay-select { min-width: 0; max-width: 100%; flex: 1 1 100%; }
     .sess-modal { padding: 12px; }
+    #sess-modal .sm-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px; }
+    #sess-modal .sm-sub { grid-column: 1; overflow-wrap: anywhere; }
+    #sess-modal .sm-close { grid-column: 2; grid-row: 1 / span 2; align-self: start; }
+    .research-result .research-wide { min-width: 52rem; }
     .sm-line { grid-template-columns: 44px minmax(0, 1fr); }
     .sm-line .ln-kind, .sm-line .ln-txt { grid-column: 2; }
     .sm-line .ln-techs { grid-column: 2; justify-content: flex-start; }
@@ -1660,6 +1665,7 @@
           <label for="research-sensor-file">Snapshot from another owned sensor
             <input id="research-sensor-file" type="file" accept=".json,application/json" required>
           </label>
+          <label class="research-check"><input type="checkbox" id="research-sensor-variants"> Compare different profiles in the same experiment</label>
           <button class="cm-btn" type="submit">Compare snapshots</button>
         </form>
         <p role="status"></p>
@@ -1669,8 +1675,14 @@
     <section class="intel-section" aria-labelledby="research-behaviors">
       <h2 id="research-behaviors">Observed behavior</h2>
       <details class="panel research-detail" data-research-view="outcomes">
-        <summary>Same-session outcomes and archives</summary>
-        <p class="research-note">Follow an eligible Cowrie session to its retained transfer events and archive job outcomes.</p>
+        <summary>SSH session outcomes and archives</summary>
+        <p class="research-note">See where sessions stopped and which SSH requests were recorded. Open a session to distinguish reported transfer outcomes from archive jobs.</p>
+        <p role="status"></p>
+        <div class="research-result"></div>
+      </details>
+      <details class="panel research-detail" data-research-view="archive-integrity">
+        <summary>Are retained files incomplete?</summary>
+        <p class="research-note">Check the newest distinct Cowrie archive files for ELF truncation. This reads local files only; it does not run them or contact a provider.</p>
         <p role="status"></p>
         <div class="research-result"></div>
       </details>

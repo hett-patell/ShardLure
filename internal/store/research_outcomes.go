@@ -16,11 +16,11 @@ import (
 // disconnected.
 const ResearchOutcomeGrace = 15 * time.Minute
 
-// Disjoint post-login outcomes. "incomplete" is a completeness state, not a
-// behaviour: an unsettled session is never assigned one of the six behaviour
-// categories.
+// Disjoint session outcomes. An unsettled session is disclosed as incomplete
+// rather than assigned to a settled category.
 const (
 	ResearchOutcomeNoAuth          = "no_auth"
+	ResearchOutcomeAuthRejected    = "auth_rejected"
 	ResearchOutcomeAcceptedNoAct   = "accepted_no_action"
 	ResearchOutcomeTunnel          = "tunnel"
 	ResearchOutcomeCommands        = "commands"
@@ -32,11 +32,10 @@ const (
 	researchCompletenessIncomplete = "incomplete"
 )
 
-// researchOutcomeOrder fixes aggregation order so the API and its tests never
-// depend on map iteration. It also makes the six settled categories visibly
-// disjoint and keeps "incomplete" last.
+// researchOutcomeOrder fixes aggregation order and keeps "incomplete" last.
 var researchOutcomeOrder = []string{
 	ResearchOutcomeNoAuth,
+	ResearchOutcomeAuthRejected,
 	ResearchOutcomeAcceptedNoAct,
 	ResearchOutcomeTunnel,
 	ResearchOutcomeCommands,
@@ -72,14 +71,14 @@ func (o ResearchOutcomeOptions) now() time.Time {
 
 func (o ResearchOutcomeOptions) sessionLimit() int {
 	if o.SessionLimit > 0 {
-		return o.SessionLimit
+		return min(o.SessionLimit, 500)
 	}
 	return 200
 }
 
 func (o ResearchOutcomeOptions) contributionLimit() int {
 	if o.ContributionLimit > 0 {
-		return o.ContributionLimit
+		return min(o.ContributionLimit, 500)
 	}
 	return 100
 }
@@ -89,20 +88,21 @@ func (o ResearchOutcomeOptions) contributionLimit() int {
 // tried while unauthenticated cannot turn an accepted no-action session into a
 // command session.
 type ResearchOutcomeSession struct {
-	SessionID     string
-	SrcIP         string
-	ActorID       string
-	Start         time.Time
-	LastSeen      time.Time
-	AcceptedAt    time.Time
-	DurationMs    int64
-	Completeness  string
-	Outcome       string
-	Events        int
-	Commands      int
-	PostCommands  int
-	PostTunnels   int
-	PostTransfers int
+	SessionID      string
+	SrcIP          string
+	ActorID        string
+	Start          time.Time
+	LastSeen       time.Time
+	AcceptedAt     time.Time
+	DurationMs     int64
+	Completeness   string
+	Outcome        string
+	Events         int
+	FailedAttempts int
+	Commands       int
+	PostCommands   int
+	PostTunnels    int
+	PostTransfers  int
 }
 
 // ResearchOutcomeCount is one disjoint category's session count.
@@ -132,6 +132,7 @@ type ResearchOutcomes struct {
 	Grace           time.Duration
 	TotalSessions   int
 	Counts          []ResearchOutcomeCount
+	RequestModes    ResearchRequestModeCounts
 	Sessions        []ResearchOutcomeSession
 	Incomplete      []ResearchOutcomeSession
 	IncompleteTotal int
@@ -162,6 +163,10 @@ type ResearchArchive struct {
 	ArchivedJobs           int
 	ArchivedDistinctHashes int
 	Transfers              []ResearchArchiveTransfer
+	// Sensor observations are independent of the capture events/jobs above.
+	TotalTransferObservations int
+	TransferObservationCounts []ResearchTransferObservationCount
+	TransferObservations      []ResearchTransferObservation
 }
 
 // researchEventExactTS renders an event's exact UTC key. Native v20+ rows use
@@ -188,10 +193,8 @@ WHERE ts_unix_ns IS NULL AND source='cowrie' AND kind='connect' AND session_id<>
 // researchOutcomeEventCTE builds the shared cohort/event CTE. Candidate
 // sessions have at least one connect in the window; their first connect is
 // then resolved across all time so a session cannot enter the cohort on a
-// duplicate connect after its real start. Events outside the session's
-// observed lifetime (before that start, or after the caller's now) are
-// excluded so misordered or future telemetry cannot distort the start, the
-// accepted login, the last-seen time or the post-login counters.
+// duplicate connect after its real start. Regular and sensor evidence is
+// bounded by the first start, any exact close, and the caller's as-of time.
 func researchOutcomeEventCTE(since, until, now time.Time) (string, []any) {
 	connects, args := researchWindowConnects(since, until)
 	exact := researchEventExactTS("e")
@@ -204,13 +207,23 @@ starts AS (
   GROUP BY e.session_id
   HAVING MIN(` + exact + `)>=? AND MIN(` + exact + `)<?
 ),
+limits AS (
+  SELECT s.*, ? AS now_ts,
+    (SELECT r.ts FROM research_sensor_evidence r
+     WHERE r.session_id=s.session_id AND r.kind='close' AND r.ts>=s.start_ts
+     ORDER BY r.ts LIMIT 1) AS close_ts
+  FROM starts s
+),
+lifetime AS (
+  SELECT *, MIN(now_ts, COALESCE(close_ts, now_ts)) AS end_ts FROM limits
+),
 ev AS (
   SELECT e.id, e.session_id, e.kind, ` + exact + ` AS exact_ts,
          COALESCE(e.src_ip,'') AS src_ip, COALESCE(e.actor_id,'') AS actor_id
-  FROM starts s
+  FROM lifetime s
   CROSS JOIN events e INDEXED BY idx_events_session
   WHERE e.source='cowrie' AND e.session_id=s.session_id
-    AND ` + exact + `>=s.start_ts AND ` + exact + `<=?
+    AND ` + exact + `>=s.start_ts AND ` + exact + `<=s.end_ts
 ),
 marked AS (
   SELECT *, MIN(CASE WHEN kind='accepted' THEN exact_ts END) OVER (PARTITION BY session_id) AS accepted_ts
@@ -227,6 +240,7 @@ agg AS (
   SELECT session_id, MIN(exact_ts) AS start_ts, MAX(exact_ts) AS last_ts,
     MAX(accepted_ts) AS accepted_ts,
     COUNT(*) AS events,
+    SUM(kind IN ('failed_password','failed_publickey','invalid_user')) AS failed_attempts,
     SUM(kind='command') AS commands_total,
     SUM(kind='command' AND accepted_ts IS NOT NULL AND exact_ts>=accepted_ts) AS post_commands,
     SUM(kind='tunnel' AND accepted_ts IS NOT NULL AND exact_ts>=accepted_ts) AS post_tunnels,
@@ -234,10 +248,21 @@ agg AS (
     MAX(src_ip) AS src_ip, MAX(actor_id) AS actor_id
   FROM marked GROUP BY session_id
 )
-SELECT a.session_id, a.start_ts, a.last_ts, a.accepted_ts, COALESCE(m.duration_ms,0),
-  a.events, a.commands_total, a.post_commands, a.post_tunnels, a.post_transfers,
-  COALESCE(a.src_ip,''), COALESCE(a.actor_id,'')
+SELECT a.session_id, a.start_ts,
+  MAX(a.last_ts, COALESCE((
+    SELECT MAX(r.ts) FROM research_sensor_evidence r
+    WHERE r.session_id=a.session_id AND r.ts>=l.start_ts AND r.ts<=l.end_ts), a.last_ts)),
+  a.accepted_ts, COALESCE(m.duration_ms,0),
+  COALESCE(l.close_ts<=l.now_ts, COALESCE(m.duration_ms,0)>0) AS closed,
+  a.events, a.failed_attempts, a.commands_total, a.post_commands, a.post_tunnels, a.post_transfers,
+  COALESCE(a.src_ip,''), COALESCE(a.actor_id,''),
+  COALESCE((
+    SELECT MAX(r.value='exec') + 2*MAX(r.value='shell') + 4*MAX(r.value='sftp')
+    FROM research_sensor_evidence r
+    WHERE r.session_id=a.session_id AND r.kind='request'
+      AND r.ts>a.accepted_ts AND r.ts<=l.end_ts),0) AS modes
 FROM agg a
+JOIN lifetime l ON l.session_id=a.session_id
 LEFT JOIN cowrie_session_meta m ON m.session_id=a.session_id
 ORDER BY a.start_ts DESC, a.session_id DESC`, args
 }
@@ -265,21 +290,16 @@ LIMIT ?`
 // ResearchSessionOutcomes classifies sessions whose explicit Cowrie connection
 // started in the selected window. Action before the first accepted login is
 // ignored for the post-login counters. A session settles on a recorded close
-// (cowrie.session.closed duration) or after the stated grace with no activity;
-// anything newer is disclosed as incomplete instead of guessed.
+// or after the stated grace with no activity; anything newer is disclosed as
+// incomplete instead of guessed.
 func (s *Store) ResearchSessionOutcomes(ctx context.Context, opts ResearchOutcomeOptions) (ResearchOutcomes, error) {
 	out := ResearchOutcomes{Since: opts.Since, Until: opts.Until, Grace: opts.grace()}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	if !opts.Until.After(opts.Since) {
 		out.Counts = zeroResearchOutcomeCounts()
 		return out, nil
-	}
-	// Lazy tables are created before opening the read transaction: ensure*
-	// takes writeMu via execWrite and is not reentrant inside WithTx.
-	if err := s.ensureFileCaptureTable(); err != nil {
-		return out, err
-	}
-	if err := s.ensureSessionMetaTable(); err != nil {
-		return out, err
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -302,9 +322,11 @@ func (s *Store) ResearchSessionOutcomes(ctx context.Context, opts ResearchOutcom
 		var sess ResearchOutcomeSession
 		var startTS, lastTS string
 		var acceptedTS sql.NullString
-		if err := rows.Scan(&sess.SessionID, &startTS, &lastTS, &acceptedTS, &sess.DurationMs,
-			&sess.Events, &sess.Commands, &sess.PostCommands, &sess.PostTunnels, &sess.PostTransfers,
-			&sess.SrcIP, &sess.ActorID); err != nil {
+		var closed bool
+		var modes int
+		if err := rows.Scan(&sess.SessionID, &startTS, &lastTS, &acceptedTS, &sess.DurationMs, &closed,
+			&sess.Events, &sess.FailedAttempts, &sess.Commands, &sess.PostCommands, &sess.PostTunnels, &sess.PostTransfers,
+			&sess.SrcIP, &sess.ActorID, &modes); err != nil {
 			rows.Close()
 			return out, err
 		}
@@ -321,8 +343,15 @@ func (s *Store) ResearchSessionOutcomes(ctx context.Context, opts ResearchOutcom
 				rows.Close()
 				return out, fmt.Errorf("research outcome session %s accepted: %w", sess.SessionID, err)
 			}
+			// Equal timestamps cannot establish ordering across the two ledgers.
+			out.RequestModes.Exec += modes & 1
+			out.RequestModes.Shell += (modes >> 1) & 1
+			out.RequestModes.SFTP += (modes >> 2) & 1
+			if modes == 0 {
+				out.RequestModes.Unavailable++
+			}
 		}
-		classifyResearchOutcome(&sess, now, out.Grace)
+		classifyResearchOutcome(&sess, closed, now, out.Grace)
 		counts[sess.Outcome]++
 		out.TotalSessions++
 		if len(out.Sessions) < limit {
@@ -369,13 +398,9 @@ func (s *Store) ResearchSessionOutcomes(ctx context.Context, opts ResearchOutcom
 	return out, tx.Commit()
 }
 
-func classifyResearchOutcome(sess *ResearchOutcomeSession, now time.Time, grace time.Duration) {
-	// DurationMs > 0 is the only provable Cowrie close: RecordSessionDuration
-	// ignores non-positive durations, and cowrie_session_meta can hold a row
-	// from cowrie.session.params (arch only). A zero duration therefore means
-	// "not observed", never a zero-length close.
+func classifyResearchOutcome(sess *ResearchOutcomeSession, closed bool, now time.Time, grace time.Duration) {
 	switch {
-	case sess.DurationMs > 0:
+	case closed:
 		sess.Completeness = researchCompletenessClosed
 	case !sess.LastSeen.Add(grace).After(now):
 		sess.Completeness = researchCompletenessGrace
@@ -385,6 +410,8 @@ func classifyResearchOutcome(sess *ResearchOutcomeSession, now time.Time, grace 
 		return
 	}
 	switch {
+	case sess.AcceptedAt.IsZero() && sess.FailedAttempts > 0:
+		sess.Outcome = ResearchOutcomeAuthRejected
 	case sess.AcceptedAt.IsZero():
 		sess.Outcome = ResearchOutcomeNoAuth
 	case sess.PostCommands == 0 && sess.PostTunnels == 0 && sess.PostTransfers == 0:
@@ -436,6 +463,9 @@ func researchOutcomeCounts(counts map[string]int) []ResearchOutcomeCount {
 // every transfer in the session, not over the bounded page.
 func (s *Store) ResearchSessionArchive(ctx context.Context, sessionID string, limit int) (ResearchArchive, error) {
 	out := ResearchArchive{SessionID: sessionID}
+	if err := ctx.Err(); err != nil {
+		return out, err
+	}
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return out, nil
@@ -443,8 +473,8 @@ func (s *Store) ResearchSessionArchive(ctx context.Context, sessionID string, li
 	if limit <= 0 {
 		limit = 200
 	}
-	if err := s.ensureFileCaptureTable(); err != nil {
-		return out, err
+	if limit > 500 {
+		limit = 500
 	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -495,5 +525,8 @@ LIMIT ?`
 		return out, err
 	}
 	rows.Close()
+	if err := readResearchTransferObservations(ctx, tx, sessionID, limit, &out); err != nil {
+		return out, err
+	}
 	return out, tx.Commit()
 }

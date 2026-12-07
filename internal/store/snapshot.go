@@ -68,12 +68,13 @@ var snapshotTables = [...]struct {
 	{"script_version_carry", 26},
 	{"refetch_schedule", 27},
 	{"otx_submissions", 28},
+	{"research_sensor_evidence", 30},
 	// These feature-owned ledgers are optional even on the current schema.
 	{"research_coverage", 27}, {"decoy_file_observations", 27},
 	{"payload_intel_history", 27}, {"payload_intel_claims", 27},
 }
 
-const latestSnapshotSchema = 29
+const latestSnapshotSchema = 30
 
 // LatestSnapshotSchema is the newest schema a snapshot can carry; backup
 // manifest validation uses it as the schema ceiling.
@@ -151,6 +152,9 @@ func readSnapshotInfo(ctx context.Context, q snapshotQueryer) (SnapshotInfo, err
 			// A v28+ snapshot without the durable OTX reservations cannot
 			// show whether an unconfirmed pulse may already exist.
 			if table.name == "otx_submissions" {
+				return SnapshotInfo{}, ErrSnapshotSchema
+			}
+			if table.name == "research_sensor_evidence" { // required by v30
 				return SnapshotInfo{}, ErrSnapshotSchema
 			}
 			continue
