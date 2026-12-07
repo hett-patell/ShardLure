@@ -1047,6 +1047,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/intel/urlhaus/submit", s.guard(s.handleURLhausSubmit))
 	mux.HandleFunc("/api/intel/threatfox", s.guardRead(s.handleIntelThreatFox))
 	mux.HandleFunc("/api/intel/threatfox/submit", s.guard(s.handleThreatFoxSubmit))
+	mux.HandleFunc("/api/intel/reporting-queue", s.guardRead(s.handleReportingQueue))
 	mux.HandleFunc("/api/intel/abuseipdb/report", s.guard(s.handleAbuseIPDBReport))
 	mux.HandleFunc("/api/intel/abuseipdb/report-all", s.guard(s.handleAbuseIPDBReportAll))
 	mux.HandleFunc(abuseReportSelectionPath, s.guard(s.handleAbuseIPDBReportAll))
@@ -1115,6 +1116,11 @@ func (s *Server) routes() *http.ServeMux {
 		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-cache")
 		_, _ = w.Write(intelResearchJS)
+	})
+	mux.HandleFunc("/intel-review.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		_, _ = w.Write(intelReviewJS)
 	})
 	mux.HandleFunc("/api/ioc/list", s.guardRead(s.handleIOCList))
 	mux.HandleFunc("/api/ioc/csv", s.guardRead(s.handleIOCCSV))
@@ -1882,6 +1888,7 @@ func (s *Server) guardRead(h http.HandlerFunc) http.HandlerFunc {
 func (s *Server) registerCampaignRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/intel/campaigns", s.guardRead(s.handleCampaigns))
 	mux.HandleFunc("/api/intel/campaign", s.guardRead(s.handleCampaign))
+	mux.HandleFunc("/api/intel/campaign/evidence", s.guardRead(s.handleCampaignTrail))
 	mux.HandleFunc("/api/intel/scripts", s.guardRead(s.handleScripts))
 	mux.HandleFunc("/api/intel/script", s.guardRead(s.handleScript))
 	mux.HandleFunc("/api/intel/campaign/edit", s.guard(s.handleCampaignEdit))

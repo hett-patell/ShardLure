@@ -9,6 +9,7 @@ import (
 
 	"github.com/networkshard/shardlure/internal/intel/bazaar"
 	"github.com/networkshard/shardlure/internal/intel/urlhaus"
+	"github.com/networkshard/shardlure/internal/store"
 )
 
 // urlhausSubmissionRow is one recorded submission, shaped for the UI.
@@ -67,30 +68,14 @@ func (s *Server) urlhausCandidates(activeDays int) ([]urlhaus.Candidate, []urlha
 	cands := make([]urlhaus.Candidate, 0, len(rows))
 	view := make([]urlhausCandidateRow, 0, len(rows))
 	for _, r := range rows {
-		// The classifier's file kind is required by Vet (it rejects SSH keys
-		// and unclassifiable blobs), and it costs a bounded header read.
-		kind := ""
-		if r.LocalPath != "" {
-			if cls, cerr := bazaar.Classify(r.LocalPath); cerr == nil {
-				kind = cls.FileKind
-			}
-		}
-		c := urlhaus.Candidate{
-			URL:       r.URL,
-			SHA256:    r.SHA256,
-			SizeBytes: r.SizeBytes,
-			Origin:    r.Origin,
-			Status:    r.Status,
-			FetchedAt: r.FetchedAt,
-			FileKind:  kind,
-			Depth:     r.Depth,
-		}
+		cls := classifyReportingArtifact(r.LocalPath)
+		c := projectURLhausCandidate(r, cls.kind)
 		ok, reason := urlhaus.Vet(c, now, urlhaus.VetOptions{ActiveDays: activeDays})
 		vr := urlhausCandidateRow{
 			URL:       c.URL,
 			SHA256:    c.SHA256,
 			SizeBytes: c.SizeBytes,
-			FileKind:  kind,
+			FileKind:  c.FileKind,
 			Eligible:  ok,
 			Reason:    reason,
 		}
@@ -103,6 +88,31 @@ func (s *Server) urlhausCandidates(activeDays int) ([]urlhaus.Candidate, []urlha
 		}
 	}
 	return cands, view, nil
+}
+
+type reportingArtifactClassification struct{ kind, family string }
+
+// classifyReportingArtifact reads the same outbound-safe classification used
+// by both provider widgets and the combined queue.
+func classifyReportingArtifact(path string) reportingArtifactClassification {
+	if path == "" {
+		return reportingArtifactClassification{}
+	}
+	cls, _ := bazaar.Classify(path)
+	return reportingArtifactClassification{kind: cls.FileKind, family: cls.Family}
+}
+
+func projectURLhausCandidate(r store.URLhausCandidateRow, kind string) urlhaus.Candidate {
+	return urlhaus.Candidate{
+		URL:       r.URL,
+		SHA256:    r.SHA256,
+		SizeBytes: r.SizeBytes,
+		Origin:    r.Origin,
+		Status:    r.Status,
+		FetchedAt: r.FetchedAt,
+		FileKind:  kind,
+		Depth:     r.Depth,
+	}
 }
 
 // urlhausActiveDaysFromQuery resolves the liveness window: an explicit

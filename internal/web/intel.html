@@ -602,6 +602,39 @@
   :is(#cm-overview, #cm-otx-panel) summary { cursor: pointer; }
   .cm-disclosure > summary + * { margin-bottom: 12px; }
   .cm-signals { margin: 4px 0 0; padding-inline-start: 1.25em; font: var(--fs-xs)/1.6 var(--mono); }
+
+  /* Published reports and evidence are text, never links to observed URLs. */
+  .review-meta { color: var(--dim); font: var(--fs-xs)/1.45 var(--sans); }
+  .review-meta code, .review-link-value { overflow-wrap: anywhere; }
+  .review-trail-impact { padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+  .review-trail-impact p { margin: 3px 0 0; }
+  .review-trail-links { margin-block: 8px; }
+  .review-link-list, .review-actors, .review-provider-notes { list-style: none; padding: 0; margin: 6px 0; }
+  .review-link-list > li { padding: 6px 0; border-top: 1px solid var(--line); }
+  .review-link-value { display: block; padding-inline-start: 1em; }
+  .review-actors { display: flex; flex-wrap: wrap; gap: 4px; }
+  .review-actors > li { min-width: 0; max-width: 100%; }
+  .review-trail-result:empty { display: none; }
+  .review-provider-scope > summary { cursor: pointer; }
+  .review-provider-notes li + li { margin-top: 6px; }
+  .review-controls, .review-footer { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 12px; }
+  .review-controls { margin-block: 12px; }
+  .review-controls label { display: grid; gap: 4px; color: var(--text); }
+  .review-controls :is(input, select) {
+    width: 100%; min-width: 0; padding: 6px 8px; color: var(--text); background: var(--glass);
+    border: 1px solid var(--line-strong); border-radius: var(--radius-sm); font: var(--fs-sm) var(--sans);
+  }
+  .review-search { flex: 1 1 12rem; min-width: 0; }
+  .review-state { font-weight: 600; }
+  .review-eligible { color: var(--good); }
+  .review-matrix { table-layout: fixed; width: 100%; }
+  #reporting-queue-content[data-review-wide=true] .review-matrix { min-width: 46rem; }
+  .review-matrix :is(td, th[scope=row]) { white-space: normal; overflow-wrap: anywhere; overflow: visible; vertical-align: top; }
+  .review-matrix th[scope=row] { color: var(--text); }
+  .review-matrix th[scope=row] :is(small, code) { display: block; }
+  .review-matrix td p { margin: 4px 0; }
+  .review-footer { align-items: center; margin-top: 12px; }
+  .review-footer #reporting-queue-page { margin-inline-end: auto; }
   #campaign-modal .cm-primary:not(:disabled):not([aria-disabled=true]) {
     background: var(--text); color: var(--bg); border-color: var(--text); font-weight: 700;
   }
@@ -1174,6 +1207,57 @@
     <section class="intel-section" aria-labelledby="blue-region-3">
       <h2 id="blue-region-3">Review and share indicators</h2>
       <div class="grid">
+        <section class="panel full" id="panel-reporting-queue" aria-labelledby="reporting-queue-title">
+          <div class="panel-head">
+            <h2 id="reporting-queue-title">Reporting queue</h2>
+            <button type="button" class="bz-btn" id="reporting-queue-load">Load queue</button>
+          </div>
+          <div class="panel-body">
+            <p class="review-meta">Compare local evidence and submission records across providers. Loading this view never contacts a provider or sends a report.</p>
+            <p class="review-meta" id="reporting-queue-status" role="status"></p>
+            <div id="reporting-queue-content" hidden>
+              <details class="review-provider-scope">
+                <summary id="reporting-queue-scope">Provider coverage</summary>
+                <ul class="review-provider-notes review-meta" id="reporting-queue-providers"></ul>
+              </details>
+              <div class="review-controls">
+                <label>Provider
+                  <select id="reporting-queue-provider">
+                    <option value="">All providers</option>
+                    <option value="abuseipdb">AbuseIPDB</option>
+                    <option value="urlhaus">URLhaus</option>
+                    <option value="threatfox">ThreatFox</option>
+                  </select>
+                </label>
+                <label>Decision
+                  <select id="reporting-queue-state">
+                    <option value="">All decisions</option>
+                    <option value="eligible">Eligible</option>
+                    <option value="submitted">Submitted</option>
+                    <option value="already_listed">Already listed</option>
+                    <option value="rejected">Rejected</option>
+                    <option value="not_rechecked">Not rechecked</option>
+                  </select>
+                </label>
+                <label class="review-search">Find an indicator
+                  <input type="search" id="reporting-queue-search" placeholder="IP, URL or hash" maxlength="256" spellcheck="false">
+                </label>
+              </div>
+              <div class="cm-scroll" tabindex="0" role="region" aria-label="Reporting decisions">
+                <table class="dense review-matrix" aria-label="Local provider decisions">
+                  <thead><tr id="reporting-queue-heads"><th scope="col">Indicator</th></tr></thead>
+                  <tbody id="reporting-queue-results"></tbody>
+                </table>
+              </div>
+              <div class="review-footer">
+                <span class="review-meta" id="reporting-queue-page" role="status"></span>
+                <button type="button" class="bz-btn" id="reporting-queue-prev">Previous page</button>
+                <button type="button" class="bz-btn" id="reporting-queue-next">Next page</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
         <section class="panel full" id="panel-abuse-suggest">
           <div class="panel-head">
             <h2>Suggested AbuseIPDB reports</h2>
@@ -1777,6 +1861,7 @@
 </dialog>
 
 <script src="/intel-research.js"></script>
+<script src="/intel-review.js"></script>
 <script>
 // ── Dashboard auth token forwarding ──────────────────────────────────────
 // When SHARDLURE_DASH_TOKEN is set, the server requires the token on every
@@ -4499,7 +4584,9 @@ function renderCampaign(c) {
     actionButton('otx_preview', 'Preview OTX Pulse', {}, null, false, true) + '</section>' +
     '<section><h3 class="cm-h">Members' + ofTotal((c.members || []).length, c.membersTotal) + '</h3>' +
     (members ? '<ul class="cm-members">' + members + '</ul>' : '<p class="empty">No members.</p>') + '</section>' +
-    '<details class="cm-disclosure"><summary>Campaign evidence</summary><div>' +
+    '<details class="cm-disclosure" data-campaign-trail="' + esc(c.id) + '"><summary>Campaign evidence trail</summary><div>' +
+    '<p class="review-meta">Compare exact values shared by actor clusters. The split test leaves grouping unchanged and does not identify an operator.</p>' +
+    '<p class="review-meta review-trail-status" role="status"></p><div class="review-trail-result"></div>' +
     '<h3 class="cm-h">Member evidence</h3><div class="cm-scroll" tabindex="0" role="region" aria-label="Member evidence">' +
     '<table class="dense cm-table"><tbody>' + (evidence || '<tr><td class="empty">none</td></tr>') + '</tbody></table></div>' +
     '<h3 class="cm-h">Context (not used to link actors)</h3>' + (ctx || '<div class="empty">none</div>') + '</div></details>' +
