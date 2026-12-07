@@ -15,11 +15,12 @@ import subprocess
 import tempfile
 import time
 
-LIVE = Path('/var/lib/shardlure/geoip-city.mmdb')
+LIVE = Path('/var/lib/shardlure-geoip/geoip-city.mmdb')
 STATE = Path('/var/lib/shardlure-geoip-update')
 PAGE = 'https://db-ip.com/db/download/ip-to-city-lite'
 EDITION = 'DBIP-City-Lite'
 UNIT = 'shardlure-live.service'
+DASHBOARD_PORT = int(os.environ.get('SHARDLURE_GEOIP_DASHBOARD_PORT', '8080'))
 MiB = 1024 ** 2
 MAX_BYTES = 256 * MiB
 MAX_DOWNLOAD_BYTES = 128 * MiB
@@ -155,9 +156,15 @@ def mapped_inode(process):
 
 
 def healthy(address):
-    conn = http.client.HTTPConnection(address, 8080, timeout=2, source_address=('127.0.0.1', 0))
+    conn = http.client.HTTPConnection(address, DASHBOARD_PORT, timeout=2, source_address=('127.0.0.1', 0))
     try:
-        conn.request('GET', '/readyz')
+        headers = {}
+        if credentials := os.environ.get('CREDENTIALS_DIRECTORY'):
+            token_file = Path(credentials) / 'ready-token'
+            token = token_file.read_text().strip() if token_file.exists() else ''
+            if token:
+                headers['Authorization'] = f'Bearer {token}'
+        conn.request('GET', '/readyz', headers=headers)
         r = conn.getresponse()
         return r.status == 200 and json.loads(r.read(1024)).get('status') == 'ok'
     except (OSError, ValueError, http.client.HTTPException):

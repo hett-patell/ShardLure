@@ -17,6 +17,23 @@ PAGE = f'''<div class="card"><dt>Format</dt><dd>MMDB</dd>
 
 
 class UpdateTests(unittest.TestCase):
+    def test_protected_dashboard_requires_successful_authenticated_readiness(self):
+        with tempfile.TemporaryDirectory() as name:
+            (Path(name) / 'ready-token').write_text('fixture-token\n')
+            with patch.dict(updater.os.environ, CREDENTIALS_DIRECTORY=name), \
+                    patch.object(updater.http.client, 'HTTPConnection') as make_client, \
+                    patch.object(updater, 'DASHBOARD_PORT', 8095):
+                client = make_client.return_value
+                response = client.getresponse.return_value
+                response.read.return_value = b'{"status":"ok"}'
+                for status, ready in [(200, True), (401, False), (403, False), (503, False)]:
+                    response.status = status
+                    self.assertEqual(updater.healthy('127.0.0.1'), ready, status)
+                make_client.assert_called_with('127.0.0.1', 8095, timeout=2,
+                                               source_address=('127.0.0.1', 0))
+                client.request.assert_called_with('GET', '/readyz',
+                                                  headers={'Authorization': 'Bearer fixture-token'})
+
     def test_publisher_requires_one_mmdb_release_with_a_digest(self):
         self.assertEqual(updater.published(PAGE), (URL, MONTH, CHECKSUM))
         for html in (PAGE + PAGE, PAGE.replace(CHECKSUM, 'missing'),
