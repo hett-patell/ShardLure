@@ -37,26 +37,28 @@ type researchSensorManifest struct {
 }
 
 type researchManifestHour struct {
-	Start           string `json:"start"`
-	CowrieConnected int64  `json:"cowrieConnected"`
-	CowrieAccepted  int64  `json:"cowrieAccepted"`
-	CowrieCommands  int64  `json:"cowrieCommands"`
-	CowrieUploads   int64  `json:"cowrieUploads"`
-	CowrieDownloads int64  `json:"cowrieDownloads"`
-	CowrieTunnels   int64  `json:"cowrieTunnels"`
+	Start           string                 `json:"start"`
+	CowrieConnected int64                  `json:"cowrieConnected"`
+	CowrieAccepted  int64                  `json:"cowrieAccepted"`
+	CowrieCommands  int64                  `json:"cowrieCommands"`
+	CowrieUploads   int64                  `json:"cowrieUploads"`
+	CowrieDownloads int64                  `json:"cowrieDownloads"`
+	CowrieTunnels   int64                  `json:"cowrieTunnels"`
+	Yield           *researchManifestYield `json:"yield,omitempty"`
 }
 
 // Imported hours must carry measured counts. Missing or null values cannot
 // stand in for zero observations in a covered hour.
 func (h *researchManifestHour) UnmarshalJSON(data []byte) error {
 	var row struct {
-		Start           string `json:"start"`
-		CowrieConnected *int64 `json:"cowrieConnected"`
-		CowrieAccepted  *int64 `json:"cowrieAccepted"`
-		CowrieCommands  *int64 `json:"cowrieCommands"`
-		CowrieUploads   *int64 `json:"cowrieUploads"`
-		CowrieDownloads *int64 `json:"cowrieDownloads"`
-		CowrieTunnels   *int64 `json:"cowrieTunnels"`
+		Start           string                 `json:"start"`
+		CowrieConnected *int64                 `json:"cowrieConnected"`
+		CowrieAccepted  *int64                 `json:"cowrieAccepted"`
+		CowrieCommands  *int64                 `json:"cowrieCommands"`
+		CowrieUploads   *int64                 `json:"cowrieUploads"`
+		CowrieDownloads *int64                 `json:"cowrieDownloads"`
+		CowrieTunnels   *int64                 `json:"cowrieTunnels"`
+		Yield           *researchManifestYield `json:"yield"`
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
@@ -69,7 +71,8 @@ func (h *researchManifestHour) UnmarshalJSON(data []byte) error {
 	}
 	*h = researchManifestHour{Start: row.Start, CowrieConnected: *row.CowrieConnected,
 		CowrieAccepted: *row.CowrieAccepted, CowrieCommands: *row.CowrieCommands,
-		CowrieUploads: *row.CowrieUploads, CowrieDownloads: *row.CowrieDownloads, CowrieTunnels: *row.CowrieTunnels}
+		CowrieUploads:   *row.CowrieUploads,
+		CowrieDownloads: *row.CowrieDownloads, CowrieTunnels: *row.CowrieTunnels, Yield: row.Yield}
 	return nil
 }
 
@@ -322,12 +325,21 @@ func (s *Server) researchSensorManifest(ctx context.Context, meta store.Research
 	if err != nil {
 		return manifest, err
 	}
+	yield, err := s.st.ResearchHourYieldBetween(ctx, activitySince, activityUntil)
+	if err != nil {
+		return manifest, err
+	}
+	byYield := make(map[int64]store.ResearchHourYield, len(yield))
+	for _, item := range yield {
+		byYield[item.Start.Unix()] = item
+	}
 	byActivity := make(map[int64]store.ResearchHourActivity, len(activity))
 	for _, item := range activity {
 		byActivity[item.Start.Unix()] = item
 	}
 	for _, start := range coveredHours {
 		item := byActivity[start.Unix()]
+		y := byYield[start.Unix()]
 		manifest.Hours = append(manifest.Hours, researchManifestHour{
 			Start:           start.Format(time.RFC3339),
 			CowrieConnected: int64(item.Cowrie.Connected),
@@ -336,6 +348,7 @@ func (s *Server) researchSensorManifest(ctx context.Context, meta store.Research
 			CowrieUploads:   int64(item.Cowrie.Upload),
 			CowrieDownloads: int64(item.Cowrie.Download),
 			CowrieTunnels:   int64(item.Cowrie.Tunnel),
+			Yield:           &researchManifestYield{NewArchiveHashes: y.NewArchiveHashes, Bazaar: y.Bazaar, URLhaus: y.URLhaus, ThreatFox: y.ThreatFox},
 		})
 	}
 	return manifest, nil
@@ -504,8 +517,13 @@ func (s *Server) handleResearchSensorCompare(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "identity collision: imported and local sensor IDs are identical", http.StatusUnprocessableEntity)
 		return
 	}
-	if imported.Epoch != local.Epoch || imported.Profile != local.Profile {
-		http.Error(w, "manifests are not comparable: epoch and profile must match", http.StatusUnprocessableEntity)
+	variants := r.URL.Query().Get("mode") == "variants"
+	if imported.Epoch != local.Epoch || (!variants && imported.Profile != local.Profile) {
+		http.Error(w, "manifests are not comparable: epoch and profile must match unless comparing test variants in the same epoch", http.StatusUnprocessableEntity)
+		return
+	}
+	if variants && (imported.Profile == local.Profile || imported.Version != local.Version) {
+		http.Error(w, "test variants must have distinct profiles and the same collector build", http.StatusUnprocessableEntity)
 		return
 	}
 	if imported.CowrieVersion != local.CowrieVersion {
@@ -601,12 +619,22 @@ func (s *Server) handleResearchSensorCompare(w http.ResponseWriter, r *http.Requ
 			strconv.Itoa(totalShared), strconv.Itoa(totalShared + totalLocalOnly + totalRemoteOnly),
 		}}},
 	}
-	note := "Aggregate overlap only over hours covered on both sensors in one epoch/profile; no session, IP, command, credential or hash is imported or persisted. Rates use comparable covered hours as the denominator. Two sensors are a second vantage point, not causal evidence."
+	note := "Aggregate overlap uses only shared covered UTC hours. Rates are descriptive; two sensors do not prove cause. No identifiers or raw evidence are imported or persisted."
+	if variants {
+		note += " Test variants use different profiles in the same experiment epoch. Compare the intended change only; address space and campaigns can still bias results."
+	}
 	if local.Version != imported.Version {
 		note += " Collector builds differ (local " + local.Version + ", imported " + imported.Version + "); rates are descriptive only."
 	}
 	if hours == 0 {
 		note += " No aligned covered hour was available; no incidence comparison was made."
 	}
-	writeResearch(w, researchResponse{Note: note, Tables: []researchTable{sensors, comparable, overlap, totals}})
+	tables := []researchTable{sensors, comparable, overlap, totals}
+	if yield, matched := researchYieldTable(common, commonRemote); matched > 0 {
+		tables = append(tables, yield)
+		note += " Evidence yield uses " + strconv.Itoa(matched) + " covered hour(s) with yield on both sensors. Archives are not a completeness or vetting verdict. New contribution receipts reflect upload timing and provider decisions, not necessarily the hour a bot connected."
+	} else if hours > 0 {
+		note += " No aligned hour contains evidence-yield counts on both sensors."
+	}
+	writeResearch(w, researchResponse{Note: note, Tables: tables})
 }

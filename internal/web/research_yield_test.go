@@ -1,0 +1,154 @@
+package web
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/networkshard/shardlure/internal/settings"
+	"github.com/networkshard/shardlure/internal/store"
+)
+
+func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing.T) {
+	s := newIntelTestServer(t, nil)
+	s.evidenceDir = t.TempDir()
+	dir := filepath.Join(s.evidenceDir, "cowrie")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	header := make([]byte, 256)
+	copy(header, []byte{0x7f, 'E', 'L', 'F', 2, 1, 1})
+	binary.LittleEndian.PutUint16(header[16:], 2)
+	binary.LittleEndian.PutUint16(header[18:], 62)
+	binary.LittleEndian.PutUint32(header[20:], 1)
+	binary.LittleEndian.PutUint64(header[32:], 64)
+	binary.LittleEndian.PutUint16(header[52:], 64)
+	binary.LittleEndian.PutUint16(header[54:], 56)
+	binary.LittleEndian.PutUint16(header[56:], 1)
+	binary.LittleEndian.PutUint32(header[64:], 1) // PT_LOAD
+	binary.LittleEndian.PutUint64(header[96:], 256)
+	binary.LittleEndian.PutUint64(header[104:], 256)
+
+	hash := func(char string) string { return strings.Repeat(char, 64) }
+	put := func(name string, blob []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, hash(name)), blob, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("a", header[:200])
+	put("b", header)
+	put("c", []byte("not an ELF"))
+	put("d", header)
+	if err := os.Symlink(filepath.Join(dir, hash("b")), filepath.Join(dir, hash("e"))); err != nil {
+		t.Fatal(err)
+	}
+	for _, input := range []struct {
+		key, id string
+		size    int64
+	}{
+		{"a", "1", 200}, {"a", "2", 200}, {"b", "3", 256}, {"c", "4", 10}, {"d", "5", 200}, {"e", "6", 256}, {"f", "7", 256},
+	} {
+		if err := s.st.RecordArtifact(store.Artifact{URL: "cowrie-event:" + input.id, SHA256: hash(input.key), LocalPath: "/must/not/echo/this", SizeBytes: input.size, Origin: "cowrie_file_download", Status: "fetched"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intel/research/archive-integrity", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || strings.Contains(rec.Body.String(), "/must/not") {
+		t.Fatalf("response: %d %s", rec.Code, rec.Body)
+	}
+	audit := findResearchTable(t, decodeResearch(t, rec), "Archive sample")
+	if len(audit.Rows) != 6 {
+		t.Fatalf("archive sample counted duplicate or skipped records: %+v", audit.Rows)
+	}
+	got := map[string]string{}
+	for _, row := range audit.Rows {
+		got[row.Cells[0][:1]] = row.Cells[3]
+	}
+	want := map[string]string{"a": "Truncated ELF", "b": "ELF: no truncation detected", "c": "Not ELF", "d": "Archived size differs", "e": "File unavailable", "f": "File unavailable"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("archive classifications = %v, want %v", got, want)
+	}
+}
+
+func TestResearchSensorVariantsCompareVettedYieldOnlyForMeasuredOverlap(t *testing.T) {
+	const token = "variant-comparison-token"
+	s := newIntelTestServer(t, map[string]string{settings.KeyDashToken: token})
+	setResearchTags(t, "local-control", "paired-test", "control", "3.1.8")
+	hour := time.Now().UTC().Truncate(time.Hour).Add(-3 * time.Hour)
+	earlier, later := hour.Add(-time.Hour), hour.Add(time.Hour)
+	for _, start := range []time.Time{earlier, hour} {
+		recordResearchHour(t, s.st, start, "paired-test", "collector")
+		researchCoveredEvent(t, s.st, start.Add(time.Minute), start.Format(time.RFC3339))
+	}
+	if err := s.st.RecordBazaarUpload(store.BazaarUpload{SHA256: strings.Repeat("a", 64), ResponseStatus: "inserted", UploadedAt: hour.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.RecordBazaarUpload(store.BazaarUpload{SHA256: strings.Repeat("b", 64), ResponseStatus: "file_already_known", UploadedAt: hour.Add(time.Minute)}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.RecordURLhausSubmission("https://known.invalid/listed", store.URLhausStatusAlreadyListed, hour.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.st.RecordThreatFoxSubmission("https://confirmed.invalid/ioc", "url", "elf.mirai", "submitted", hour.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	remote := researchTestManifest("variant", "paired-test", "login-policy", "3.1.8",
+		researchManifestHour{Start: earlier.Format(time.RFC3339), CowrieConnected: 99}, // legacy hour has no yield data
+		researchManifestHour{Start: hour.Format(time.RFC3339), CowrieConnected: 2, Yield: &researchManifestYield{URLhaus: 1}},
+		researchManifestHour{Start: later.Format(time.RFC3339), CowrieConnected: 1, Yield: &researchManifestYield{Bazaar: 99}},
+	)
+	remote.Version = store.ResearchDeploymentMeta().Version
+	post := func(mode string, data []byte) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodPost, "/api/intel/research/sensor-compare?window=24"+mode, bytes.NewReader(data))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Authorization", "Bearer "+token)
+		w := httptest.NewRecorder()
+		s.handleResearchSensorCompare(w, r)
+		return w
+	}
+	body, _ := json.Marshal(remote)
+	if res := post("", body); res.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("mixing profiles without opt-in returned %d: %s", res.Code, res.Body)
+	}
+	if res := post("&mode=variants", bytes.Replace(body, []byte(`"newArchiveHashes":0`), []byte(`"privateURL":"https://secret.invalid/"`), 1)); res.Code != http.StatusBadRequest {
+		t.Fatalf("unknown nested yield accepted: %d", res.Code)
+	}
+	res := post("&mode=variants", body)
+	if res.Code != http.StatusOK {
+		t.Fatalf("variant comparison status %d: %s", res.Code, res.Body)
+	}
+	data := decodeResearch(t, res)
+	if !strings.Contains(data.Note, "1 covered hour(s) with yield on both sensors") {
+		t.Fatalf("legacy or uncovered hours affected yield scope: %s", data.Note)
+	}
+	rows := findResearchTable(t, data, "Evidence yield").Rows
+	var want = [][]string{
+		{"First retained Cowrie archive hashes", "0", "0", "0.00", "0.00"},
+		{"New MalwareBazaar samples", "1", "0", "1000.00", "0.00"},
+		{"New URLhaus URLs", "0", "1", "0.00", "500.00"},
+		{"New ThreatFox IOCs", "1", "0", "1000.00", "0.00"},
+	}
+	if len(rows) != len(want) {
+		t.Fatalf("got %d rows, want %d", len(rows), len(want))
+	}
+	for i, row := range rows {
+		if !reflect.DeepEqual(row.Cells, want[i]) {
+			t.Errorf("row %d = %q, want %q", i, row.Cells, want[i])
+		}
+	}
+	for _, forbidden := range []string{".invalid", strings.Repeat("a", 64)} {
+		if strings.Contains(res.Body.String(), forbidden) {
+			t.Fatalf("aggregate comparison leaked %q", forbidden)
+		}
+	}
+}

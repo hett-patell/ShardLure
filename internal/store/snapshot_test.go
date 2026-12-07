@@ -53,6 +53,12 @@ func TestSnapshotLiveWALKeepsCommittedPrefixAndMetadata(t *testing.T) {
 	if err := st.RecordURLhausSubmission("https://example.test/inert", "ok", at); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.RecordResearchSensorObservations(context.Background(), []ResearchSensorObservation{{
+		TS: at.Add(time.Nanosecond), SessionID: "sensor-session", SrcIP: "192.0.2.10",
+		Transfer: ResearchTransferObservation{Protocol: "sftp", Outcome: "closed_unknown"},
+	}}); err != nil {
+		t.Fatal(err)
+	}
 	if err := st.WithTx(func(tx *sql.Tx) error {
 		for i := 0; i < 700; i++ {
 			if _, err := tx.Exec("INSERT INTO events(ts,source,kind,command) VALUES(?,'cowrie','command',?)", at.Format(time.RFC3339Nano), strings.Repeat("inert", 1000)); err != nil {
@@ -98,7 +104,16 @@ func TestSnapshotLiveWALKeepsCommittedPrefixAndMetadata(t *testing.T) {
 	if info.Schema != latestSnapshotSchema || info.TableCounts["events"] < 700 || info.TableCounts["events"] > 740 || info.TableCounts["bazaar_uploads"] != 1 || info.TableCounts["urlhaus_submissions"] != 1 {
 		t.Fatalf("snapshot counts %+v", info)
 	}
+	if info.TableCounts["research_sensor_evidence"] != 1 {
+		t.Fatalf("snapshot omitted sensor evidence: %+v", info.TableCounts)
+	}
 	db := snapshotTestDB(t, dest)
+	var sensorTS, protocol, outcome string
+	if err := db.QueryRow(`SELECT ts,value,outcome FROM research_sensor_evidence WHERE session_id='sensor-session'`).
+		Scan(&sensorTS, &protocol, &outcome); err != nil || sensorTS != formatFixedUTC(at.Add(time.Nanosecond)) ||
+		protocol != "sftp" || outcome != "closed_unknown" {
+		t.Fatalf("snapshot sensor evidence: %s %s %s, %v", sensorTS, protocol, outcome, err)
+	}
 	var count int64
 	if err := db.QueryRow("SELECT value FROM app_settings WHERE key='snapshot-count'").Scan(&count); err != nil || count != info.TableCounts["events"] {
 		t.Fatalf("torn committed prefix: %d %v", count, err)

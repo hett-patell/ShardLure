@@ -79,6 +79,8 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 
 Open **Intel → Research** for collector coverage, same-session outcomes and archives, script changes, failed-authentication waves, SSH key roles, synthetic decoy observations, and owned-sensor comparisons. The payload inspector shows timestamped, cached provider evidence. These views do not block traffic, change campaigns, or submit reports.
 
+With the full Cowrie persona patch set, Research distinguishes exec, interactive shell, and SFTP requests. It shows declared versus received SCP bytes when available and keeps SFTP completion unknown when the server cannot prove it. The archive reader checks a bounded sample for truncated ELF files without executing them. Tagged sensor comparisons report archive and contribution yield over matching, fully observed hours.
+
 See the [Research and Measurement wiki](https://github.com/hett-patell/ShardLure/wiki/Research-and-Measurement) for setup, required dashboard tokens, optional Cowrie instrumentation, and measurement limits.
 
 ## Setup Guide

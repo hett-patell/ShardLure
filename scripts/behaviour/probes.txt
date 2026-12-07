@@ -27,7 +27,7 @@ w	w
 uptime	uptime
 lscpu-model	lscpu | grep Model
 df-h-awk	df -h | head -n 2 | awk 'FNR == 2 {print $2;}'
-ifconfig	ifconfig
+ifconfig	ifconfig | grep -F 'inet addr:10.0.0.14 ' | wc -l
 ps-grep-miner	ps | grep '[Mm]iner'
 ps-ef-grep-miner	ps -ef | grep '[Mm]iner'
 mikrotik-ip-cloud	/ip cloud print

@@ -67,7 +67,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 		counts[c.Category] = c.Sessions
 	}
 	note := fmt.Sprintf(
-		"Cowrie sessions whose first explicit connection started in %s to %s. A session is settled by a recorded Cowrie close or by no activity for %s; %s of %s cohort sessions are still incomplete and are not assigned a behaviour. The six settled outcomes are disjoint. For an accepted session, commands, tunnels and transfers recorded before the accepted login are ignored. Counts are sessions, not events. The session and contribution lists are bounded pages inside this cohort, and contribution rows carry exact event and capture-job ids but no command, URL or filename text.",
+		"Cowrie sessions whose first explicit connection started in %s to %s. A session is settled by a recorded Cowrie close or by no activity for %s; %s of %s cohort sessions are still incomplete and are not assigned a behaviour. Settled outcomes are disjoint. No authentication observed does not prove fingerprinting. SSH request counts can overlap and only use explicit requests after an accepted login. Older sensors may not record the request mode. Evidence lists are bounded.",
 		out.Since.UTC().Format(time.RFC3339),
 		out.Until.UTC().Format(time.RFC3339),
 		out.Grace.String(),
@@ -81,6 +81,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 	}
 	for _, category := range []string{
 		store.ResearchOutcomeNoAuth,
+		store.ResearchOutcomeAuthRejected,
 		store.ResearchOutcomeAcceptedNoAct,
 		store.ResearchOutcomeTunnel,
 		store.ResearchOutcomeCommands,
@@ -92,6 +93,19 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 			strconv.Itoa(counts[category]),
 			researchShare(counts[category], out.TotalSessions),
 		}})
+	}
+
+	modes := researchTable{Title: "SSH requests after login", Columns: []string{"Request", "Sessions"}}
+	for _, item := range []struct {
+		label string
+		count int
+	}{
+		{"Non-interactive exec", out.RequestModes.Exec},
+		{"Interactive shell", out.RequestModes.Shell},
+		{"SFTP subsystem", out.RequestModes.SFTP},
+		{"No request mode recorded", out.RequestModes.Unavailable},
+	} {
+		modes.Rows = append(modes.Rows, researchRow{Cells: []string{item.label, strconv.Itoa(item.count)}})
 	}
 
 	incomplete := researchTable{
@@ -121,7 +135,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 	sessions := researchTable{
 		Title: fmt.Sprintf("Cohort sessions (showing %s of %s, newest first)",
 			strconv.Itoa(len(out.Sessions)), strconv.Itoa(out.TotalSessions)),
-		Columns: []string{"Session", "Source IP", "Start", "Last seen", "Complete", "Accepted", "Post commands", "Post tunnels", "Post transfers", "Outcome"},
+		Columns: []string{"Session", "Source IP", "Start", "Last seen", "Complete", "Accepted", "Failed attempts", "Post commands", "Post tunnels", "Post transfers", "Outcome"},
 	}
 	for _, sess := range out.Sessions {
 		sessions.Rows = append(sessions.Rows, researchRow{
@@ -132,6 +146,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 				sess.LastSeen.UTC().Format(time.RFC3339),
 				researchCompletenessLabel(sess.Completeness),
 				researchBoolText(!sess.AcceptedAt.IsZero()),
+				strconv.Itoa(sess.FailedAttempts),
 				strconv.Itoa(sess.PostCommands),
 				strconv.Itoa(sess.PostTunnels),
 				strconv.Itoa(sess.PostTransfers),
@@ -141,7 +156,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 		})
 	}
 	if len(sessions.Rows) == 0 {
-		sessions.Rows = []researchRow{{Cells: []string{"none observed", "", "", "", "", "", "", "", "", ""}}}
+		sessions.Rows = []researchRow{{Cells: []string{"none observed", "", "", "", "", "", "", "", "", "", ""}}}
 	}
 
 	contributions := researchTable{
@@ -177,7 +192,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 		contributions.Rows = []researchRow{{Cells: []string{"none observed", "", "", "", "", "", "", ""}}}
 	}
 
-	return researchResponse{Note: note, Tables: []researchTable{summary, incomplete, sessions, contributions}}
+	return researchResponse{Note: note, Tables: []researchTable{summary, modes, incomplete, sessions, contributions}}
 }
 
 func researchArchiveResponse(archive store.ResearchArchive, limit int) researchResponse {
@@ -188,9 +203,10 @@ func researchArchiveResponse(archive store.ResearchArchive, limit int) researchR
 		shown = fmt.Sprintf("Showing all %d transfer event(s).", archive.TotalTransfers)
 	}
 	note := fmt.Sprintf(
-		"Transfer evidence for the selected session. %s archived capture job(s) produced %s distinct archived result hash(es). That count is adjudicated from the archived job results only: it is not a disk-integrity check and does not prove the attacker executed the file. URLs, commands, filenames and credential values are deliberately omitted. %s",
+		"Transfer evidence for the selected session. %s archived capture job(s) produced %s distinct archived result hash(es). That count is not a disk-integrity check and does not prove execution. %d explicit upload outcome(s) were observed; the newest %d are shown separately. SFTP byte counts sum successful writes, which can overlap. Neither a close nor a missing outcome proves the whole file arrived. URLs, commands, filenames and credential values are omitted. %s",
 		strconv.Itoa(archive.ArchivedJobs),
 		strconv.Itoa(archive.ArchivedDistinctHashes),
+		archive.TotalTransferObservations, len(archive.TransferObservations),
 		shown,
 	)
 	result := researchTable{
@@ -230,18 +246,18 @@ func researchArchiveResponse(archive store.ResearchArchive, limit int) researchR
 			},
 		})
 	}
-	if len(transfers.Rows) == 0 {
-		transfers.Rows = []researchRow{{Cells: []string{"none observed", "", "", "", "", "", "", ""}}}
-	}
-	return researchResponse{Note: note, Tables: []researchTable{result, transfers}}
+	wireSummary, wireDetail := researchWireTransfers(archive)
+	return researchResponse{Note: note, Tables: []researchTable{result, transfers, wireSummary, wireDetail}}
 }
 
 func researchOutcomeLabel(category string) string {
 	switch category {
 	case store.ResearchOutcomeNoAuth:
-		return "connected, no accepted login"
+		return "connected, no authentication observed"
+	case store.ResearchOutcomeAuthRejected:
+		return "authentication attempted, no accepted login"
 	case store.ResearchOutcomeAcceptedNoAct:
-		return "accepted, no post-login action"
+		return "accepted, no command, tunnel or transfer recorded"
 	case store.ResearchOutcomeTunnel:
 		return "accepted, tunnel only"
 	case store.ResearchOutcomeCommands:

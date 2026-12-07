@@ -61,6 +61,8 @@ func TestResearchOutcomesHandlerCohortsAndSessionLinks(t *testing.T) {
 	researchWebEvent(t, s, now.Add(-58*time.Minute), models.KindAccepted, "web-commands", "", "", "")
 	researchWebEvent(t, s, now.Add(-57*time.Minute), models.KindCommand, "web-commands", "post-secret", "", "")
 	researchWebEvent(t, s, now.Add(-2*time.Hour), models.KindConnect, "web-noauth", "", "", "")
+	researchWebEvent(t, s, now.Add(-3*time.Hour), models.KindConnect, "web-rejected", "", "", "")
+	researchWebEvent(t, s, now.Add(-179*time.Minute), models.KindFailedPass, "web-rejected", "", "", "not-part-of-research")
 
 	rec := httptest.NewRecorder()
 	s.handleResearchOutcomes(rec, httptest.NewRequest(http.MethodGet, "/api/intel/research/outcomes", nil))
@@ -74,23 +76,24 @@ func TestResearchOutcomesHandlerCohortsAndSessionLinks(t *testing.T) {
 	if !strings.Contains(resp.Note, "disjoint") || !strings.Contains(resp.Note, "incomplete") {
 		t.Fatalf("note does not explain the contract: %q", resp.Note)
 	}
-	for _, secret := range []string{"preaccept-secret", "post-secret"} {
+	for _, secret := range []string{"preaccept-secret", "post-secret", "not-part-of-research"} {
 		if strings.Contains(rec.Body.String(), secret) {
 			t.Fatalf("response leaked command text %q", secret)
 		}
 	}
 
 	summary := findResearchTable(t, resp, "Settled outcome cohorts")
-	if len(summary.Rows) != 6 {
-		t.Fatalf("summary rows = %d, want 6: %+v", len(summary.Rows), summary.Rows)
+	if len(summary.Rows) != 7 {
+		t.Fatalf("summary rows = %d, want 7: %+v", len(summary.Rows), summary.Rows)
 	}
 	want := map[string]string{
-		"connected, no accepted login":   "1",
-		"accepted, no post-login action": "0",
-		"accepted, tunnel only":          "0",
-		"accepted, commands only":        "1",
-		"accepted, transfer only":        "0",
-		"accepted, mixed action":         "0",
+		"connected, no authentication observed":             "1",
+		"authentication attempted, no accepted login":       "1",
+		"accepted, no command, tunnel or transfer recorded": "0",
+		"accepted, tunnel only":                             "0",
+		"accepted, commands only":                           "1",
+		"accepted, transfer only":                           "0",
+		"accepted, mixed action":                            "0",
 	}
 	for _, row := range summary.Rows {
 		if label, ok := want[row.Cells[0]]; ok && row.Cells[1] != label {
@@ -99,8 +102,8 @@ func TestResearchOutcomesHandlerCohortsAndSessionLinks(t *testing.T) {
 	}
 
 	cohort := findResearchTable(t, resp, "Cohort sessions")
-	if len(cohort.Rows) != 2 {
-		t.Fatalf("cohort rows = %d, want 2: %+v", len(cohort.Rows), cohort.Rows)
+	if len(cohort.Rows) != 3 {
+		t.Fatalf("cohort rows = %d, want 3: %+v", len(cohort.Rows), cohort.Rows)
 	}
 	seen := map[string]bool{}
 	for _, row := range cohort.Rows {
@@ -109,7 +112,7 @@ func TestResearchOutcomesHandlerCohortsAndSessionLinks(t *testing.T) {
 		}
 		seen[row.Session] = true
 	}
-	if !seen["web-commands"] || !seen["web-noauth"] {
+	if !seen["web-commands"] || !seen["web-noauth"] || !seen["web-rejected"] {
 		t.Fatalf("cohort sessions = %#v", seen)
 	}
 

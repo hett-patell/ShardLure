@@ -112,6 +112,9 @@ PATCHES = (
     # PATCHES and apply on the pin (test_release_contracts and
     # check-cowrie-patches.sh's install_sh_patches enforce both).
     "sftp-capture-permissions.py",
+    # Accepted SSH modes and upload outcomes; SCP/SFTP anchors do not overlap
+    # the sink-target, shared-filesystem, or capture-permissions edits.
+    "collection-observations.py",
 )
 
 

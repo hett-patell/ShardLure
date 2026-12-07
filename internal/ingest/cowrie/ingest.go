@@ -67,6 +67,12 @@ type cowrieLine struct {
 	// decoy read cannot pollute commands, downloads, shares, or actor flags.
 	DecoyAsset string `json:"decoy_asset"`
 	DecoyMode  string `json:"decoy_mode"`
+
+	RequestMode      string          `json:"request_mode"`
+	TransferProtocol string          `json:"transfer_protocol"`
+	TransferOutcome  string          `json:"transfer_outcome"`
+	DeclaredBytes    json.RawMessage `json:"declared_bytes"`
+	ReceivedBytes    json.RawMessage `json:"received_bytes"`
 }
 
 // IngestFile is the full-replace ingest: it parses the whole file and replaces
@@ -87,7 +93,7 @@ func IngestFile(st *store.Store, path string, adminIPs []string, replace bool) (
 	if err != nil {
 		return nil, err
 	}
-	if err := persistBindings(st, bindings); err != nil {
+	if err := persistBindings(context.Background(), st, bindings); err != nil {
 		return nil, err
 	}
 	if err := stampHASSH(st, events, bindings); err != nil {
@@ -173,7 +179,7 @@ func IngestFileAppendContext(ctx context.Context, st *store.Store, path string, 
 	if err != nil {
 		return nil, err
 	}
-	if err := persistBindings(st, bindings); err != nil {
+	if err := persistBindings(ctx, st, bindings); err != nil {
 		return nil, err
 	}
 	if ctx.Err() != nil {
@@ -292,10 +298,9 @@ func batchDedupCowrie(st *store.Store, candidates []*models.Event) ([]*models.Ev
 // cowrie-tty artifacts) and the session->HASSH map (so a later batch's events
 // for the same session can still recover the fingerprint). A failed write
 // must leave the input offset unchanged so the next tick retries the binding.
-func persistBindings(st *store.Store, bindings sideBindings) error {
-	// Coalesce every side-channel fact this pass produced into one batch so the
-	// whole set commits in a single write transaction, instead of one writeMu
-	// acquisition per (binding × table) ahead of the event insert. The hassh/
+func persistBindings(ctx context.Context, st *store.Store, bindings sideBindings) error {
+	// Coalesce the session bindings into one batch and write them together
+	// instead of taking writeMu once per binding and table. The hassh/
 	// duration/arch maps are keyed by session id (merge into one row per
 	// session); ttylog bindings are keyed by sha (a session can close several),
 	// so each becomes its own entry carrying just the tty fields.
@@ -329,7 +334,12 @@ func persistBindings(st *store.Store, bindings sideBindings) error {
 	// primary key dedups a re-read line, and a failure must leave the input
 	// offset unchanged so the next tick retries.
 	if len(bindings.decoys) > 0 {
-		if _, err := st.RecordDecoyObservations(context.Background(), bindings.decoys); err != nil {
+		if _, err := st.RecordDecoyObservations(ctx, bindings.decoys); err != nil {
+			return err
+		}
+	}
+	if len(bindings.sensor) > 0 {
+		if err := st.RecordResearchSensorObservations(ctx, bindings.sensor); err != nil {
 			return err
 		}
 	}
@@ -589,9 +599,9 @@ type sideBindings struct {
 	hassh    map[string]string // session id -> hassh
 	duration map[string]int64  // session id -> duration_ms (cowrie.session.closed)
 	arch     map[string]string // session id -> client arch (cowrie.session.params)
-	// Optional decoy-file evidence. This is a side channel by construction:
-	// no decoy line becomes a models.Event or reaches actor aggregation.
+	// Research observations never become events or actor signals.
 	decoys []store.DecoyObservation
+	sensor []store.ResearchSensorObservation
 }
 
 func (b *sideBindings) addHASSH(sessionID, hassh string) {
@@ -737,7 +747,7 @@ func parseReader(r io.Reader, processFinalPartial bool) ([]*models.Event, int, i
 					if rec, ok := decodeCowrieLine(line, &bindings); ok {
 						if e, ok := toEvent(rec, line); ok {
 							out = append(out, e)
-						} else if rec.EventID != decoyFileEventID {
+						} else if rec.EventID != decoyFileEventID && !isResearchSensorEvent(rec.EventID) {
 							skipped++
 						}
 					} else {
@@ -766,7 +776,7 @@ func parseReader(r io.Reader, processFinalPartial bool) ([]*models.Event, int, i
 			if rec, ok := decodeCowrieLine(line, &bindings); ok {
 				if e, ok := toEvent(rec, line); ok {
 					out = append(out, e)
-				} else if rec.EventID != decoyFileEventID {
+				} else if rec.EventID != decoyFileEventID && !isResearchSensorEvent(rec.EventID) {
 					skipped++
 				}
 			} else {
@@ -782,15 +792,17 @@ func parseReader(r io.Reader, processFinalPartial bool) ([]*models.Event, int, i
 }
 
 // decodeCowrieLine unmarshals one JSON line into a cowrieLine. It also captures
-// two side-channel bindings that are NOT surfaced as events (keeping MITRE/
+// side-channel bindings that are NOT surfaced as events (keeping MITRE/
 // IOC/UI free of cowrie's log-rotation and key-exchange noise):
 //   - cowrie.log.closed:  ttylog sha -> session
 //   - cowrie.client.kex:  session -> HASSH (the ONLY event carrying hassh;
 //     the fingerprint is stamped onto the session's real events downstream)
 //   - cowrie.shardlure.decoy_file: exact typed decoy-file evidence, stored in
 //     its own table and never mapped to an EventKind
+//   - ShardLure SSH requests and transfer outcomes, and exact session close
+//     times for bounding research observations
 //
-// Returns ok=false on malformed JSON.
+// Returns ok=false on malformed JSON or invalid typed sensor evidence.
 func decodeCowrieLine(line string, bindings *sideBindings) (cowrieLine, bool) {
 	var rec cowrieLine
 	if err := json.Unmarshal([]byte(line), &rec); err != nil {
@@ -819,6 +831,13 @@ func decodeCowrieLine(line string, bindings *sideBindings) (cowrieLine, bool) {
 	if rec.EventID == decoyFileEventID {
 		if obs, ok := decoyObservationFromLine(rec); ok {
 			bindings.decoys = append(bindings.decoys, obs)
+		}
+	}
+	if isResearchSensorEvent(rec.EventID) || rec.EventID == "cowrie.session.closed" {
+		if obs, ok := researchSensorObservationFromLine(rec); ok {
+			bindings.sensor = append(bindings.sensor, obs)
+		} else if isResearchSensorEvent(rec.EventID) {
+			return cowrieLine{}, false
 		}
 	}
 	return rec, true

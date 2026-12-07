@@ -848,6 +848,18 @@ CREATE INDEX IF NOT EXISTS idx_cowrie_session_meta_observed_at ON cowrie_session
 			return err
 		}
 	}
+	// v30 records strict local Cowrie evidence separately from normal events.
+	if current < 30 {
+		if err := s.WithTx(func(tx *sql.Tx) error {
+			if _, err := tx.Exec(researchSensorEvidenceSchema); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(30,?)`, now)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
 	// After the ladder, on every Open: the v26 rung was amended in place
 	// after branch builds had already stamped databases 26 (see v26Objects),
 	// and `current < 26` never lets those databases see the later objects.
@@ -1499,8 +1511,8 @@ func (s *Store) LatestEventTime() (time.Time, error) {
 
 // MaintenancePurge deletes rows older than retentionDays from the
 // unbounded-growth tables: events, artifacts, ip_enrichment,
-// cowrie_tty_index, cowrie_session_hassh, cowrie_session_meta, and the
-// optional decoy_file_observations side channel when it exists.
+// cowrie_tty_index, cowrie_session_hassh, cowrie_session_meta, and Cowrie
+// sensor observations (including the optional decoy table when it exists).
 // Actor identity tables (actors, actor_ips,
 // actor_users) are not pruned — their upper bound is the distinct
 // attacker set, not time. Runs as a single quick transaction so a
@@ -1599,10 +1611,16 @@ func (s *Store) MaintenancePurgeContext(ctx context.Context, retentionDays int) 
 			return err
 		}
 	}
+	if err := checkTextTimeColumn(ctx, s.db, "research_sensor_evidence", "ts"); err != nil {
+		return err
+	}
 	for _, target := range cacheTargets {
 		if err := s.purgeTextTimeRows(ctx, target.table, target.column, cutoffTime); err != nil {
 			return err
 		}
+	}
+	if err := s.purgeResearchSensorEvidence(ctx, cutoffTime); err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1845,7 +1863,7 @@ func validTextTimeTarget(table, column string) error {
 		(table == "cowrie_tty_index" && column == "ts") ||
 		((table == "cowrie_session_hassh" || table == "cowrie_session_meta") && column == "observed_at") ||
 		(table == "payload_intel" && column == "fetched_at") ||
-		(table == "decoy_file_observations" && column == "ts")
+		((table == "decoy_file_observations" || table == "research_sensor_evidence") && column == "ts")
 	if !valid {
 		return fmt.Errorf("unsupported retention timestamp %s.%s", table, column)
 	}

@@ -88,7 +88,7 @@ class ScpSinkTargetTests(unittest.TestCase):
         exec(compile(ast.Module(body=methods, type_ignores=[]), "cowrie_scp", "exec"), scope)
         self.scope = scope
 
-    def run_scp(self, args, records, cwd="/root"):
+    def run_scp(self, args, records, cwd="/root", *, raw=None):
         """Start `scp ARGS` and feed it the wire bytes of `records`."""
         events, errors = [], []
         cmd = SimpleNamespace(
@@ -97,14 +97,16 @@ class ScpSinkTargetTests(unittest.TestCase):
             write=lambda data: None, errorWrite=errors.append, exit=lambda: None,
             help=lambda: None, _log=SimpleNamespace(error=lambda *a, **k: None),
             protocol=SimpleNamespace(events=SimpleNamespace(
-                dispatch=lambda *args, **event: events.append(event))),
+                dispatch=lambda eventid, _fmt, **fields: events.append((eventid, fields)))),
         )
         cmd.fs.files["/tmp/file"] = {"size": 1, "mode": 0o644, "realfile": None}
         for name in ("start", "parse_scp_data", "save_file", "drop_tmp_file"):
             setattr(cmd, name, self.scope[name].__get__(cmd))
         cmd.start()
-        data = b"".join(f"C0755 {len(body)} {name}\n".encode() + body + b"\x00"
-                        for name, body in records)
+        data = raw if raw is not None else b"".join(
+            f"C0755 {len(body)} {name}\n".encode() + body + b"\x00"
+            for name, body in records
+        )
         while data:
             data = cmd.parse_scp_data(data)
         return cmd.fs, events, errors
@@ -114,7 +116,8 @@ class ScpSinkTargetTests(unittest.TestCase):
         self.assertEqual((self.downloads / sha).read_bytes(), body)
         self.assertEqual(fs.files[path]["realfile"], str(self.downloads / sha))
         self.assertEqual(fs.files[path]["mode"], 0o755)
-        event = events[-1]
+        event = [fields for eventid, fields in events
+                 if eventid == "cowrie.session.file_upload"][-1]
         self.assertEqual((event["shasum"], event["outfile"]), (sha, sha))
         self.assertEqual((event["destfile"], event["url"]), (path, path))
         self.assertEqual(event["filename"], posixpath.basename(path))
@@ -146,7 +149,8 @@ class ScpSinkTargetTests(unittest.TestCase):
         fs, events, _ = self.run_scp(["-t", "/tmp/x"],
                                      [("a", b"\x7fELF first"), ("b", b"\x7fELF second")])
         self.assertEqual(sorted(fs.files), ["/tmp/file", "/tmp/x"])
-        self.assertEqual([e["destfile"] for e in events], ["/tmp/x", "/tmp/x"])
+        self.assertEqual([fields["destfile"] for eventid, fields in events
+                          if eventid == "cowrie.session.file_upload"], ["/tmp/x", "/tmp/x"])
         self.assert_captured(fs, events, "/tmp/x", b"\x7fELF second")
 
     def test_trailing_slash_on_a_non_directory_is_refused(self):
@@ -179,6 +183,32 @@ class ScpSinkTargetTests(unittest.TestCase):
         # `scp -f path` sends a file; it never names an upload destination.
         fs, events, _ = self.run_scp(["-f", "/tmp/x"], [("hw", b"\x7fELF f")])
         self.assert_captured(fs, events, "/root/hw", b"\x7fELF f")
+
+    def test_complete_and_short_records_report_saved_body_lengths(self):
+        _, events, errors = self.run_scp(
+            ["-t", "/tmp"], (), raw=b"C0644 3 one\nabc\x00C0644 9 two\nxy",
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(self.outcomes(events), [
+            dict(transfer_protocol="scp", transfer_outcome="length_matched",
+                 declared_bytes=3, received_bytes=3),
+            dict(transfer_protocol="scp", transfer_outcome="partial",
+                 declared_bytes=9, received_bytes=2),
+        ])
+
+    def test_write_failure_does_not_report_received_bytes(self):
+        # Point the real temp-file write under a nonexistent directory.
+        self.scope["temp_download_path"] = lambda _: self.downloads / "missing" / "file"
+        _, events, _ = self.run_scp(["-t", "/tmp"], [("inert", b"abc")])
+        self.assertEqual(self.outcomes(events), [
+            dict(transfer_protocol="scp", transfer_outcome="write_error", declared_bytes=3),
+        ])
+        self.assertNotIn("cowrie.session.file_upload", [eventid for eventid, _ in events])
+
+    @staticmethod
+    def outcomes(events):
+        return [fields for eventid, fields in events
+                if eventid == "cowrie.shardlure.transfer_outcome"]
 
 
 if __name__ == "__main__":

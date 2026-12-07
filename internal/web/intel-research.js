@@ -17,6 +17,7 @@ const ResearchIntel = (() => {
     const table = node('table', null, 'dense');
     table.append(node('caption', title));
     const actionable = rows.some(row => row.session || row.script);
+    if (columns.length + Number(actionable) >= 7) table.classList.add('research-wide');
     const head = table.createTHead().insertRow();
     for (const label of actionable ? [...columns, 'Evidence'] : columns) {
       const th = node('th', label);
@@ -164,6 +165,7 @@ const ResearchIntel = (() => {
     }
     const sensors = document.getElementById('research-sensors');
     const choose = document.getElementById('research-sensor-file');
+    const variants = document.getElementById('research-sensor-variants');
     document.getElementById('research-sensor-export').addEventListener('click', () => {
       const status = document.getElementById('research-sensor-export-status');
       status.textContent = '';
@@ -179,11 +181,14 @@ const ResearchIntel = (() => {
         clear(sensors, 'Choose an aggregate JSON snapshot of at most 1 MiB.');
         return;
       }
-      load(sensors, 'sensor-compare', windowQuery(), {
+      const query = windowQuery();
+      if (variants.checked) query.mode = 'variants';
+      load(sensors, 'sensor-compare', query, {
         method: 'POST', headers: {'Content-Type': 'application/json'}, body: file
       });
     });
     choose.addEventListener('change', () => clear(sensors, ''));
+    variants.addEventListener('change', () => clear(sensors, ''));
     function refreshOpen() {
       if (!view.classList.contains('active')) return;
       for (const panel of panels) {

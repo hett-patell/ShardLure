@@ -126,6 +126,7 @@ stealth = persona_cfg.read_text() if persona_cfg.exists() else """
 [honeypot]
 hostname = prod-app-server-01
 sensor_name = prod-app-server-01
+internet_facing_ip = 10.0.0.14
 download_limit_size = 52428800
 ttylog_limit_size = 10485760
 ttylog_min_free = 2147483648

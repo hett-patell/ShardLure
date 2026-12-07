@@ -75,12 +75,17 @@ func TestResearchOutcomesDisjointCategoriesAndPreAccept(t *testing.T) {
 	// noauth: a bare connect settles by grace.
 	researchOutcomeEvent(t, s, at(10), models.KindConnect, "noauth")
 
+	researchOutcomeEvent(t, s, at(10), models.KindConnect, "rejected")
+	researchOutcomeEvent(t, s, at(11), models.KindFailedPass, "rejected")
+	researchOutcomeEvent(t, s, at(12), models.KindFailedPass, "rejected")
+
 	// noaction: a command BEFORE the accepted login must not become a
 	// post-login command. A command timestamped before the connect is
 	// misordered telemetry and is outside the session's observed lifetime.
 	researchOutcomeEvent(t, s, at(10), models.KindCommand, "noaction")
 	researchOutcomeEvent(t, s, at(11), models.KindConnect, "noaction")
 	researchOutcomeEvent(t, s, at(12), models.KindCommand, "noaction")
+	researchOutcomeEvent(t, s, at(12), models.KindFailedPass, "noaction")
 	researchOutcomeEvent(t, s, at(13), models.KindAccepted, "noaction")
 
 	// prestartAccepted: an accepted login stamped before the explicit connect
@@ -138,8 +143,8 @@ func TestResearchOutcomesDisjointCategoriesAndPreAccept(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ResearchSessionOutcomes: %v", err)
 	}
-	if out.TotalSessions != 8 {
-		t.Fatalf("cohort size = %d, want 8 (%+v)", out.TotalSessions, out.Sessions)
+	if out.TotalSessions != 9 {
+		t.Fatalf("cohort size = %d, want 9 (%+v)", out.TotalSessions, out.Sessions)
 	}
 	if out.IncompleteTotal != 0 {
 		t.Fatalf("incomplete = %d, want 0", out.IncompleteTotal)
@@ -151,6 +156,7 @@ func TestResearchOutcomesDisjointCategoriesAndPreAccept(t *testing.T) {
 	}
 	want := map[string]int{
 		ResearchOutcomeNoAuth:        2,
+		ResearchOutcomeAuthRejected:  1,
 		ResearchOutcomeAcceptedNoAct: 1,
 		ResearchOutcomeTunnel:        1,
 		ResearchOutcomeCommands:      2,
@@ -161,6 +167,13 @@ func TestResearchOutcomesDisjointCategoriesAndPreAccept(t *testing.T) {
 	if !reflect.DeepEqual(counts, want) {
 		t.Fatalf("counts = %#v, want %#v", counts, want)
 	}
+	if out.RequestModes != (ResearchRequestModeCounts{Unavailable: 6}) {
+		t.Fatalf("historical sessions must not infer modes: %+v", out.RequestModes)
+	}
+	rejected := findResearchOutcome(t, out.Sessions, "rejected")
+	if rejected.Outcome != ResearchOutcomeAuthRejected || rejected.FailedAttempts != 2 || !rejected.AcceptedAt.IsZero() {
+		t.Fatalf("rejected session = %+v", rejected)
+	}
 	for _, dropped := range []string{"startsBefore", "startsAtUntil", "legacyBefore"} {
 		for _, sess := range out.Sessions {
 			if sess.SessionID == dropped {
@@ -170,7 +183,7 @@ func TestResearchOutcomesDisjointCategoriesAndPreAccept(t *testing.T) {
 	}
 
 	noaction := findResearchOutcome(t, out.Sessions, "noaction")
-	if noaction.Outcome != ResearchOutcomeAcceptedNoAct || noaction.PostCommands != 0 || noaction.Commands != 1 {
+	if noaction.Outcome != ResearchOutcomeAcceptedNoAct || noaction.FailedAttempts != 1 || noaction.PostCommands != 0 || noaction.Commands != 1 {
 		t.Fatalf("pre-accept command leaked into post-login stats: %+v", noaction)
 	}
 	prestart := findResearchOutcome(t, out.Sessions, "prestartAccepted")
@@ -239,10 +252,9 @@ func TestResearchOutcomesClosedGraceAndIncomplete(t *testing.T) {
 	researchOutcomeEvent(t, s, base.Add(31*time.Minute), models.KindAccepted, "incomplete")
 	researchOutcomeEvent(t, s, now.Add(-5*time.Minute), models.KindCommand, "incomplete")
 
-	// incompleteNoAuth: recent activity with no accepted login is still
-	// incomplete, not a no-auth outcome.
-	researchOutcomeEvent(t, s, base.Add(40*time.Minute), models.KindConnect, "incompleteNoAuth")
-	researchOutcomeEvent(t, s, now.Add(-2*time.Minute), models.KindClientVersion, "incompleteNoAuth")
+	// A failed attempt does not settle a session with recent activity.
+	researchOutcomeEvent(t, s, base.Add(40*time.Minute), models.KindConnect, "unfinishedFailure")
+	researchOutcomeEvent(t, s, now.Add(-2*time.Minute), models.KindFailedPass, "unfinishedFailure")
 
 	out, err := s.ResearchSessionOutcomes(context.Background(), ResearchOutcomeOptions{
 		Since: since, Until: until, Now: now, Grace: ResearchOutcomeGrace,
@@ -262,9 +274,9 @@ func TestResearchOutcomesClosedGraceAndIncomplete(t *testing.T) {
 	if inc.Completeness != researchCompletenessIncomplete || inc.Outcome != ResearchOutcomeIncomplete || inc.PostCommands != 1 {
 		t.Fatalf("incomplete session = %+v", inc)
 	}
-	incNoAuth := findResearchOutcome(t, out.Sessions, "incompleteNoAuth")
-	if incNoAuth.Outcome != ResearchOutcomeIncomplete {
-		t.Fatalf("recent no-auth session must be incomplete, got %+v", incNoAuth)
+	unfinished := findResearchOutcome(t, out.Sessions, "unfinishedFailure")
+	if unfinished.Outcome != ResearchOutcomeIncomplete || unfinished.FailedAttempts != 1 {
+		t.Fatalf("recent failed login must remain incomplete, got %+v", unfinished)
 	}
 	if out.IncompleteTotal != 2 || len(out.Incomplete) != 2 {
 		t.Fatalf("incomplete total/list = %d/%d, want 2/2", out.IncompleteTotal, len(out.Incomplete))
@@ -354,6 +366,25 @@ func TestResearchArchiveDistinctHashesFailuresAndNoJob(t *testing.T) {
 	// A transfer recorded after discovery never gets a job. It must still be
 	// visible as an exact event with an explicit no-job state.
 	noJob := researchOutcomeDownload(t, s, now.Add(-16*time.Minute), "arch", "nojob.bin")
+	received := int64(1)
+	if err := s.RecordResearchSensorObservations(ctx, []ResearchSensorObservation{
+		{TS: now.Add(-21 * time.Minute), SessionID: "arch", SrcIP: "192.0.2.1", Transfer: ResearchTransferObservation{Protocol: "scp", Outcome: "partial", ReceivedBytes: &received}},
+		{TS: now.Add(-20 * time.Minute), SessionID: "arch", SrcIP: "192.0.2.1", Transfer: ResearchTransferObservation{Protocol: "scp", Outcome: "partial", ReceivedBytes: &received}},
+		{TS: now.Add(-15 * time.Minute), SessionID: "arch", SrcIP: "192.0.2.1", Transfer: ResearchTransferObservation{Protocol: "sftp", Outcome: "closed_unknown"}},
+		{TS: now.Add(-15 * time.Minute), SessionID: "other", SrcIP: "192.0.2.1", Transfer: ResearchTransferObservation{Protocol: "sftp", Outcome: "quota"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.ResearchSessionArchive(ctx, "arch", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCounts := []ResearchTransferObservationCount{{"scp", "partial", 2}, {"sftp", "closed_unknown", 1}}
+	if page.TotalTransfers != 4 || page.ArchivedJobs != 2 || page.TotalTransferObservations != 3 ||
+		!reflect.DeepEqual(page.TransferObservationCounts, wantCounts) || len(page.TransferObservations) != 1 ||
+		page.TransferObservations[0].Protocol != "sftp" || page.TransferObservations[0].Outcome != "closed_unknown" {
+		t.Fatalf("independent sensor counts and bounded page = %+v, want counts %+v", page, wantCounts)
+	}
 
 	archive, err := s.ResearchSessionArchive(ctx, "arch", 200)
 	if err != nil {
