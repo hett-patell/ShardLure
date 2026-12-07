@@ -67,6 +67,17 @@ func (m *mmdbResolver) ready() bool {
 	return m != nil && m.db != nil
 }
 
+func (m *mmdbResolver) buildEpoch() uint {
+	if !m.ready() {
+		return 0
+	}
+	return m.db.Metadata().BuildEpoch
+}
+
+func (m *mmdbResolver) usesDBIPCityLite() bool {
+	return m.ready() && m.db.Metadata().DatabaseType == "DBIP-City-Lite"
+}
+
 func (m *mmdbResolver) close() {
 	if m != nil && m.db != nil {
 		_ = m.db.Close()

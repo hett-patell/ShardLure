@@ -1,6 +1,25 @@
 package web
 
-import "embed"
+import (
+	"embed"
+	"io"
+	"net/http"
+	"strings"
+)
+
+func (s *Server) writeDashboardHTML(w http.ResponseWriter, html string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if s.geo != nil && s.geo.mmdb.usesDBIPCityLite() {
+		before, after, ok := strings.Cut(html, "<!-- geoip-attribution -->")
+		if ok {
+			_, _ = io.WriteString(w, before)
+			_, _ = io.WriteString(w, `<footer><small><a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a></small></footer>`)
+			_, _ = io.WriteString(w, after)
+			return
+		}
+	}
+	_, _ = io.WriteString(w, html)
+}
 
 //go:embed index.html
 var indexHTML string

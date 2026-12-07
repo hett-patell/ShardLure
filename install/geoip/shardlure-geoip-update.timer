@@ -1,0 +1,9 @@
+[Unit]
+Description=Check daily for a new DB-IP City Lite database for ShardLure
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=Refresh ShardLure's local DB-IP City Lite database
+Wants=network-online.target
+After=network-online.target shardlure-live.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/shardlure-geoip-update
+TimeoutStartSec=6min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/shardlure
+StateDirectory=shardlure-geoip-update
+StateDirectoryMode=0700
+LimitFSIZE=256M
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
