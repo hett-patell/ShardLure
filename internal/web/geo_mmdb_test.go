@@ -140,6 +140,27 @@ func TestGeoResolverMMDBOnlyNeedsNoHTTP(t *testing.T) {
 	}
 }
 
+func TestGeoUpdatedMMDBDoesNotReuseOldLocation(t *testing.T) {
+	st := newGeoTestStore(t)
+	keys := newGeoTestKeys(t, st, map[string]string{settings.KeyGeoHTTP: "0"})
+	const ip = "81.2.69.142"
+	if err := st.PutEnrichment(ip, "geo", `{"ok":true,"city":"Stale location","cc":"ZZ","lat":1,"lon":1}`); err != nil {
+		t.Fatal(err)
+	}
+	g := newGeoResolver(geoConfig{MMDB: testMMDB}, st, keys)
+	if ent, _ := g.locate(ip); !ent.OK || ent.CC != "GB" {
+		t.Fatalf("updated database was shadowed by old location: %+v", ent)
+	}
+	g.prefetch([]string{ip}, time.Second)
+	g.mmdb.close()
+
+	restarted := newGeoResolver(geoConfig{MMDB: testMMDB}, st, keys)
+	defer restarted.mmdb.close()
+	if ent := restarted.cached(ip); !ent.OK || ent.CC != "GB" {
+		t.Fatalf("current database did not serve its cached result after restart: %+v", ent)
+	}
+}
+
 // The coverage fix: the 48-IP cap bounds outbound HTTP only. A local database
 // must resolve an arbitrarily large batch in one prefetch.
 func TestGeoPrefetchMMDBIgnores48Cap(t *testing.T) {

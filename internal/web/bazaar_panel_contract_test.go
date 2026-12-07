@@ -151,7 +151,9 @@ func TestBazaarPendingLabelDisclosesTruncation(t *testing.T) {
 
 func TestPendingPanelReportsPageScopeAndClearsAfterEmptyLibrary(t *testing.T) {
 	js := inlineScripts(intelHTML)
-	start, end := strings.Index(js, "function renderPayloads("), strings.Index(js, "var _bazaarSharedSet")
+	// Include the payload renderer's neighboring helpers, not only its body.
+	start := strings.Index(js, "function repaintVTCells(")
+	end := strings.Index(js, "var _bazaarSharedSet")
 	if start < 0 || end <= start {
 		t.Fatal("payload and pending renderers not found")
 	}

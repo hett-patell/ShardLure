@@ -49,6 +49,18 @@ type geoEntry struct {
 	elem    *list.Element // back-pointer into geoResolver.lru
 }
 
+// Persisted results are tied to the local database generation. Otherwise a
+// restart after an MMDB swap can keep showing the old locations for days.
+type geoCacheRecord struct {
+	OK      bool    `json:"ok"`
+	Lat     float64 `json:"lat"`
+	Lon     float64 `json:"lon"`
+	Country string  `json:"country"`
+	City    string  `json:"city"`
+	CC      string  `json:"cc"`
+	MMDB    uint    `json:"mmdb_build,omitempty"`
+}
+
 type geoResolver struct {
 	monitor  *observability.Monitor
 	mu       sync.Mutex
@@ -228,15 +240,8 @@ func (g *geoResolver) resolved(ip string, holdMiss bool) geoEntry {
 	if g.st != nil {
 		if rec, found, _ := g.st.GetEnrichment(ip, "geo"); found && rec.Payload != "" {
 			if g.now().Sub(rec.FetchedAt) < 7*24*time.Hour {
-				var parsed struct {
-					OK      bool    `json:"ok"`
-					Lat     float64 `json:"lat"`
-					Lon     float64 `json:"lon"`
-					Country string  `json:"country"`
-					City    string  `json:"city"`
-					CC      string  `json:"cc"`
-				}
-				if json.Unmarshal([]byte(rec.Payload), &parsed) == nil && parsed.OK {
+				var parsed geoCacheRecord
+				if json.Unmarshal([]byte(rec.Payload), &parsed) == nil && parsed.OK && parsed.MMDB == g.mmdb.buildEpoch() {
 					ent := geoEntry{
 						OK: true, Lat: parsed.Lat, Lon: parsed.Lon,
 						Country: parsed.Country, City: parsed.City, CC: parsed.CC,
@@ -552,14 +557,10 @@ func (g *geoResolver) persist(ip string, ent geoEntry) {
 	if !ent.OK || g.st == nil {
 		return
 	}
-	payload, _ := json.Marshal(struct {
-		OK      bool    `json:"ok"`
-		Lat     float64 `json:"lat"`
-		Lon     float64 `json:"lon"`
-		Country string  `json:"country"`
-		City    string  `json:"city"`
-		CC      string  `json:"cc"`
-	}{true, ent.Lat, ent.Lon, ent.Country, ent.City, ent.CC})
+	payload, _ := json.Marshal(geoCacheRecord{
+		OK: true, Lat: ent.Lat, Lon: ent.Lon, Country: ent.Country,
+		City: ent.City, CC: ent.CC, MMDB: g.mmdb.buildEpoch(),
+	})
 	_ = g.st.PutEnrichment(ip, "geo", string(payload))
 }
 
