@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"time"
 )
@@ -13,10 +14,31 @@ import (
 // sharing ledger recorded. It exists so every payload-yield change (re-fetch,
 // second-stage harvesting, realism fixes) reports a measured before/after
 // instead of an impression (payload-yield spec, Phase 0).
+//
+// The transfer fields are separate observations, not funnel stages: an upload
+// and a download are different attacker actions, and archive outcomes are
+// properties of the capture queue, not a later step in the session funnel.
+// Keeping them apart avoids implying a sequential ratio between counts that
+// have no shared denominator.
 type FunnelCounts struct {
-	Connected, LoggedIn, RanCommands, DownloadAttempt int64
-	Captured, NewPayloads                             int64
-	SharedBazaar, SharedURLhaus, SharedThreatFox      int64
+	Connected, AuthFailed, LoggedIn, RanCommands, Tunnel, DownloadAttempt int64
+	Captured, NewPayloads                                                 int64
+	SharedBazaar, SharedURLhaus, SharedThreatFox                          int64
+
+	// UploadEvents/DownloadEvents count Cowrie file-transfer events (not
+	// sessions) in the window. Every event is classified exactly once by
+	// UploadArchived/UploadPending/UploadRejected (or the Download trio):
+	// archived means a capture job reached state 'archived'; pending includes
+	// pending/retry/leased jobs and events with no capture job at all
+	// (untracked); rejected groups rejected and failed jobs.
+	UploadEvents, DownloadEvents                        int64
+	UploadArchived, UploadPending, UploadRejected       int64
+	DownloadArchived, DownloadPending, DownloadRejected int64
+
+	// UploadHashes/DownloadHashes count distinct non-empty result hashes among
+	// archived jobs only. A pending or rejected job has no observed payload
+	// hash we can vouch for, and a job's expected hash is attacker-supplied.
+	UploadHashes, DownloadHashes int64
 }
 
 // funnelDownloadPredicate identifies sessions with transfer signals: a Cowrie
@@ -25,6 +47,12 @@ type FunnelCounts struct {
 // capture.ExtractURLs in SQL, but is deliberately broader (it includes FTP
 // and TFTP even though capture cannot fetch them).
 const funnelDownloadPredicate = `kind IN ('file_download','file_upload') OR (kind='command' AND (instr(command,'http://')>0 OR instr(command,'https://')>0 OR instr(command,'ftp://')>0 OR instr(command,'tftp ')>0 OR instr(command,'tftp'||char(9))>0 OR instr(lower(command),'/dev/tcp/')>0))`
+
+// funnelAuthKinds are the failed-authentication event kinds Cowrie records
+// before (or instead of) an accepted login. AuthFailed counts sessions with at
+// least one of them; it is not a subset relation with LoggedIn, because a
+// session may both fail and later authenticate.
+const funnelAuthKinds = `'failed_password','failed_publickey','invalid_user'`
 
 // funnelLedgerCountSQL counts one submission ledger's rows at or after a
 // fixed-width UTC key. It reads the v22 exact time keys the same way
@@ -47,6 +75,10 @@ func funnelLedgerCountSQL(ledger submissionLedger, extra string) string {
 //
 // Session stages are Cowrie-only and count distinct non-empty session ids
 // (journal has no session ids and its "accepted" is a real-sshd login).
+// AuthFailed is the failed-authentication counterpart of LoggedIn (accepted);
+// Tunnel counts sessions whose Cowrie direct-tcpip proxy/pivot events were
+// recorded. Transfer telemetry counts file events and their capture outcomes,
+// by direction, from the same snapshot.
 //
 // Captured is the distinct sha256s with a shareable row (the MalwareBazaar
 // candidate predicate: status fetched, sha256 set, size and origin from pol)
@@ -70,7 +102,7 @@ func (s *Store) PayloadFunnel(ctx context.Context, since time.Time, pol SharePol
 	var out FunnelCounts
 	// The lazy tables are created before the transaction opens: ensure* takes
 	// writeMu (not reentrant) and may run DDL, so it must never run inside one.
-	for _, ensure := range []func() error{s.ensureArtifactsTable, s.ensureBazaarUploadsTable, s.ensureURLhausTable, s.ensureThreatFoxTable} {
+	for _, ensure := range []func() error{s.ensureArtifactsTable, s.ensureFileCaptureTable, s.ensureBazaarUploadsTable, s.ensureURLhausTable, s.ensureThreatFoxTable} {
 		if err := ensure(); err != nil {
 			return out, err
 		}
@@ -81,15 +113,42 @@ func (s *Store) PayloadFunnel(ctx context.Context, since time.Time, pol SharePol
 	}
 	defer tx.Rollback()
 
+	// Command text feeds the session-level transfer-signal predicate only.
 	window, args := globalEventTimeBranches("session_id,kind,command", &since,
-		"source='cowrie' AND session_id<>'' AND kind IN ('connect','accepted','command','file_download','file_upload')", nil)
+		"source='cowrie' AND session_id<>'' AND kind IN ('connect','accepted','command','file_download','file_upload','tunnel',"+funnelAuthKinds+")", nil)
 	query := `WITH w AS (` + window + `) SELECT
   COUNT(DISTINCT CASE WHEN kind='connect' THEN session_id END),
+  COUNT(DISTINCT CASE WHEN kind IN (` + funnelAuthKinds + `) THEN session_id END),
   COUNT(DISTINCT CASE WHEN kind='accepted' THEN session_id END),
   COUNT(DISTINCT CASE WHEN kind='command' THEN session_id END),
+  COUNT(DISTINCT CASE WHEN kind='tunnel' THEN session_id END),
   COUNT(DISTINCT CASE WHEN ` + funnelDownloadPredicate + ` THEN session_id END)
 FROM w`
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(&out.Connected, &out.LoggedIn, &out.RanCommands, &out.DownloadAttempt); err != nil {
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(&out.Connected, &out.AuthFailed, &out.LoggedIn, &out.RanCommands, &out.Tunnel, &out.DownloadAttempt); err != nil {
+		return out, err
+	}
+
+	// File events need no session ID to be archived. Count them independently
+	// of the session-scoped query, without loading unrelated command text.
+	transferWindow, transferArgs := globalEventTimeBranches("id,kind", &since,
+		"source='cowrie' AND kind IN ('file_upload','file_download')", nil)
+	telemetry := `WITH w AS (` + transferWindow + `) SELECT
+  COALESCE(SUM(kind='file_upload'),0),
+  COALESCE(SUM(kind='file_download'),0),
+  COALESCE(SUM(kind='file_upload' AND j.state='archived'),0),
+  COALESCE(SUM(kind='file_upload' AND (j.id IS NULL OR j.state IN ('pending','retry','leased'))),0),
+  COALESCE(SUM(kind='file_upload' AND j.state IN ('rejected','failed')),0),
+  COALESCE(SUM(kind='file_download' AND j.state='archived'),0),
+  COALESCE(SUM(kind='file_download' AND (j.id IS NULL OR j.state IN ('pending','retry','leased'))),0),
+  COALESCE(SUM(kind='file_download' AND j.state IN ('rejected','failed')),0),
+  COUNT(DISTINCT CASE WHEN kind='file_upload' AND j.state='archived' AND j.result_sha256<>'' THEN j.result_sha256 END),
+  COUNT(DISTINCT CASE WHEN kind='file_download' AND j.state='archived' AND j.result_sha256<>'' THEN j.result_sha256 END)
+FROM w LEFT JOIN capture_file_jobs j ON j.event_id=w.id`
+	if err := tx.QueryRowContext(ctx, telemetry, transferArgs...).Scan(
+		&out.UploadEvents, &out.DownloadEvents,
+		&out.UploadArchived, &out.UploadPending, &out.UploadRejected,
+		&out.DownloadArchived, &out.DownloadPending, &out.DownloadRejected,
+		&out.UploadHashes, &out.DownloadHashes); err != nil {
 		return out, err
 	}
 
@@ -139,4 +198,85 @@ FROM (SELECT DISTINCT sha256 FROM artifacts
 		}
 	}
 	return out, tx.Commit()
+}
+
+// PayloadTransferDirection is the actual Cowrie transfer direction observed for
+// one payload hash: archived capture jobs whose source event was a Cowrie
+// file_upload and/or file_download. It is deliberately not derived from an
+// artifact's origin or URL — an upload and a download both archive under
+// origin cowrie_file_download, so only the linked event kind proves direction.
+type PayloadTransferDirection struct {
+	Uploads, Downloads int64
+}
+
+// Label renders the direction for an artifact row: "upload", "download",
+// "both", or "" when no archived capture job proves a direction (unknown
+// provenance). Empty is the fail-closed answer; an artifact row with no
+// transfer evidence must not guess.
+func (d PayloadTransferDirection) Label() string {
+	switch {
+	case d.Uploads > 0 && d.Downloads > 0:
+		return "both"
+	case d.Uploads > 0:
+		return "upload"
+	case d.Downloads > 0:
+		return "download"
+	default:
+		return ""
+	}
+}
+
+// PayloadTransferDirections reports the observed Cowrie transfer direction for
+// each requested payload hash, limited to archived capture jobs whose source
+// event fell at or after since. Hashes with no archived proof are absent from
+// the result (callers should treat a missing key as unknown). Empty and
+// duplicate hashes are ignored.
+//
+// The walk is bounded by the hash list, and only archived jobs count: pending
+// or failed jobs have no observed result hash, and expected_sha256 on a
+// download is empty or attacker-supplied.
+func (s *Store) PayloadTransferDirections(ctx context.Context, since time.Time, hashes []string) (map[string]PayloadTransferDirection, error) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := s.ensureFileCaptureTable(); err != nil {
+		return nil, err
+	}
+	wanted, err := json.Marshal(hashes)
+	if err != nil {
+		return nil, err
+	}
+	cutoff := formatFixedUTC(since)
+	// Scan the capture ledger once. SQLite turns the requested hashes into
+	// a membership set, and only matching archive jobs probe events by PK.
+	// No new index build on startup and no capture-ledger scan per hash.
+	rows, err := s.db.QueryContext(ctx, `
+SELECT j.result_sha256, SUM(e.kind='file_upload'), SUM(e.kind='file_download')
+FROM capture_file_jobs j CROSS JOIN events e ON e.id=j.event_id
+WHERE j.state='archived' AND j.result_sha256<>''
+  AND j.result_sha256 IN (SELECT value FROM json_each(?))
+  AND e.source='cowrie' AND e.kind IN ('file_upload','file_download')
+  AND ((e.ts_unix_ns IS NOT NULL AND e.ts>=?)
+    OR (e.ts_unix_ns IS NULL AND shardlure_event_time(e.ts,e.id)>=?))
+GROUP BY j.result_sha256`, string(wanted), cutoff, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]PayloadTransferDirection, len(hashes))
+	for rows.Next() {
+		var sha string
+		var dir PayloadTransferDirection
+		if err := rows.Scan(&sha, &dir.Uploads, &dir.Downloads); err != nil {
+			return nil, err
+		}
+		out[sha] = dir
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, ctx.Err()
 }

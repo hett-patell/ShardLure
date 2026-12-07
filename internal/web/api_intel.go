@@ -695,7 +695,13 @@ type wordlistResponse struct {
 }
 
 func (s *Server) handleIntelWordlist(w http.ResponseWriter, r *http.Request) {
-	if !s.requireDashboardAuth(w, r) {
+	w.Header().Set("Cache-Control", "no-store")
+	token := s.dashboardToken()
+	if token == "" {
+		http.Error(w, "credential wordlists require a dashboard token; set one in Settings", http.StatusForbidden)
+		return
+	}
+	if !s.requireDashboardToken(w, r, token) {
 		return
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
@@ -709,6 +715,21 @@ func (s *Server) handleIntelWordlist(w http.ResponseWriter, r *http.Request) {
 
 	windowHours := windowHoursFromQuery(r.URL.Query().Get("window"), 720) // 30d default
 	since := time.Now().Add(-time.Duration(windowHours) * time.Hour)
+	switch format {
+	case "quality":
+		quality, err := s.st.CredentialQualitySince(since)
+		if err != nil {
+			httpError(w, "credential quality", err, http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		_ = json.NewEncoder(w).Encode(quality)
+		return
+	case "json", "txt":
+	default:
+		http.Error(w, "invalid format (json|txt|quality)", http.StatusBadRequest)
+		return
+	}
 
 	// Counted in SQL, NOT by folding the window's events in memory. That fetch is
 	// capped at defaultWindowEventCap, so on a busy deployment this panel used to
@@ -763,7 +784,7 @@ func (s *Server) handleIntelWordlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// TXT download path - one entry per line, hashcat/hydra-compatible.
+	// Legacy line format. The quality response reports ambiguous pairs.
 	var fname string
 	switch kind {
 	case "users", "usernames":
@@ -806,8 +827,9 @@ type payloadsResponse struct {
 type payloadRow struct {
 	SHA256       string `json:"sha256"`
 	Origin       string `json:"origin,omitempty"`
-	URL          string `json:"url,omitempty"`    // last-seen URL
-	Status       string `json:"status,omitempty"` // last-seen status
+	Transfer     string `json:"transfer,omitempty"` // archived Cowrie transfer in the selected window
+	URL          string `json:"url,omitempty"`      // last-seen URL
+	Status       string `json:"status,omitempty"`   // last-seen status
 	SizeBytes    int64  `json:"sizeBytes"`
 	Actor        string `json:"actor,omitempty"`   // last-seen actor
 	Session      string `json:"session,omitempty"` // last-seen session
@@ -868,11 +890,20 @@ func (s *Server) handleIntelPayloads(w http.ResponseWriter, r *http.Request) {
 	} else {
 		eligible = set.Eligible
 	}
+	hashes := make([]string, len(arts))
+	for i := range arts {
+		hashes[i] = arts[i].SHA256
+	}
+	directions, err := s.st.PayloadTransferDirections(r.Context(), since, hashes)
+	if err != nil {
+		logOperationError("payload transfer direction", err)
+	}
 	rows := make([]payloadRow, 0, len(arts))
 	for _, a := range arts {
 		rows = append(rows, payloadRow{
 			SHA256:       a.SHA256,
 			Origin:       a.Origin,
+			Transfer:     directions[a.SHA256].Label(),
 			URL:          a.LastURL,
 			Status:       a.Status,
 			SizeBytes:    a.SizeBytes,
@@ -910,6 +941,7 @@ type payloadDetailResponse struct {
 	SHA256    string             `json:"sha256"`
 	URL       string             `json:"url,omitempty"`
 	Origin    string             `json:"origin,omitempty"`
+	Transfer  string             `json:"transfer,omitempty"` // archived Cowrie transfer across retained history
 	Status    string             `json:"status,omitempty"`
 	SizeBytes int64              `json:"sizeBytes"`
 	Actor     string             `json:"actor,omitempty"`
@@ -962,6 +994,11 @@ func (s *Server) handleIntelPayload(w http.ResponseWriter, r *http.Request) {
 		SrcIP:     a.SrcIP,
 		TS:        a.TS.UTC().Format(time.RFC3339),
 		Inspect:   insp,
+	}
+	if directions, err := s.st.PayloadTransferDirections(r.Context(), time.Time{}, []string{a.SHA256}); err != nil {
+		logOperationError("payload transfer direction", err)
+	} else {
+		resp.Transfer = directions[a.SHA256].Label()
 	}
 	// Integrity check: for some cowrie SFTP uploads, cowrie reports a shasum at
 	// upload-event time, then keeps writing the outfile — so the on-disk bytes
@@ -1681,6 +1718,7 @@ func (s *Server) handleAbuseIPDBReportAll(w http.ResponseWriter, r *http.Request
 	// Never let refreshing suggestions expand the already-confirmed batch.
 	selection := r.URL.Path == abuseReportSelectionPath
 	var targets []string
+	now := time.Now()
 	if selection {
 		r.Body = http.MaxBytesReader(w, r.Body, 4096)
 		if err := decodeJSONBody(r, &targets, 4097); err != nil || len(targets) == 0 || len(targets) > 15 {
@@ -1688,47 +1726,41 @@ func (s *Server) handleAbuseIPDBReportAll(w http.ResponseWriter, r *http.Request
 			_ = json.NewEncoder(w).Encode(reportAllResponse{Status: "error", Error: "Confirm 1 to 15 displayed IPs"})
 			return
 		}
-		for i, ip := range targets {
+		seen := make(map[string]bool, len(targets))
+		distinct := targets[:0]
+		for _, ip := range targets {
 			parsed := net.ParseIP(ip)
 			if parsed == nil {
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(reportAllResponse{Status: "error", Error: "Invalid IP address in selection"})
 				return
 			}
-			targets[i] = parsed.String()
+			key := parsed.String()
+			if !seen[key] {
+				seen[key] = true
+				distinct = append(distinct, key)
+			}
 		}
+		targets = distinct
 	} else {
-		actors, err := s.st.ActorsForReportingContext(r.Context(), time.Now().Add(-recentRateWindow), 1000)
+		var err error
+		targets, err = s.st.ReportingIPs(r.Context(), now, 0)
 		if err != nil {
 			httpError(w, "api_intel", err, http.StatusInternalServerError)
 			return
 		}
-		targets = make([]string, 0, len(actors))
-		for _, a := range actors {
-			targets = append(targets, a.PrimaryIP)
-		}
 	}
-	// Resolve fresh source-specific evidence. Report re-runs Vet and dedup.
-	seen := make(map[string]bool, len(targets))
+	// Only the independently vetted evidence of this IP and one source may
+	// consume quota. Confirmation never expands to a newly discovered target.
+	pairs, err := s.loadReportEvidence(r.Context(), targets, now)
+	if err != nil {
+		httpError(w, "report evidence", err, http.StatusInternalServerError)
+		return
+	}
 	cands := make([]abuseipdb.ReportCandidate, 0, len(targets))
 	for _, ip := range targets {
-		if ip == "" || seen[ip] {
-			continue
-		}
-		seen[ip] = true
-		cand, err := s.reportCandidateForIP(r.Context(), ip)
-		if err != nil {
-			httpError(w, "report evidence", err, http.StatusInternalServerError)
-			return
-		}
-		cands = append(cands, cand)
+		cands = append(cands, s.chooseReportCandidate(ip, pairs[ip], now))
 	}
-	// ActorsForReporting is a deliberately broad, lifetime-oriented pool. Its
-	// ordering is an index/query concern, not submission priority: quota must be
-	// spent in the same current-evidence order as suggestions and the CLI. The
-	// per-IP chooser above has already selected one independent source; this
-	// final pass ranks those selected targets against one another without ever
-	// combining their counts.
 	cands = abuseipdb.SelectCandidates(cands, s.abuseAdmin, s.abuseMinProbeLive(), time.Now())
 
 	opts := abuseipdb.Options{
@@ -1824,26 +1856,13 @@ func (s *Server) handleAbuseIPDBSuggestions(w http.ResponseWriter, r *http.Reque
 	if n, err := strconv.Atoi(r.URL.Query().Get("limit")); err == nil && n > 0 && n <= 100 {
 		limit = n
 	}
-	// Pull the most-aggressive actors and let Suggest's Vet gate + scoring do
-	// the selection. 1000 is a generous ceiling; the vast majority never pass
-	// Vet, so the scored set is small.
-	actors, err := s.st.ActorsForReportingContext(r.Context(), time.Now().Add(-recentRateWindow), 1000)
+	candidates, err := s.cachedReportCandidates(r.Context(), nil)
 	if err != nil {
 		httpError(w, "api_intel", err, http.StatusInternalServerError)
 		return
 	}
-	inputs := make([]abuseipdb.SuggestInput, 0, len(actors))
-	seen := make(map[string]bool)
-	for _, a := range actors {
-		if a.PrimaryIP == "" || seen[a.PrimaryIP] {
-			continue
-		}
-		seen[a.PrimaryIP] = true
-		cand, err := s.reportCandidateForIPCached(r.Context(), a.PrimaryIP)
-		if err != nil {
-			httpError(w, "report evidence", err, http.StatusInternalServerError)
-			return
-		}
+	inputs := make([]abuseipdb.SuggestInput, 0, len(candidates))
+	for _, cand := range candidates {
 		inputs = append(inputs, abuseipdb.SuggestInput{Cand: cand})
 	}
 	// Exclude IPs already reported within the re-report window so the list is

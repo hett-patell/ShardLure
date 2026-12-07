@@ -51,6 +51,31 @@ func TestFunnelUnavailableWhenStaleOrInvalid(t *testing.T) {
 	}
 }
 
+// TestTransferTelemetryWindowPreserved pins that the transfer telemetry travels
+// through RecordFunnel unchanged while the Prometheus stage list stays at its
+// fixed nine entries. Transfer counts are not funnel stages: putting them in
+// Stages() would change the metric contract and imply a sequence they do not
+// have.
+func TestTransferTelemetryWindowPreserved(t *testing.T) {
+	w := FunnelWindow{
+		Connected: 1, AuthFailed: 2, LoggedIn: 3, RanCommands: 4, Tunnel: 5, DownloadAttempt: 6,
+		Captured: 7, NewPayloads: 8, SharedBazaar: 9, SharedURLhaus: 10, SharedThreatFox: 11,
+		UploadEvents: 12, DownloadEvents: 13,
+		UploadArchived: 14, UploadPending: 15, UploadRejected: 16,
+		DownloadArchived: 17, DownloadPending: 18, DownloadRejected: 19,
+		UploadHashes: 20, DownloadHashes: 21,
+	}
+	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	m := New(func() time.Time { return now }, 0)
+	m.RecordFunnel(FunnelSample{At: now, Valid: true, Day: w, Week: w})
+	if got := m.Snapshot().Funnel.Day; got != w {
+		t.Fatalf("recorded window = %+v, want %+v", got, w)
+	}
+	if got := len(w.Stages()); got != 9 {
+		t.Fatalf("Stages() = %d entries, want the fixed 9", got)
+	}
+}
+
 func TestStagesAreFixedAndOrdered(t *testing.T) {
 	w := FunnelWindow{Connected: 1, LoggedIn: 2, RanCommands: 3, DownloadAttempt: 4, Captured: 5,
 		NewPayloads: 6, SharedBazaar: 7, SharedURLhaus: 8, SharedThreatFox: 9}

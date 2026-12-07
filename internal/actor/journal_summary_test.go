@@ -198,7 +198,7 @@ func TestJournalReportHashUsesSameUnambiguousCorpus(t *testing.T) {
 			events = append(events, e)
 		}
 		a := BuildFromJournalAggregated(events, AdminSet(nil))[0].Actor
-		r, err := ReportEvidenceForIP(s, a, now)
+		r, err := testReportEvidence(t, s, a, now)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -21,9 +21,8 @@ import (
 	"github.com/networkshard/shardlure/internal/store"
 )
 
-// Campaign and script API. The four read endpoints only read what the
-// campaign worker persisted; the edit endpoint records an operator edit and
-// wakes the worker. No request ever regroups.
+// Campaign and script reads use persisted metadata; the edit endpoint records
+// an operator edit and wakes the worker. No request ever regroups.
 
 var (
 	campaignIDRe  = regexp.MustCompile(`^c-[0-9a-f]{12}$`)
@@ -97,21 +96,23 @@ func rawJSONList(s string) json.RawMessage {
 }
 
 type campaignSummaryJSON struct {
-	ID            string   `json:"id"`
-	Name          string   `json:"name"`
-	SuggestedName string   `json:"suggestedName"`
-	Actors        int      `json:"actors"`
-	IPs           int      `json:"ips"`
-	Sessions      int      `json:"sessions"`
-	FirstSeen     string   `json:"firstSeen"`
-	LastSeen      string   `json:"lastSeen"`
-	Kinds         []string `json:"kinds"`
-	Search        string   `json:"search"`
+	ID            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	SuggestedName string                      `json:"suggestedName"`
+	Actors        int                         `json:"actors"`
+	IPs           int                         `json:"ips"`
+	Sessions      int                         `json:"sessions"`
+	FirstSeen     string                      `json:"firstSeen"`
+	LastSeen      string                      `json:"lastSeen"`
+	Kinds         []string                    `json:"kinds"`
+	Search        string                      `json:"search"`
+	ObservedLinks store.CampaignObservedLinks `json:"observedLinks"`
 }
 
 func campaignSummaryToJSON(c store.CampaignSummary) campaignSummaryJSON {
 	return campaignSummaryJSON{ID: c.ID, Name: c.Name, SuggestedName: c.SuggestedName, Actors: c.Actors, IPs: c.IPs, Sessions: c.Sessions,
-		FirstSeen: campaignJSONTime(c.FirstSeen), LastSeen: campaignJSONTime(c.LastSeen), Kinds: nonNilStrings(c.Kinds), Search: c.Search}
+		FirstSeen: campaignJSONTime(c.FirstSeen), LastSeen: campaignJSONTime(c.LastSeen), Kinds: nonNilStrings(c.Kinds), Search: c.Search,
+		ObservedLinks: c.ObservedLinks}
 }
 
 func (s *Server) handleCampaigns(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +128,37 @@ func (s *Server) handleCampaigns(w http.ResponseWriter, r *http.Request) {
 	total := s.campaignListTotal(r.Context(), "campaigns_total", s.st.CountCampaigns, len(out))
 	writeCampaignJSON(w, map[string]any{"generatedAt": campaignJSONTime(time.Now()), "campaigns": out, "total": total,
 		"regroup": s.campaignRegroupStatus(r.Context())})
+}
+
+type behaviorLeadJSON struct {
+	Fingerprint        string `json:"fingerprint"`
+	Sessions           int    `json:"sessions"`
+	IPs                int    `json:"ips"`
+	Actors             int    `json:"actors"`
+	FirstSeen          string `json:"firstSeen"`
+	LastSeen           string `json:"lastSeen"`
+	SupportingPayloads int    `json:"supportingPayloads"`
+}
+
+// handleBehaviorLeads is an on-demand read, separate from the campaign poll.
+// It displays repeated behavior in a bounded window, never inferred membership.
+func (s *Server) handleBehaviorLeads(w http.ResponseWriter, r *http.Request) {
+	const maxWindowHours = 90 * 24
+	hours := max(1, min(maxWindowHours, windowHoursFromQuery(r.URL.Query().Get("window"), 30*24)))
+	now := time.Now()
+	since := now.Add(-time.Duration(hours) * time.Hour)
+	leads, err := s.st.ListBehaviorLeads(r.Context(), since, now, campaignLimit(r))
+	if err != nil {
+		httpError(w, "behavior leads", err, http.StatusInternalServerError)
+		return
+	}
+	out := make([]behaviorLeadJSON, 0, len(leads))
+	for _, b := range leads {
+		out = append(out, behaviorLeadJSON{Fingerprint: b.Fingerprint, Sessions: b.Sessions, IPs: b.IPs, Actors: b.Actors,
+			FirstSeen: campaignJSONTime(b.FirstSeen), LastSeen: campaignJSONTime(b.LastSeen), SupportingPayloads: b.SupportingPayloads})
+	}
+	writeCampaignJSON(w, map[string]any{"generatedAt": campaignJSONTime(now), "since": campaignJSONTime(since),
+		"windowHours": hours, "leads": out})
 }
 
 // campaignListTotal is the true row count behind a capped list (final audit

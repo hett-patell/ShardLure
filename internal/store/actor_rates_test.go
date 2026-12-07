@@ -11,26 +11,26 @@ import (
 	"github.com/networkshard/shardlure/pkg/models"
 )
 
-func TestActorsForReportingContextHonorsCancellation(t *testing.T) {
+func TestReportingIPsHonorsCancellation(t *testing.T) {
 	st := newTestStore(t, "pool_cancel.db")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
-	_, err := st.ActorsForReportingContext(ctx, time.Now().Add(-24*time.Hour), 1000)
+	_, err := st.ReportingIPs(ctx, time.Now(), 0)
 	if !errors.Is(err, context.Canceled) {
-		t.Fatalf("ActorsForReportingContext with cancelled context: %v, want context.Canceled", err)
+		t.Fatalf("ReportingIPs with cancelled context: %v, want context.Canceled", err)
 	}
 }
 
 func TestRecentRateQueriesUseExactMixedTimestampInstants(t *testing.T) {
 	st := newTestStore(t, "rates_mixed_time.db")
 	since := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
-	recentID, oldID := "journal:recent-offset", "journal:old-offset"
+	recentID, oldID := "journal:192.0.2.1", "journal:192.0.2.2"
 	recentText := since.Add(time.Minute).In(time.FixedZone("minus-14", -14*60*60)).Format(time.RFC3339Nano)
 	oldText := since.Add(-time.Minute).In(time.FixedZone("plus-14", 14*60*60)).Format(time.RFC3339Nano)
 	for _, row := range []struct{ ts, id string }{{recentText, recentID}, {oldText, oldID}} {
-		if _, err := st.db.Exec(`INSERT INTO events(ts,source,kind,actor_id) VALUES(?,?,?,?)`,
-			row.ts, models.SourceJournal, models.KindFailedPass, row.id); err != nil {
+		if _, err := st.db.Exec(`INSERT INTO events(ts,source,kind,actor_id,src_ip) VALUES(?,?,?,?,?)`,
+			row.ts, models.SourceJournal, models.KindFailedPass, row.id, strings.TrimPrefix(row.id, "journal:")); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -57,11 +57,11 @@ func TestRecentRateQueriesUseExactMixedTimestampInstants(t *testing.T) {
 	if err != nil || len(top) != 1 || top[0].Actor.ID != recentID {
 		t.Fatalf("top=%+v err=%v, want only %s", top, err, recentID)
 	}
-	pool, err := st.ActorsForReportingContext(context.Background(), since, 1)
+	pool, err := st.ReportingIPs(context.Background(), since.Add(RecentRateWindow), 1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(pool) != 1 || pool[0].ID != recentID {
+	if len(pool) != 1 || pool[0] != "192.0.2.1" {
 		t.Fatalf("reporting pool=%+v, want only %s", pool, recentID)
 	}
 }
@@ -82,77 +82,29 @@ func TestPrimaryIPLastSeenRejectsMalformedTime(t *testing.T) {
 	}
 }
 
-func TestActorsForReportingContextCapsCallerLimit(t *testing.T) {
+func TestReportingIPsCapsDistinctTargetsAndPrioritizesRecentAtCap(t *testing.T) {
 	st := newTestStore(t, "pool_cap.db")
 	now := time.Now().UTC()
-	events := make([]*models.Event, 0, reportingActorPoolLimit+1)
-	aggregates := make([]*models.AggregatedActor, 0, reportingActorPoolLimit+1)
-	for i := 0; i < reportingActorPoolLimit+1; i++ {
-		id := fmt.Sprintf("journal:pool-%04d", i)
-		events = append(events, &models.Event{
-			TS: now, Source: models.SourceJournal, Kind: "failed_password", ActorID: id,
-		})
-		aggregates = append(aggregates, &models.AggregatedActor{Actor: &models.Actor{
-			ID: id, Source: models.SourceJournal, FirstSeen: now, LastSeen: now,
-			EventCount: 1, AttemptsPerHour: float64(i + 1),
-		}})
+	events := make([]*models.Event, 0, reportIPLimit+3)
+	for i := 0; i < reportIPLimit; i++ {
+		ip := fmt.Sprintf("192.0.%d.%d", i/256, i%256)
+		events = append(events, &models.Event{TS: now, Source: models.SourceCowrie, Kind: models.KindFailedPass,
+			ActorID: "cowrie:one-shared-hassh", SrcIP: ip})
 	}
-	if err := st.AppendEventsAndUpsertActorsAgg(events, aggregates); err != nil {
-		t.Fatalf("seed oversized reporting pool: %v", err)
+	for _, ts := range []time.Time{now.Add(-48 * time.Hour), now.Add(-48 * time.Hour), now.Add(time.Minute)} {
+		events = append(events, &models.Event{TS: ts, Source: models.SourceJournal, Kind: models.KindFailedPass,
+			ActorID: "journal:paused", SrcIP: "203.0.113.9"})
 	}
-
-	actors, err := st.ActorsForReportingContext(context.Background(), time.Now().Add(-24*time.Hour), reportingActorPoolLimit+1)
-	if err != nil {
-		t.Fatalf("ActorsForReportingContext: %v", err)
+	if err := st.AppendEventsAndUpsertActorsAgg(events, nil); err != nil {
+		t.Fatal(err)
 	}
-	if len(actors) > reportingActorPoolLimit {
-		t.Fatalf("reporting pool returned %d actors, hard cap is %d", len(actors), reportingActorPoolLimit)
+	ips, err := st.ReportingIPs(t.Context(), now, reportIPLimit+1)
+	if err != nil || len(ips) != reportIPLimit {
+		t.Fatalf("pool size=%d err=%v", len(ips), err)
 	}
-}
-
-func TestActorsForReportingPrioritizesRecentActorsAtHardCap(t *testing.T) {
-	st := newTestStore(t, "pool_recent_priority.db")
-	now := time.Now().UTC()
-	const recentCount = reportingActorPoolLimit
-	events := make([]*models.Event, 0, recentCount+1)
-	aggregates := make([]*models.AggregatedActor, 0, recentCount+1)
-	for i := 0; i < recentCount; i++ {
-		id := fmt.Sprintf("journal:recent-%04d", i)
-		events = append(events, &models.Event{
-			TS: now, Source: models.SourceJournal, Kind: "failed_password",
-			SrcIP: fmt.Sprintf("198.51.100.%d", i%254+1), ActorID: id,
-		})
-		aggregates = append(aggregates, &models.AggregatedActor{Actor: &models.Actor{
-			ID: id, Source: models.SourceJournal, PrimaryIP: fmt.Sprintf("198.51.100.%d", i%254+1),
-			FirstSeen: now, LastSeen: now, EventCount: 1, AttemptsPerHour: 1,
-		}})
-	}
-	// This actor is outside the recent window but has the highest lifetime rate.
-	// It must not displace a currently active actor when the bounded pool is full.
-	pausedID := "journal:paused-lifetime-heavy"
-	events = append(events, &models.Event{
-		TS: now.Add(-48 * time.Hour), Source: models.SourceJournal, Kind: "failed_password",
-		SrcIP: "203.0.113.9", ActorID: pausedID,
-	})
-	aggregates = append(aggregates, &models.AggregatedActor{Actor: &models.Actor{
-		ID: pausedID, Source: models.SourceJournal, PrimaryIP: "203.0.113.9",
-		FirstSeen: now.Add(-48 * time.Hour), LastSeen: now.Add(-48 * time.Hour),
-		EventCount: 1, AttemptsPerHour: 100000,
-	}})
-	if err := st.AppendEventsAndUpsertActorsAgg(events, aggregates); err != nil {
-		t.Fatalf("seed reporting priority fixture: %v", err)
-	}
-
-	actors, err := st.ActorsForReportingContext(context.Background(), now.Add(-24*time.Hour), 1)
-	if err != nil {
-		t.Fatalf("ActorsForReportingContext: %v", err)
-	}
-	if len(actors) != reportingActorPoolLimit {
-		t.Fatalf("reporting pool returned %d actors, want hard cap %d", len(actors), reportingActorPoolLimit)
-	}
-	for _, actor := range actors {
-		if actor.ID == pausedID {
-			t.Fatal("lifetime-heavy paused actor displaced a currently active actor at the hard cap")
+	for i, ip := range ips {
+		if ip == "203.0.113.9" || (i > 0 && ips[i-1] >= ip) {
+			t.Fatalf("non-recent, duplicate or out-of-order IP at %d: %s", i, ip)
 		}
 	}
 }
@@ -299,87 +251,19 @@ func TestTopActorsByRecentRateRanksByWindow(t *testing.T) {
 		}
 	}
 }
-
-// TestActorsForReportingIncludesActiveActors pins the biggest practical part of
-// the bug: the old pool was the top-N by lifetime rate, which on real data
-// excluded 229 of 245 currently-active actors, half of them otherwise
-// reportable. A low lifetime average must not hide an actor attacking right now.
-func TestActorsForReportingIncludesActiveActors(t *testing.T) {
-	st := newTestStore(t, "pool.db")
-	esc, _, _ := seedRateFixture(t, st)
-
-	// limit=1 makes the lifetime half of the union as narrow as possible: only
-	// the stale actor (900/h average) qualifies that way. The active actor can
-	// therefore only appear via the window half.
-	pool, err := st.ActorsForReporting(time.Now().Add(-24*time.Hour), 1)
+func TestReportingIPsIncludesPausedButNotDormant(t *testing.T) {
+	st := newTestStore(t, "pool_window.db")
+	esc, _, stale := seedRateFixture(t, st)
+	ips, err := st.ReportingIPs(t.Context(), time.Now(), 0)
 	if err != nil {
-		t.Fatalf("ActorsForReporting: %v", err)
+		t.Fatal(err)
 	}
-	var haveEsc, havePaused bool
-	for _, a := range pool {
-		switch a.ID {
-		case esc:
-			haveEsc = true
-		case pausedActorID:
-			havePaused = true
-		}
+	got := make(map[string]bool)
+	for _, ip := range ips {
+		got["journal:"+ip] = true
 	}
-	if !haveEsc {
-		t.Error("actor attacking inside the window is missing from the reporting pool; " +
-			"its low lifetime average must not hide it (this is the 229-of-245 bug)")
-	}
-	// The lifetime half must still widen the window half — but only over actors
-	// that could still be reported. `paused` (2d, and the top lifetime rate, so
-	// it is the one actor limit=1 can admit that way) distinguishes "the union
-	// still works" from "the union collapsed into the 24h window".
-	if !havePaused {
-		t.Error("high lifetime-rate actor last seen 2 days ago dropped out of the pool: " +
-			"ReportPoolMaxAge is meant to exclude DORMANT actors, not to collapse the " +
-			"union into the 24h window (that would restore the 229-of-245 bug for " +
-			"anyone reporting on a weekly cadence)")
-	}
-	// `stale` is deliberately NOT asserted here: at limit=1 the lifetime half can
-	// only admit one row and `paused` outranks it, so it would be absent with or
-	// without the age bound. See TestActorsForReportingExcludesDormantActors.
-}
-
-// TestActorsForReportingExcludesDormantActors pins the other half of the pool
-// contract. The lifetime-ranked branch ignores `since` by design, which left it
-// unbounded: measured on the reference deployment, 868 of the top 1000 by
-// lifetime rate had been silent over a week, and every one of the 6 IPs the
-// suggestions widget offered was 31-50 days stale — all already reported the day
-// before — while the actor attacking at that moment had never been reported.
-//
-// The limit here is deliberately wide. At limit=1 the assertion is vacuous (only
-// the single highest lifetime rate gets in either way); the bound is only
-// observable once the lifetime half is broad enough to reach a dormant row.
-func TestActorsForReportingExcludesDormantActors(t *testing.T) {
-	st := newTestStore(t, "pool_dormant.db")
-	_, _, stale := seedRateFixture(t, st)
-
-	pool, err := st.ActorsForReporting(time.Now().Add(-24*time.Hour), 10)
-	if err != nil {
-		t.Fatalf("ActorsForReporting: %v", err)
-	}
-	var haveStale, havePaused bool
-	for _, a := range pool {
-		switch a.ID {
-		case stale:
-			haveStale = true
-		case pausedActorID:
-			havePaused = true
-		}
-	}
-	if haveStale {
-		t.Error("actor dormant for 30 days is in the reporting pool: without an age " +
-			"bound the lifetime-ranked half re-admits attackers that stopped months " +
-			"ago, and they outrank live ones because the ranking is a lifetime average")
-	}
-	// Same widened limit must still admit the 2-day-old actor, so a failure above
-	// means "the bound is wrong", not "the bound is missing".
-	if !havePaused {
-		t.Error("the age bound also excluded an actor last seen 2 days ago; " +
-			"ReportPoolMaxAge is a week precisely so a paused campaign stays reportable")
+	if !got[esc] || !got[pausedActorID] || got[stale] {
+		t.Fatalf("wrong active/paused/dormant coverage: %v", ips)
 	}
 }
 

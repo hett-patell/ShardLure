@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/networkshard/shardlure/internal/netmatch"
+	"github.com/networkshard/shardlure/pkg/models"
 )
 
 // AbuseIPDB reporting policy is enforced HERE, in one place, so both the CLI
@@ -48,6 +49,13 @@ type ReportCandidate struct {
 	LastSeen time.Time
 }
 
+// FromEvidence projects a single target IP's single-source reporting-window
+// evidence, never a persisted cluster aggregate, onto the submission contract.
+func FromEvidence(a *models.Actor) ReportCandidate {
+	return ReportCandidate{SrcIP: a.PrimaryIP, Playbook: a.Playbook, ProbeScore: a.ProbeScore,
+		EventCount: a.EventCount, UniqueUsers: a.UniqueUsers, AttemptsPerHour: a.AttemptsPerHour, LastSeen: a.LastSeen}
+}
+
 // VetOptions tightens reporting policy beyond the hard defaults. Mirrors
 // bazaar.VetOptions/urlhaus.VetOptions: an operator may only make the gate
 // STRICTER, never looser, so a misconfiguration cannot widen what we report.
@@ -68,10 +76,8 @@ const (
 	// low-value to the community and an unverifiable claim against its current
 	// operator, who may not even be the same party any more.
 	//
-	// This gate did not exist, and the reporting pool reaches back past the
-	// window by design (ActorsForReporting unions in the top actors by LIFETIME
-	// rate, so an actor loud once stays visible). With nothing bounding age, the
-	// two combined: measured on the reference deployment, all 6 suggested
+	// Before this gate the lifetime-ranked pool reached back indefinitely:
+	// measured on the reference deployment, all 6 suggested
 	// targets were last seen 31-50 days earlier at a windowed rate of 0/h, every
 	// one already reported the previous day, while the actor attacking right then
 	// (probe 100, ~302k events, 1895 usernames — identified by those figures and

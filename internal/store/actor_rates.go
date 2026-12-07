@@ -42,23 +42,10 @@ import (
 // collector's eviction/rehydration path.
 const RecentRateWindow = 24 * time.Hour
 
-// ReportPoolMaxAge bounds how far past the window ActorsForReporting's
-// lifetime-ranked half may reach. That half ignores `since` by design (so an
-// actor that was loud once stays offerable), which left it unbounded: it
-// re-admitted actors dormant for months into the abuse-report pool.
-//
-// Deliberately wider than RecentRateWindow — a weekly cron must still be able to
-// report last weekend's campaign, and an actor pausing a day mid-campaign is
-// still current. It only excludes what no longer describes present activity.
-// abuseipdb.Vet applies the authoritative staleness gate; this just keeps the
-// query from hauling in rows that would be rejected downstream anyway.
+// ReportPoolMaxAge is the maximum age of direct evidence for reporting.
 const ReportPoolMaxAge = 7 * 24 * time.Hour
 
-// reportingActorPoolLimit is a hard safety ceiling for the broad candidate
-// pool. Callers must not be able to turn a reporting request into an
-// unbounded actor/evidence scan by passing an accidental or user-controlled
-// limit.
-const reportingActorPoolLimit = 1000
+const reportIPLimit = 1000
 
 // ActorRate pairs an actor with its rate over a bounded window. It is a distinct
 // type rather than an Actor with AttemptsPerHour overwritten, so a caller can
@@ -250,112 +237,30 @@ func (s *Store) PrimaryIPLastSeen() (map[string]time.Time, error) {
 	return out, rows.Err()
 }
 
-// ActorsForReporting returns the candidate pool for abuse reporting and
-// suggestions: every actor with activity in the window, UNIONED with the highest
-// lifetime-rate actors.
-//
-// The pool used to be `ORDER BY attempts_per_hour DESC LIMIT 1000`. Because that
-// column is a lifetime average, on a 39-day-old deployment the 1000-row cutoff
-// sat at 8.0/h and excluded 229 of the 245 actors active in the last 24h -
-// including 4 of the 8 that would have passed every vetting floor. Half the
-// reportable, currently-active brute-forcers could not be seen by the batch
-// reporter at all, because they were filtered out before Vet ever ran.
-//
-// The union deliberately keeps the old lifetime-ordered set as a floor, so an
-// actor that was offered before is still offered: this widens the pool, it does
-// not trade one blind spot for another. An actor that last attacked just outside
-// the window is still reachable through the lifetime half of the union.
-//
-// That lifetime half is bounded by ReportPoolMaxAge, and must be. It ignores
-// `since` by design, so unbounded it re-admitted actors dormant for MONTHS:
-// measured on the reference deployment, 868 of the top 1000 by lifetime rate had
-// been silent for over a week (79 with this bound applied — all 7-8 days old,
-// left for abuseipdb.Vet to refuse, since the bound is relative to `since` and so
-// necessarily one window wider than the gate), and all 6 IPs the suggestions
-// widget offered were 31-50 days stale — every one already reported the day
-// before — while the actor attacking at that moment was nowhere in the list.
-//
-// The bound is generous relative to `since` (a week against 24h) precisely so it
-// still does its original job of surfacing a big attacker that paused; it only
-// excludes the month-old rows that no longer describe current activity.
-// abuseipdb.Vet enforces its own staleness gate on top of this — the pool is a
-// query optimisation, not the policy — so tightening here cannot loosen there.
-func (s *Store) ActorsForReporting(since time.Time, limit int) ([]models.Actor, error) {
-	return s.ActorsForReportingContext(context.Background(), since, limit)
-}
-
-// ActorsForReportingContext is the cancellable form used by CLI and HTTP
-// reporting paths. The pool is deliberately bounded before the SQL LIMIT is
-// assembled, so the caller cannot request an unbounded result set.
-func (s *Store) ActorsForReportingContext(ctx context.Context, since time.Time, limit int) ([]models.Actor, error) {
-	if limit <= 0 {
-		limit = reportingActorPoolLimit
+// ReportingIPs selects actual addresses, not cluster representatives. A quiet
+// primary must neither hide nor vouch for its active cluster-mate. Rank recent
+// volume first, then seven-day volume so a paused source remains discoverable.
+func (s *Store) ReportingIPs(ctx context.Context, now time.Time, limit int) ([]string, error) {
+	if limit <= 0 || limit > reportIPLimit {
+		limit = reportIPLimit
 	}
-	if limit > reportingActorPoolLimit {
-		limit = reportingActorPoolLimit
-	}
-	// Bound the lifetime half relative to `since` rather than the wall clock, so
-	// a caller passing an older window widens both halves consistently and the
-	// query stays a pure function of its arguments (testable without freezing
-	// time).
-	poolFloor := since.Add(-ReportPoolMaxAge)
-	counts, err := s.recentEventCountsByActor(ctx, since)
+	since := now.Add(-ReportPoolMaxAge)
+	window, args := globalEventTimeBranches("src_ip,actor_id,source", &since, "", nil)
+	rows, err := s.db.QueryContext(ctx, `SELECT src_ip FROM (`+window+`)
+WHERE exact_ts<=? AND actor_id<>'' AND src_ip<>'' AND source IN ('journal','cowrie')
+GROUP BY src_ip ORDER BY SUM(exact_ts>=?) DESC, COUNT(*) DESC, src_ip LIMIT ?`,
+		append(args, formatFixedUTC(now), formatFixedUTC(now.Add(-RecentRateWindow)), limit)...)
 	if err != nil {
 		return nil, err
 	}
-	actors, err := s.queryActorsContext(ctx, "SELECT "+actorColumns+" FROM actors")
-	if err != nil {
-		return nil, err
+	defer rows.Close()
+	var ips []string
+	for rows.Next() {
+		var ip string
+		if err := rows.Scan(&ip); err != nil {
+			return nil, err
+		}
+		ips = append(ips, ip)
 	}
-	byID := make(map[string]models.Actor, len(actors))
-	for _, actor := range actors {
-		byID[actor.ID] = actor
-	}
-	type recentHit struct {
-		actor models.Actor
-		count int
-	}
-	recent := make([]recentHit, 0, len(counts))
-	for id, count := range counts {
-		if actor, ok := byID[id]; ok {
-			recent = append(recent, recentHit{actor: actor, count: count})
-		}
-	}
-	sort.Slice(recent, func(i, j int) bool {
-		if recent[i].count != recent[j].count {
-			return recent[i].count > recent[j].count
-		}
-		if recent[i].actor.AttemptsPerHour != recent[j].actor.AttemptsPerHour {
-			return recent[i].actor.AttemptsPerHour > recent[j].actor.AttemptsPerHour
-		}
-		return recent[i].actor.ID < recent[j].actor.ID
-	})
-	out := make([]models.Actor, 0, reportingActorPoolLimit)
-	seen := make(map[string]bool, reportingActorPoolLimit)
-	for _, hit := range recent {
-		if len(out) >= reportingActorPoolLimit {
-			break
-		}
-		out = append(out, hit.actor)
-		seen[hit.actor.ID] = true
-	}
-	sort.Slice(actors, func(i, j int) bool {
-		if actors[i].AttemptsPerHour != actors[j].AttemptsPerHour {
-			return actors[i].AttemptsPerHour > actors[j].AttemptsPerHour
-		}
-		return actors[i].ID < actors[j].ID
-	})
-	lifetimeAdded := 0
-	for _, actor := range actors {
-		if lifetimeAdded >= limit || len(out) >= reportingActorPoolLimit {
-			break
-		}
-		if actor.AttemptsPerHour <= 0 || actor.LastSeen.Before(poolFloor) || seen[actor.ID] {
-			continue
-		}
-		out = append(out, actor)
-		seen[actor.ID] = true
-		lifetimeAdded++
-	}
-	return out, nil
+	return ips, rows.Err()
 }

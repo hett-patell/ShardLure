@@ -551,8 +551,12 @@
      state be written onto the wrong button. */
 
   /* ==== Campaigns and scripts ==== */
-  #campaigns-table tbody tr[data-campaign], #scripts-table tbody tr[data-script] { cursor: pointer; }
-  #campaigns-table tbody tr[data-campaign]:hover td, #scripts-table tbody tr[data-script]:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
+  #campaigns-table tbody tr[data-campaign], #scripts-table tbody tr[data-script], #behavior-leads-table tbody tr[data-script] { cursor: pointer; }
+  #campaigns-table tbody tr[data-campaign]:hover td, #scripts-table tbody tr[data-script]:hover td, #behavior-leads-table tbody tr[data-script]:hover td { background: color-mix(in srgb, var(--text) 4%, transparent); }
+  #panel-behavior-leads summary, #wl-quality summary { cursor: pointer; }
+  #panel-behavior-leads summary { font-weight: 600; }
+  #behavior-leads-table { min-width: 560px; }
+  #wl-quality { margin-block-start: 10px; }
   #scripts-table code { font-size: var(--fs-xs); word-break: break-all; }
   /* The row's first cell is a real <button> (Enter/Space, a control role and
      the cell's own text as its name); the whole row still opens on click. */
@@ -998,11 +1002,18 @@
 
   <div class="grid trio">
     <section class="panel">
-      <h2 id="threat-title">Threat level</h2>
-      <div class="threat-meter" id="threat-gauge" data-level="1">
-        <div class="threat-read"><span class="threat-val" id="gauge-val">0</span><span class="threat-of">/ 100</span><span class="threat-lbl" id="gauge-lbl">Low</span></div>
-        <div class="threat-bar" id="gauge-bar" role="meter" aria-labelledby="threat-title" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span class="threat-fill" id="gauge-fill"></span></div>
-        <div class="gauge-breakdown" id="gauge-breakdown"></div>
+      <h2>Sensor activity</h2>
+      <div id="sensor-activity">
+        <div class="sensor-headline"><strong id="sensor-connected">—</strong><span>Connected Cowrie sessions · last 24h</span></div>
+        <p class="sensor-baseline" id="sensor-baseline">Loading local baseline…</p>
+        <dl class="sensor-signals">
+          <div><dt>Accepted</dt><dd id="sensor-accepted">—</dd></div>
+          <div><dt>Commands</dt><dd id="sensor-commands">—</dd></div>
+          <div><dt>Upload signals</dt><dd id="sensor-upload">—</dd></div>
+          <div><dt>Download signals</dt><dd id="sensor-download">—</dd></div>
+          <div><dt>Tunnel signals</dt><dd id="sensor-tunnel">—</dd></div>
+        </dl>
+        <p class="sensor-footer">Host SSH acceptances (separate): <strong id="sensor-journal">—</strong> · as of <time id="sensor-as-of">—</time></p>
       </div>
     </section>
     <section class="panel">
@@ -1188,16 +1199,16 @@
 
         <section class="panel" id="panel-funnel">
           <div class="panel-head">
-            <h2>Payload funnel</h2>
-            <span class="meta" id="funnel-meta">cowrie sessions → payloads → shared</span>
+            <h2>Payload collection</h2>
+            <span class="meta" id="funnel-meta">Cowrie sessions, transfers and sharing</span>
           </div>
           <div class="panel-body">
           <table class="dense" id="funnel-table">
             <thead>
               <tr>
-                <th>Stage</th>
-                <th class="num">24h</th>
-                <th class="num">7d</th>
+                <th scope="col">Observation</th>
+                <th scope="col" class="num">24h</th>
+                <th scope="col" class="num">7d</th>
               </tr>
             </thead>
             <tbody>
@@ -1384,17 +1395,30 @@
         <section class="panel full intel-workbench" id="panel-campaigns">
           <div class="panel-head">
             <h2>Campaigns</h2>
-            <span class="meta" id="campaigns-meta">Sessions linked by the same SSH key, payload or script</span>
+            <span class="meta" id="campaigns-meta">Evidence linked across actor clusters, not operator identities</span>
           </div>
           <div class="panel-body">
           <div class="table-scroll" tabindex="0" role="region" aria-label="Campaign table">
           <table class="dense" id="campaigns-table">
-            <thead><tr><th>Campaign</th><th class="num">Actors</th><th class="num">IPs</th><th class="num">Sessions</th><th>Linked by</th><th>First → last</th></tr></thead>
+            <thead><tr><th>Campaign</th><th class="num">Actor clusters</th><th class="num">IPs</th><th class="num">Sessions</th><th>Corroboration</th><th>First → last</th></tr></thead>
             <tbody><tr><td colspan="6" class="empty">loading…</td></tr></tbody>
           </table>
           </div>
           </div>
         </section>
+
+        <details class="panel full intel-workbench" id="panel-behavior-leads">
+          <summary>Unassigned behavior patterns</summary>
+          <div class="panel-body">
+            <p class="meta" id="behavior-leads-meta">Repeated exact scripts. Reuse is not a campaign or operator identification.</p>
+            <div class="table-scroll" tabindex="0" role="region" aria-label="Unassigned behavior patterns">
+              <table class="dense" id="behavior-leads-table">
+                <thead><tr><th scope="col">Script fingerprint</th><th scope="col" class="num">Sessions</th><th scope="col" class="num">IPs</th><th scope="col" class="num">Actor clusters</th><th scope="col" class="num">Repeated payload hashes</th><th scope="col">First → last</th></tr></thead>
+                <tbody><tr><td colspan="6" class="empty">Open to load patterns in the selected window</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </details>
 
         <section class="panel full intel-workbench" id="panel-scripts">
           <div class="panel-head">
@@ -1453,6 +1477,7 @@
                 <th>SHA256</th>
                 <th class="num">Size</th>
                 <th class="num" title="Artifact records and distinct source IPs for this hash">Observations</th>
+                <th title="Transfer direction from archived Cowrie events in the selected window">Cowrie transfer</th>
                 <th>Last URL</th>
                 <th>Last actor</th>
                 <th title="Status of the newest artifact record, not a check of current file availability">Last status</th>
@@ -1461,7 +1486,7 @@
               </tr>
             </thead>
             <tbody>
-              <tr><td colspan="8"><div class="empty">loading…</div></td></tr>
+              <tr><td colspan="9"><div class="empty">loading…</div></td></tr>
             </tbody>
           </table>
           </div>
@@ -1514,7 +1539,7 @@
         <section class="panel" id="panel-wordlist">
           <div class="panel-head">
             <h2>Credential wordlists</h2>
-            <span class="meta" id="wl-meta">Ready for john or hashcat</span>
+            <span class="meta" id="wl-meta">Observed values, not validated credentials</span>
           </div>
           <div class="wl-toolbar">
             <div class="wl-kinds" role="group" aria-label="Wordlist">
@@ -1522,11 +1547,16 @@
               <button type="button" class="wl-kind" data-kind="passwords">Passwords</button>
               <button type="button" class="wl-kind" data-kind="combos">Combos</button>
             </div>
-            <button type="button" class="ioc-dl" id="wl-dl">Download .txt</button>
+            <button type="button" class="ioc-dl" id="wl-dl" aria-describedby="wl-format-note" disabled>Download .txt</button>
           </div>
           <div class="wl-preview" id="wl-preview">
             <div class="empty">loading…</div>
           </div>
+          <p class="meta" id="wl-format-note">TXT contains nonempty values and uses a colon separator for pairs. The preview keeps the fields separate.</p>
+          <details id="wl-quality">
+            <summary>Collection and export coverage</summary>
+            <p class="meta" id="wl-quality-counts">Open to check counts for this window.</p>
+          </details>
         </section>
 
         <section class="panel" id="panel-deobf">
@@ -1873,6 +1903,7 @@
   </div>
 </dialog>
 
+<script src="/sensor-activity.js"></script>
 <script src="/intel-research.js"></script>
 <script src="/intel-review.js"></script>
 <script>
@@ -2482,7 +2513,7 @@ async function refresh() {
     renderCommands(d.recentCommands);
     if (selectedActor) loadActorDetail(selectedActor);
     renderGeo(d.topCountries);
-    renderGauge(d.threat);
+    renderSensorActivity(d.sensor_activity);
     renderRadar(d.radar);
   } catch (e) {
     // keep the last good paint; the next tick retries
@@ -3750,10 +3781,9 @@ if (readTabFromHash() === 'blue') { refreshAbuseSuggest(); refreshURLhaus(); ref
 // Read-only view of the live sampler's 24h/7d funnel (/api/intel/funnel).
 // Stage keys are a closed server-side set; labels still go through esc().
 const FUNNEL_LABELS = {
-  connected: 'connected', logged_in: 'logged in', ran_commands: 'ran commands',
-  download_attempt: 'sessions with transfer signals', captured: 'qualifying fetched hashes',
-  new_payloads: 'first seen in retained records', shared_bazaar: 'shared: MalwareBazaar',
-  shared_urlhaus: 'shared: URLhaus', shared_threatfox: 'shared: ThreatFox'
+  download_attempt: 'Sessions with transfer signals', captured: 'Hashes meeting sharing pre-filter',
+  new_payloads: 'First-seen qualifying hashes', shared_bazaar: 'Shared: MalwareBazaar',
+  shared_urlhaus: 'Shared: URLhaus', shared_threatfox: 'Shared: ThreatFox'
 };
 const FUNNEL_DETAILS = {
   download_attempt: 'Cowrie uploads or downloads, or command text referencing a remote address. References alone do not prove a transfer.',
@@ -3781,15 +3811,34 @@ function renderFunnel(d) {
   const stages = d.stages || [];
   if (!stages.length) {
     tb.innerHTML = '<tr><td colspan="3"><div class="empty">not computed yet</div></td></tr>';
-    meta.textContent = 'cowrie sessions → payloads → shared';
+    meta.textContent = 'Cowrie sessions, transfers and sharing';
     return;
   }
-  tb.innerHTML = stages.map(function(s) {
-    const detail = FUNNEL_DETAILS[s.stage];
-    return '<tr><td' + (detail ? ' title="' + esc(detail) + '"' : '') + '>' + esc(FUNNEL_LABELS[s.stage] || s.stage) +
-      '</td><td class="num">' + esc(fmt(s.day)) + '</td><td class="num">' + esc(fmt(s.week)) + '</td></tr>';
-  }).join('');
-  meta.textContent = 'sessions, hashes and submissions · computed ' + fmtShortTime(d.at) +
+  const row = function(label, day, week, detail) {
+    return '<tr><th scope="row"' + (detail ? ' title="' + esc(detail) + '"' : '') + '>' + esc(label) +
+      '</th><td class="num">' + esc(fmt(day)) + '</td><td class="num">' + esc(fmt(week)) + '</td></tr>';
+  };
+  const activity = [['connected', 'Connected sessions'], ['authFailed', 'Sessions with a failed login'],
+    ['accepted', 'Sessions with an accepted login'], ['commands', 'Sessions with commands'],
+    ['tunnels', 'Sessions with tunnel signals']];
+  const archive = [['events', 'events'], ['archived', 'archived events'], ['pending', 'pending or untracked'],
+    ['rejected', 'rejected or failed'], ['archivedHashes', 'distinct archived hashes']];
+  const activityRows = activity.map(function(pair) {
+    return row(pair[1], d.day.activity[pair[0]], d.week.activity[pair[0]]);
+  });
+  const transferRows = ['uploads', 'downloads'].flatMap(function(direction) {
+    const label = direction === 'uploads' ? 'Upload' : 'Download';
+    return archive.map(function(pair) {
+      return row(label + ' · ' + pair[1], d.day.transfers[direction][pair[0]], d.week.transfers[direction][pair[0]]);
+    });
+  });
+  const sharingRows = stages.filter(function(s) {
+    return s.stage !== 'connected' && s.stage !== 'logged_in' && s.stage !== 'ran_commands';
+  }).map(function(s) {
+    return row(FUNNEL_LABELS[s.stage] || s.stage, s.day, s.week, FUNNEL_DETAILS[s.stage]);
+  });
+  tb.innerHTML = activityRows.concat(transferRows, sharingRows).join('');
+  meta.textContent = 'Counts overlap; not a conversion rate · computed ' + fmtShortTime(d.at) +
     (d.available ? '' : ' (stale)');
 }
 
@@ -4440,6 +4489,13 @@ function campaignDisplayName(c) {
   return c.name || (c.suggestedName ? c.suggestedName + ' (suggested)' : c.id);
 }
 
+function campaignLinkText(c) {
+  const links = c.observedLinks || {};
+  const counts = ['ssh_key', 'payload', 'script'].filter(function (kind) { return links[kind] > 0; })
+    .map(function (kind) { return fmt(links[kind]) + ' ' + {ssh_key:'SSH key', payload:'payload hash', script:'exact script'}[kind] + (links[kind] === 1 ? '' : 's'); });
+  return counts.length ? counts.join(' · ') : 'No cross-cluster evidence';
+}
+
 async function refreshCampaigns() {
   try {
     const r = await fetch('/api/intel/campaigns?_=' + Date.now(), { cache: 'no-store' });
@@ -4456,9 +4512,38 @@ async function refreshCampaigns() {
       const name = campaignDisplayName(c);
       return '<tr data-campaign="' + esc(c.id) + '">' +
         '<td><button type="button" class="row-open">' + esc(name) + '</button></td><td class="num">' + fmt(c.actors) + '</td><td class="num">' + fmt(c.ips) + '</td><td class="num">' + fmt(c.sessions) + '</td>' +
-        '<td>' + esc((c.kinds || []).map(kindLabel).join(', ')) + '</td><td class="range">' + esc(shortTime(c.firstSeen)) + ' → ' + esc(shortTime(c.lastSeen)) + '</td></tr>';
+        '<td>' + esc(campaignLinkText(c)) + '</td><td class="range">' + esc(shortTime(c.firstSeen)) + ' → ' + esc(shortTime(c.lastSeen)) + '</td></tr>';
     }).join('');
   } catch (_) {}
+}
+
+let behaviorLeadRequest = 0;
+async function refreshBehaviorLeads() {
+  if (!document.getElementById('panel-behavior-leads').open) return;
+  const request = ++behaviorLeadRequest;
+  const win = Filters.window || '30d';
+  const table = document.querySelector('#behavior-leads-table tbody');
+  const meta = document.getElementById('behavior-leads-meta');
+  table.innerHTML = '<tr><td colspan="6" class="empty">Loading…</td></tr>';
+  try {
+    const r = await fetch('/api/intel/behavior-leads?limit=15&window=' + encodeURIComponent(win), {cache:'no-store'});
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const data = await r.json();
+    if (request !== behaviorLeadRequest) return;
+    const leads = data.leads || [];
+    meta.textContent = 'Top repeated exact scripts · ' + win + ' window · neither a campaign nor an operator identification';
+    table.innerHTML = leads.length ? leads.map(function (lead) {
+      return '<tr data-script="' + esc(lead.fingerprint) + '"><td><button type="button" class="row-open">' +
+        esc(lead.fingerprint.slice(0, 16)) + '</button></td><td class="num">' + fmt(lead.sessions) +
+        '</td><td class="num">' + fmt(lead.ips) + '</td><td class="num">' + fmt(lead.actors) + '</td><td class="num">' +
+        fmt(lead.supportingPayloads || 0) + '</td><td class="range">' + esc(shortTime(lead.firstSeen)) +
+        ' → ' + esc(shortTime(lead.lastSeen)) + '</td></tr>';
+    }).join('') : '<tr><td colspan="6" class="empty">No qualifying unassigned patterns in this window</td></tr>';
+  } catch (err) {
+    if (request !== behaviorLeadRequest) return;
+    meta.textContent = 'Unassigned patterns unavailable for the ' + win + ' window';
+    table.innerHTML = '<tr><td colspan="6" class="empty">' + esc(err.message) + ' · close and reopen to retry</td></tr>';
+  }
 }
 
 async function refreshScripts() {
@@ -5116,6 +5201,8 @@ function rowOpens(table, attr, fn) {
 }
 rowOpens('#campaigns-table', 'data-campaign', openCampaign);
 rowOpens('#scripts-table', 'data-script', openScript);
+rowOpens('#behavior-leads-table', 'data-script', openScript);
+document.getElementById('panel-behavior-leads').addEventListener('toggle', refreshBehaviorLeads);
 // Actor-detail campaign badges (rendered by loadActorDetail): one delegated
 // listener, registered once, since #detail-cmds is re-rendered per actor.
 document.getElementById('detail-cmds').addEventListener('click', function (e) {
@@ -5124,6 +5211,7 @@ document.getElementById('detail-cmds').addEventListener('click', function (e) {
 });
 refreshCampaigns(); refreshScripts();
 // ==== end campaigns and scripts ==================================
+onWindowChange('view-red', refreshBehaviorLeads);
 
 // ==== Slice G: payload library ====================================
 function fmtSize(b) {
@@ -5220,6 +5308,13 @@ async function checkVT(sha, btn) {
   }
 }
 
+function payloadTransferLabel(direction) {
+  if (direction === 'upload') return 'Upload';
+  if (direction === 'download') return 'Download';
+  if (direction === 'both') return 'Upload + download';
+  return 'Not recorded';
+}
+
 function renderPayloads(data) {
   const tb = document.querySelector('#payloads-table tbody');
   const meta = document.getElementById('payloads-meta');
@@ -5234,7 +5329,7 @@ function renderPayloads(data) {
   renderPending(data);
 
   if (!data.rows || data.rows.length === 0) {
-    tb.innerHTML = '<tr><td colspan="8"><div class="empty">No payload hashes observed in this window</div></td></tr>';
+    tb.innerHTML = '<tr><td colspan="9"><div class="empty">No payload hashes observed in this window</div></td></tr>';
     return;
   }
   let html = '';
@@ -5266,6 +5361,7 @@ function renderPayloads(data) {
       '<td title="' + escHtml(sha) + '">' + escHtml(shaShort) + '</td>' +
       '<td class="num">' + fmtSize(p.sizeBytes) + '</td>' +
       '<td class="num">' + fan + '</td>' +
+      '<td>' + payloadTransferLabel(p.transfer) + '</td>' +
       '<td>' + url + '</td>' +
       '<td>' + escHtml(p.actor || '—') + '</td>' +
       '<td><span class="pl-' + escHtml(status) + '">' + escHtml(status) + '</span></td>' +
@@ -5442,7 +5538,8 @@ function renderPayloadDetail(d) {
     '<span class="pm-k">size</span>'     + '<span class="pm-v">'       + fmtSize(d.sizeBytes) + (d.sizeMismatch ? ' <span style="color:var(--warn)">(disk: ' + fmtSize(d.diskSizeBytes) + ')</span>' : '') + '</span>' +
     '<span class="pm-k">magic</span>'    + '<span class="pm-v magic">' + escHtml(insp.magic || '—') + '</span>' +
     '<span class="pm-k">mime</span>'     + '<span class="pm-v">'       + escHtml(insp.mimeHint || '—') + '</span>' +
-    '<span class="pm-k">origin</span>'   + '<span class="pm-v">'       + escHtml(d.origin || '—') + '</span>' +
+    '<span class="pm-k">archive origin</span>' + '<span class="pm-v">' + escHtml(d.origin === 'cowrie_file_download' ? 'Cowrie file capture' : (d.origin || '—')) + '</span>' +
+    '<span class="pm-k">Cowrie transfer (retained history)</span>' + '<span class="pm-v">' + payloadTransferLabel(d.transfer) + '</span>' +
     '<span class="pm-k">url</span>'      + '<span class="pm-v">'       + escHtml(d.url || '—') + '</span>' +
     '<span class="pm-k">status</span>'   + '<span class="pm-v">'       + escHtml(d.status || '—') + '</span>' +
     '<span class="pm-k">actor</span>'    + '<span class="pm-v">'       + escHtml(d.actor || '—') + '</span>' +
@@ -5493,7 +5590,7 @@ pollEvery(30000, function() {
 if (readTabFromHash() === 'red') refreshPayloads();
 
 // ==== Slice H: credential wordlist export =========================
-const WL = { kind: 'users' };
+const WL = { kind: 'users', request: 0, qualityRequest: 0 };
 
 function renderWordlist(data) {
   const box = document.getElementById('wl-preview');
@@ -5507,7 +5604,8 @@ function renderWordlist(data) {
   let html = '';
   data.entries.slice(0, 50).forEach(function(e, i) {
     const value = data.kind === 'combos'
-      ? (escHtml(e.username || '') + ':' + escHtml(e.password || ''))
+      ? ('User <code>' + escHtml(JSON.stringify(e.username)) + '</code> · Password <code>' +
+         escHtml(JSON.stringify(e.password)) + '</code>')
       : escHtml(e.username || e.password || '');
     html += '<div class="wl-row">' +
       '<span class="wl-rank">' + (i+1) + '</span>' +
@@ -5521,21 +5619,63 @@ function renderWordlist(data) {
 async function refreshWordlist() {
   const window = Filters.window || '30d';
   const kind = WL.kind;
+  const seq = ++WL.request;
   const dl = document.getElementById('wl-dl');
-  dl.onclick = function (e) {
-    e.preventDefault(); e.stopPropagation();
-    downloadWithAuth('/api/intel/wordlist?kind=' + kind + '&format=txt&window=' + encodeURIComponent(window),
-                     'shardlure-wordlist-' + kind + '.txt');
-  };
+  const meta = document.getElementById('wl-meta');
+  const box = document.getElementById('wl-preview');
+  const url = '/api/intel/wordlist?kind=' + encodeURIComponent(kind) + '&window=' + encodeURIComponent(window);
+  if (dl.dataset.scope !== url) dl.disabled = true;
   try {
-    const r = await fetch('/api/intel/wordlist?kind=' + kind + '&format=json&limit=50&window=' +
-                         encodeURIComponent(window) + '&_=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) return;
+    const r = await fetch(url + '&format=json&limit=50', {cache:'no-store'});
+    if (!r.ok) {
+      if (seq !== WL.request) return;
+      dl.disabled = true;
+      meta.textContent = r.status === 403 ? 'Locked: set a dashboard token in Settings'
+        : r.status === 401 ? 'Dashboard authentication required' : 'Credential preview unavailable (HTTP ' + r.status + ')';
+      box.replaceChildren();
+      return;
+    }
     const data = await r.json();
-    if (kind !== WL.kind || window !== (Filters.window || '30d')) return;
+    if (seq !== WL.request) return;
     renderWordlist(data);
-  } catch (_) {}
+    dl.dataset.scope = url;
+    dl.disabled = data.total === 0;
+    dl.onclick = function (e) {
+      e.preventDefault(); e.stopPropagation();
+      downloadWithAuth(url + '&format=txt', 'shardlure-wordlist-' + kind + '.txt');
+    };
+  } catch (_) {
+    if (seq !== WL.request) return;
+    dl.disabled = true;
+    meta.textContent = 'Credential preview unavailable';
+    box.replaceChildren();
+  }
 }
+
+async function refreshCredentialQuality() {
+  if (!document.getElementById('wl-quality').open) return;
+  const seq = ++WL.qualityRequest;
+  const target = document.getElementById('wl-quality-counts');
+  const window = Filters.window || '30d';
+  target.textContent = 'Checking ' + window + ' coverage…';
+  try {
+    const r = await fetch('/api/intel/wordlist?format=quality&window=' + encodeURIComponent(window), {cache:'no-store'});
+    if (seq !== WL.qualityRequest) return;
+    if (!r.ok) {
+      target.textContent = r.status === 403 || r.status === 401 ? 'A dashboard token is required' : 'Coverage unavailable';
+      return;
+    }
+    const q = await r.json();
+    if (seq !== WL.qualityRequest) return;
+    target.textContent = window + ' window · Cowrie auth: ' + fmt(q.cowrieAuthEvents) + ' · Host SSH auth: ' + fmt(q.journalAuthEvents) +
+      ' (no recorded passwords) · Explicitly blank: ' + fmt(q.explicitBlankPasswords) + ' (' + fmt(q.blankWithKnownUser) + ' with known username)' +
+      ' · Cowrie password missing: ' + fmt(q.unrecordedPasswords) + ' · Password state unreadable: ' + fmt(q.unreadablePasswordState) +
+      ' · Unknown username: ' + fmt(q.unknownUserEvents) + ' · Ambiguous TXT pairs: ' + fmt(q.ambiguousTxtPairs);
+  } catch (_) {
+    if (seq === WL.qualityRequest) target.textContent = 'Coverage unavailable';
+  }
+}
+document.getElementById('wl-quality').addEventListener('toggle', refreshCredentialQuality);
 
 document.querySelectorAll('.wl-kind').forEach(function(b) {
   b.addEventListener('click', function() {
@@ -5549,9 +5689,14 @@ document.querySelectorAll('.wl-kind').forEach(function(b) {
 const _setActiveForWL = setActiveView;
 setActiveView = function(name) {
   _setActiveForWL(name);
-  if (name === 'red') refreshWordlist();
+  if (name === 'red') {
+    refreshWordlist();
+    refreshCredentialQuality();
+    refreshBehaviorLeads();
+  }
 };
 onWindowChange('view-red', refreshWordlist);
+onWindowChange('view-red', refreshCredentialQuality);
 pollEvery(30000, function() {
   if (document.getElementById('view-red').classList.contains('active')) refreshWordlist();
 });
@@ -6189,42 +6334,6 @@ function renderGeo(countries) {
   }).join('');
 }
 
-function renderGauge(threat) {
-  /* The gauge is scored SERVER-SIDE now (internal/web/threat.go). It used to be
-   * computed here from all-time cumulative totals, which made it a ratchet:
-   * volume and diversity saturated their 25-point caps within weeks and the
-   * score then sat at a constant 52 for months. Scoring lives in Go so the
-   * calibration is unit-tested against real history instead of being arithmetic
-   * buried in a template. This function only draws. */
-  if (!threat) return;                       // keep the last reading on a hiccup
-  var score = Math.max(0, Math.min(100, threat.score || 0));
-  var level = score <= 20 ? 2 : score <= 45 ? 3 : score <= 70 ? 4 : 5;
-  var label = String(threat.label || '');
-  label = label ? label.charAt(0) + label.slice(1).toLowerCase() : '';
-  document.getElementById('threat-gauge').dataset.level = level;
-  document.getElementById('gauge-fill').style.width = score + '%';
-  document.getElementById('gauge-val').textContent = score;
-  document.getElementById('gauge-lbl').textContent = label;
-  var bar = document.getElementById('gauge-bar');
-  bar.setAttribute('aria-valuenow', score);
-  bar.setAttribute('aria-valuetext', score + ' of 100, ' + label.toLowerCase());
-
-  var bd=document.getElementById('gauge-breakdown');
-  if(!bd) return;
-  var rows=(threat.components||[]).map(function(c){
-    /* A capped factor is flagged: at the ceiling further escalation cannot show
-     * up in the score, which is exactly the failure the old gauge hid. */
-    var cap = c.capped ? ' title="at ceiling: further escalation will not raise this factor"' : '';
-    var mark = c.capped ? ' \u2191' : '';
-    return '<div class="gb-row"'+cap+'><span>'+esc(c.label)+'</span>'+
-           '<span class="gb-val">'+c.score+'/'+c.max+mark+'</span></div>';
-  }).join('');
-  /* Footer reports the WINDOW, not all-time totals. The old widget printed
-   * lifetime events beside a score, implying the score described them. */
-  bd.innerHTML = rows +
-    '<div class="gb-row gb-foot"><span>last '+(threat.windowHours||24)+'h \u00b7 '+fmt(threat.events||0)+' events \u00b7 '+
-      fmt(threat.uniqueIps||0)+' IPs</span></div>';
-}
 
 function renderRadar(rows) {
   var el=document.getElementById('radar-bars');
@@ -6246,10 +6355,20 @@ function renderRadar(rows) {
 
 async function refreshCreds() {
   try {
-    var pw = await fetch('/api/intel/wordlist?kind=passwords&window='+Filters.window+'&limit=8&format=json&_='+Date.now()).then(function(r){return r.json()});
-    var us = await fetch('/api/intel/wordlist?kind=users&window='+Filters.window+'&limit=8&format=json&_='+Date.now()).then(function(r){return r.json()});
-    renderCreds(pw.entries||[], us.entries||[]);
-  } catch(_){}
+    const query = '&limit=8&format=json&window=' + encodeURIComponent(Filters.window);
+    const [pw, us] = await Promise.all(['passwords', 'users'].map(function (kind) {
+      return fetch('/api/intel/wordlist?kind=' + kind + query, {cache:'no-store'});
+    }));
+    if (!pw.ok || !us.ok) {
+      renderCreds([], []);
+      const el = document.getElementById('cred-pw');
+      if (pw.status === 403 || us.status === 403) el.textContent = 'Set a dashboard token in Settings';
+      else if (pw.status === 401 || us.status === 401) el.textContent = 'Dashboard authentication required';
+      return;
+    }
+    const [passwords, users] = await Promise.all([pw.json(), us.json()]);
+    renderCreds(passwords.entries || [], users.entries || []);
+  } catch (_) { renderCreds([], []); }
 }
 function renderCreds(pws, uss) {
   function col(el,items,fld){

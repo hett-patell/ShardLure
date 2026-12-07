@@ -7,10 +7,25 @@ import (
 
 // FunnelWindow is one window of the payload funnel, copied from the store by
 // the caller (this package must not depend on store).
+//
+// The transfer/activity fields are telemetry, not funnel stages: they are
+// exposed through /api/intel/funnel as separate structured objects so the
+// fixed shardlure_payload_funnel stage contract (and the sequence it implies)
+// stays unchanged.
 type FunnelWindow struct {
-	Connected, LoggedIn, RanCommands, DownloadAttempt int64
-	Captured, NewPayloads                             int64
-	SharedBazaar, SharedURLhaus, SharedThreatFox      int64
+	Connected, AuthFailed, LoggedIn, RanCommands, Tunnel, DownloadAttempt int64
+	Captured, NewPayloads                                                 int64
+	SharedBazaar, SharedURLhaus, SharedThreatFox                          int64
+
+	// Cowrie file events in the window, classified by direction and capture
+	// outcome. Pending includes untracked events (no capture job) plus
+	// pending/retry/leased jobs; Rejected groups rejected and failed jobs.
+	UploadEvents, DownloadEvents                        int64
+	UploadArchived, UploadPending, UploadRejected       int64
+	DownloadArchived, DownloadPending, DownloadRejected int64
+
+	// Distinct non-empty actual result hashes among archived jobs only.
+	UploadHashes, DownloadHashes int64
 }
 
 // FunnelStage is one fixed, ordered stage name and its count. Names are

@@ -158,21 +158,21 @@ func TestSuggestionsUseEvidenceFromTheReportedIP(t *testing.T) {
 	agg := &models.AggregatedActor{
 		Actor: &models.Actor{
 			ID: actorID, Source: models.SourceCowrie, PrimaryIP: targetIP,
-			Playbook: "fast_dictionary_spray", ProbeScore: 95, EventCount: 65,
-			UniqueUsers: 5, AttemptsPerHour: 120, FirstSeen: now.Add(-time.Hour), LastSeen: now,
+			Playbook: "fast_dictionary_spray", ProbeScore: 95, EventCount: 405,
+			UniqueUsers: 4, AttemptsPerHour: 120, FirstSeen: now.Add(-time.Hour), LastSeen: now,
 		},
 		IPs: map[string]models.IPStat{
 			targetIP:  {Count: 5, First: now.Add(-10 * time.Minute), Last: now},
-			siblingIP: {Count: 60, First: now.Add(-time.Hour), Last: now},
+			siblingIP: {Count: 400, First: now.Add(-time.Hour), Last: now},
 		},
-		Users: map[string]int{"root": 30, "admin": 20, "oracle": 10, "postgres": 5},
+		Users: map[string]int{"root": 105, "admin": 100, "oracle": 100, "postgres": 100},
 	}
-	events := make([]*models.Event, 0, 65)
+	events := make([]*models.Event, 0, 405)
 	for i := 0; i < 5; i++ {
 		events = append(events, &models.Event{TS: now.Add(-time.Duration(i) * time.Minute), Source: models.SourceCowrie, Kind: models.KindFailedPass, SrcIP: targetIP, Username: "root", HASSH: "per-ip-evidence", ActorID: actorID})
 	}
-	for i := 0; i < 60; i++ {
-		events = append(events, &models.Event{TS: now.Add(-time.Duration(i) * time.Minute), Source: models.SourceCowrie, Kind: models.KindFailedPass, SrcIP: siblingIP, Username: []string{"root", "admin", "oracle", "postgres"}[i%4], HASSH: "per-ip-evidence", ActorID: actorID})
+	for i := 0; i < 400; i++ {
+		events = append(events, &models.Event{TS: now.Add(-time.Duration(i) * time.Second), Source: models.SourceCowrie, Kind: models.KindFailedPass, SrcIP: siblingIP, Username: []string{"root", "admin", "oracle", "postgres"}[i%4], HASSH: "per-ip-evidence", ActorID: actorID})
 	}
 	if err := st.AppendEventsAndUpsertActorsAgg(events, []*models.AggregatedActor{agg}); err != nil {
 		t.Fatalf("seed: %v", err)
@@ -194,7 +194,7 @@ func TestSuggestionsUseEvidenceFromTheReportedIP(t *testing.T) {
 			t.Fatalf("suggested %s from sibling-owned evidence: %+v", targetIP, sg)
 		}
 	}
-	if got.Total != 0 {
-		t.Fatalf("vetted total = %d, want 0: target has only five one-user events", got.Total)
+	if got.Total != 1 || len(got.Suggestions) != 1 || got.Suggestions[0].SrcIP != siblingIP || got.Suggestions[0].EventCount != 400 || got.Suggestions[0].UniqueUsers != 4 {
+		t.Fatalf("only the non-primary IP with its own qualifying evidence should appear: %+v", got)
 	}
 }

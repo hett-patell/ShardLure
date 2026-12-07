@@ -86,19 +86,7 @@ func CowrieActorID(srcIP, hassh string) string {
 	return "cowrie:" + suffix
 }
 
-// AssignJournalActorIDs stamps ActorID on every non-admin journal event in
-// the slice. Admin events are intentionally left blank so the join in the
-// dashboard never associates real operators with an attacker actor.
-func AssignJournalActorIDs(events []*models.Event, adminIPs *netmatch.Set) {
-	for _, e := range events {
-		if e == nil || e.SrcIP == "" || adminIPs.Has(e.SrcIP) {
-			continue
-		}
-		e.ActorID = JournalActorID(e.SrcIP)
-	}
-}
-
-// AssignCowrieActorIDs is the cowrie analogue of AssignJournalActorIDs.
+// AssignCowrieActorIDs stamps the cluster identity before persistence.
 func AssignCowrieActorIDs(events []*models.Event, adminIPs *netmatch.Set) {
 	for _, e := range events {
 		if e == nil || e.SrcIP == "" || adminIPs.Has(e.SrcIP) {

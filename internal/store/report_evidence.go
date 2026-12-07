@@ -2,51 +2,106 @@ package store
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/networkshard/shardlure/pkg/models"
 )
 
-// IterateReportEvidence reads only first-hand observations of the named IP
-// and source, inside the reporting window. The IP index bounds the scan;
-// julianday handles legacy offset and variable-precision timestamps.
-// Rows are grouped by case-sensitive username so consumers need only retain
-// the previous username to accumulate exact distinct-user signals. SQLite's
-// sorter can spill to disk; no username index adds write overhead to ingest.
-func (s *Store) IterateReportEvidence(source models.Source, ip string, since, until time.Time, fn func(*models.Event)) error {
-	return s.IterateReportEvidenceContext(context.Background(), source, ip, since, until, fn)
+// ReportEvidenceRow folds observations with identical classification inputs.
+// Event carries the representative fields and the minimum ID (first banner).
+type ReportEvidenceRow struct {
+	Event              models.Event
+	First, Last        time.Time
+	Count, RecentCount int
 }
 
-func (s *Store) IterateReportEvidenceContext(ctx context.Context, source models.Source, ip string, since, until time.Time, fn func(*models.Event)) error {
-	if err := ctx.Err(); err != nil {
-		return err
+// IterateReportEvidence groups direct evidence by IP, source, and username.
+// The result is borrowed during fn. For a large pool a single time-indexed
+// pass costs less than revisiting the entire history of each target by IP.
+func (s *Store) IterateReportEvidence(ctx context.Context, ips []string, since, recentSince, until time.Time, fn func(*ReportEvidenceRow)) error {
+	for len(ips) != 0 {
+		n := min(len(ips), reportIPLimit)
+		if err := s.reportEvidencePage(ctx, ips[:n], since, recentSince, until, fn); err != nil {
+			return err
+		}
+		ips = ips[n:]
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT id, ts, kind, COALESCE(username,''), COALESCE(ssh_client,''), COALESCE(command,'')
-FROM events WHERE src_ip=? AND source=? AND COALESCE(actor_id,'')<>''
-AND julianday(ts)>=julianday(?) AND julianday(ts)<=julianday(?)
-ORDER BY COALESCE(username,'') COLLATE BINARY, id`, ip, source, captureTime(since), captureTime(until))
+	return ctx.Err()
+}
+
+const reportEvidenceColumns = "id, src_ip, source, username, kind, ssh_client, command, sha256"
+const reportEvidenceTime = "(CASE WHEN ts_unix_ns IS NULL THEN " + legacyEventTimeSQL + " ELSE ts END)"
+
+func reportEvidenceQuery(ips []string, byTime bool) string {
+	var params strings.Builder
+	for i := range ips {
+		if i != 0 {
+			params.WriteByte(',')
+		}
+		params.WriteByte('?')
+		params.WriteString(strconv.Itoa(i + 4))
+	}
+	filter := "src_ip IN (" + params.String() + ") AND actor_id<>'' AND source IN ('journal','cowrie')"
+	var scoped string
+	if byTime {
+		// The native side seeks both bounds. Legacy normalization is separate
+		// so sparse pre-v20 rows don't turn an indexed range into a CASE scan.
+		scoped = "SELECT " + reportEvidenceColumns + ",ts AS observed FROM events INDEXED BY idx_events_ts " +
+			"WHERE ts_unix_ns IS NOT NULL AND ts BETWEEN ?1 AND ?2 AND " + filter +
+			" UNION ALL SELECT " + reportEvidenceColumns + "," + legacyEventTimeSQL + " AS observed FROM events INDEXED BY idx_events_legacy_ts " +
+			"WHERE ts_unix_ns IS NULL AND " + filter + " AND " + legacyEventTimeSQL + " BETWEEN ?1 AND ?2"
+	} else {
+		scoped = "SELECT " + reportEvidenceColumns + "," + reportEvidenceTime + " AS observed FROM events INDEXED BY idx_events_ip " +
+			"WHERE " + filter + " AND " + reportEvidenceTime + " BETWEEN ?1 AND ?2"
+	}
+	return "WITH observed_events AS (" + scoped + `) SELECT
+src_ip, source, COALESCE(username,'') COLLATE BINARY,
+CASE WHEN source='cowrie' THEN kind ELSE '' END,
+COALESCE(CASE WHEN source='cowrie' THEN ssh_client END,''),
+COALESCE(CASE WHEN source='cowrie' AND kind='command' THEN command END,''),
+COALESCE(CASE WHEN source='cowrie' THEN sha256 END,''),
+MIN(id), MIN(observed), MAX(observed), COUNT(*), SUM(observed >= ?3)
+FROM observed_events GROUP BY 1,2,3,4,5,6,7 ORDER BY 1,2 DESC,3`
+}
+
+func (s *Store) reportEvidencePage(ctx context.Context, ips []string, since, recentSince, until time.Time, fn func(*ReportEvidenceRow)) error {
+	args := make([]any, 0, len(ips)+3)
+	args = append(args, formatFixedUTC(since), formatFixedUTC(until), formatFixedUTC(recentSince))
+	for _, ip := range ips {
+		args = append(args, ip)
+	}
+	// Single-IP and explicitly selected batches (up to 15) stay IP-scoped.
+	rows, err := s.db.QueryContext(ctx, reportEvidenceQuery(ips, len(ips) > 15), args...)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	var r ReportEvidenceRow
+	e := &r.Event
 	for rows.Next() {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		e := &models.Event{Source: source, SrcIP: ip}
-		var ts string
-		if err := rows.Scan(&e.ID, &ts, &e.Kind, &e.Username, &e.SSHClient, &e.Command); err != nil {
+		var first, last string
+		if err := rows.Scan(&e.SrcIP, &e.Source, &e.Username, &e.Kind, &e.SSHClient, &e.Command, &e.SHA256, &e.ID, &first, &last, &r.Count, &r.RecentCount); err != nil {
 			return err
 		}
-		e.TS, err = parseTime(ts)
+		r.First, err = parseTime(first)
 		if err != nil {
 			return err
 		}
-		if !e.TS.Before(since) && !e.TS.After(until) {
-			fn(e)
-			if err := ctx.Err(); err != nil {
+		r.Last = r.First
+		if first != last {
+			r.Last, err = parseTime(last)
+			if err != nil {
 				return err
 			}
+		}
+		fn(&r)
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 	}
 	return rows.Err()

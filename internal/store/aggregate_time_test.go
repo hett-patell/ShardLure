@@ -166,24 +166,21 @@ func TestAggregateFractionBoundaries(t *testing.T) {
 	}
 }
 
-func TestAggregateWindowActivityUsesInstants(t *testing.T) {
+func TestSensorActivityWindowUsesInstants(t *testing.T) {
 	st := newTestStore(t, "activity-instants.db")
 	aggregateTimeEvent(t, st, "2026-09-21T10:59:59.999999999+01:00", false, models.KindCommand, nil)
 	aggregateTimeEvent(t, st, "2026-09-21T10:00:00Z", true, models.KindAccepted, nil)
 	aggregateTimeEvent(t, st, "2026-09-21T04:00:00.000000001-06:00", false, models.KindCommand, nil)
 	aggregateTimeEvent(t, st, "2026-09-21T10:00:00.5Z", true, models.KindFileDown, nil)
 	aggregateTimeEvent(t, st, "2026-09-21T10:00:00.900000001Z", false, models.KindFileUp, nil)
+	aggregateTimeEvent(t, st, "2026-09-21T11:00:01+01:00", false, models.KindTunnel, nil)
 	since := time.Date(2026, 9, 21, 10, 0, 0, 0, time.UTC)
-	got, err := st.WindowActivitySince(since)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got.Events != 4 || got.UniqueIPs != 1 || got.Accepted != 1 || got.Commands != 1 || got.Downloads != 2 {
-		t.Fatalf("activity=%+v", got)
-	}
-	empty, err := st.WindowActivitySince(since.Add(time.Hour))
-	if err != nil || empty.Events != 0 || empty.Accepted != 0 || empty.Commands != 0 || empty.Downloads != 0 {
-		t.Fatalf("empty=%+v err=%v", empty, err)
+	until := since.Add(time.Second)
+	got, err := st.WindowActivityBetween(since, until)
+	want := WindowActivity{Since: since, Until: until,
+		Cowrie: CowrieActivity{Accepted: 1, Commands: 1, Upload: 1, Download: 1}}
+	if err != nil || got != want {
+		t.Fatalf("activity = %+v, %v; want %+v", got, err, want)
 	}
 }
 
@@ -353,7 +350,8 @@ func TestAggregateReadersRejectMalformedLegacyTimeWithoutDisclosure(t *testing.T
 		{"passwords", models.KindFailedPass, func(s *Store) error { _, e := s.TopPasswordsSince(since, 1); return e }},
 		{"combos", models.KindFailedPass, func(s *Store) error { _, e := s.TopCombosSince(since, 1); return e }},
 		{"distinct", models.KindFailedPass, func(s *Store) error { _, e := s.DistinctCredentialCount("username", since); return e }},
-		{"activity", models.KindCommand, func(s *Store) error { _, e := s.WindowActivitySince(since); return e }},
+		{"activity", models.KindCommand, func(s *Store) error { _, e := s.WindowActivityBetween(since, since.Add(time.Hour)); return e }},
+		{"activity-baseline", models.KindConnect, func(s *Store) error { _, e := s.ReadActivityBaseline(t.Context(), since); return e }},
 		{"hours", models.KindCommand, func(s *Store) error { _, e := s.HourlyEventCounts(72); return e }},
 		{"hour-kinds", models.KindCommand, func(s *Store) error { _, e := s.HourlyEventCountsByKind(72); return e }},
 		{"tunnels", models.KindTunnel, func(s *Store) error { _, e := s.TopTunnelTargets(since, 1); return e }},

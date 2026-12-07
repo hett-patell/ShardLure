@@ -328,11 +328,6 @@ func (s *Store) ResearchCoveredCowrie(ctx context.Context, since, until time.Tim
 	return covered, err
 }
 
-// CowrieActivity counts distinct eligible sessions for each observed signal.
-type CowrieActivity struct {
-	Connected, Accepted, Commands, Upload, Download, Tunnel int
-}
-
 // ResearchHourActivity is one UTC hour of source-scoped event aggregates. A
 // session is counted once per hour for each signal it contributed to.
 type ResearchHourActivity struct {
@@ -341,14 +336,16 @@ type ResearchHourActivity struct {
 	JournalAccepted int
 }
 
-// ResearchHourActivityBetween groups exact event times into UTC hours. Zero
-// counts describe quiet hours only after the caller verifies coverage.
+// ResearchHourActivityBetween groups the same eligible signals as
+// WindowActivityBetween into UTC hours using the exact event time column. It is
+// a bounded aggregate for the coverage/sensor views; zeros mean a covered quiet
+// hour, never that an unobserved hour was quiet.
 func (s *Store) ResearchHourActivityBetween(ctx context.Context, since, until time.Time) ([]ResearchHourActivity, error) {
 	since, until = since.UTC(), until.UTC()
 	if !until.After(since) || until.Sub(since) > ResearchCoverageMaxWindow {
 		return nil, ErrResearchCoverageWindow
 	}
-	predicate := "(source='cowrie' AND actor_id<>'' AND session_id<>'' AND kind IN ('connect','accepted','command','file_upload','file_download','tunnel'))" +
+	predicate := "(" + cowrieActivityScope + " AND kind IN ('connect','accepted','command','file_upload','file_download','tunnel'))" +
 		" OR (source='journal' AND kind='accepted')"
 	window, args := globalEventTimeBranches("source,kind,session_id", &since, predicate, nil)
 	rows, err := s.db.QueryContext(ctx, `SELECT substr(exact_ts,1,13) AS hour,

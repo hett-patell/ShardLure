@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"time"
+
+	"github.com/networkshard/shardlure/internal/observability"
 )
 
 type funnelStageJSON struct {
@@ -12,10 +14,75 @@ type funnelStageJSON struct {
 	Week  int64  `json:"week"`
 }
 
+// funnelDirectionJSON is one direction's transfer telemetry. Pending includes
+// events with no capture job (untracked) plus pending/retry/leased jobs;
+// ArchivedHashes counts distinct actual result hashes among archived jobs
+// only, never attacker-declared expected hashes.
+type funnelDirectionJSON struct {
+	Events         int64 `json:"events"`
+	Archived       int64 `json:"archived"`
+	Pending        int64 `json:"pending"`
+	Rejected       int64 `json:"rejected"`
+	ArchivedHashes int64 `json:"archivedHashes"`
+}
+
+type funnelTransferJSON struct {
+	Uploads   funnelDirectionJSON `json:"uploads"`
+	Downloads funnelDirectionJSON `json:"downloads"`
+}
+
+// funnelActivityJSON counts session activity separately from the funnel
+// stages: authFailed is sessions with a failed login attempt, accepted is
+// sessions that logged in, commands is sessions that ran a command, and
+// tunnels is sessions with Cowrie direct-tcpip events. These are independent
+// observations, so the client must not read them as a sequential funnel.
+type funnelActivityJSON struct {
+	Connected  int64 `json:"connected"`
+	AuthFailed int64 `json:"authFailed"`
+	Accepted   int64 `json:"accepted"`
+	Commands   int64 `json:"commands"`
+	Tunnels    int64 `json:"tunnels"`
+}
+
+type funnelTelemetryJSON struct {
+	Activity  funnelActivityJSON `json:"activity"`
+	Transfers funnelTransferJSON `json:"transfers"`
+}
+
 type funnelJSON struct {
-	Available bool              `json:"available"`
-	At        string            `json:"at,omitempty"`
-	Stages    []funnelStageJSON `json:"stages"`
+	Available bool                `json:"available"`
+	At        string              `json:"at,omitempty"`
+	Stages    []funnelStageJSON   `json:"stages"`
+	Day       funnelTelemetryJSON `json:"day"`
+	Week      funnelTelemetryJSON `json:"week"`
+}
+
+func funnelTelemetry(w observability.FunnelWindow) funnelTelemetryJSON {
+	return funnelTelemetryJSON{
+		Activity: funnelActivityJSON{
+			Connected:  w.Connected,
+			AuthFailed: w.AuthFailed,
+			Accepted:   w.LoggedIn,
+			Commands:   w.RanCommands,
+			Tunnels:    w.Tunnel,
+		},
+		Transfers: funnelTransferJSON{
+			Uploads: funnelDirectionJSON{
+				Events:         w.UploadEvents,
+				Archived:       w.UploadArchived,
+				Pending:        w.UploadPending,
+				Rejected:       w.UploadRejected,
+				ArchivedHashes: w.UploadHashes,
+			},
+			Downloads: funnelDirectionJSON{
+				Events:         w.DownloadEvents,
+				Archived:       w.DownloadArchived,
+				Pending:        w.DownloadPending,
+				Rejected:       w.DownloadRejected,
+				ArchivedHashes: w.DownloadHashes,
+			},
+		},
+	}
 }
 
 // handleIntelFunnel serves the payload funnel the live sampler last pushed
@@ -33,6 +100,7 @@ func (s *Server) handleIntelFunnel(w http.ResponseWriter, r *http.Request) {
 			// stopped sampler shows "(stale)" here too.
 			out.Available = f.Available(snap.At)
 			out.At = f.At.UTC().Format(time.RFC3339)
+			out.Day, out.Week = funnelTelemetry(f.Day), funnelTelemetry(f.Week)
 			day, week := f.Day.Stages(), f.Week.Stages()
 			for i := range day {
 				out.Stages = append(out.Stages, funnelStageJSON{Stage: day[i].Name, Day: day[i].N, Week: week[i].N})

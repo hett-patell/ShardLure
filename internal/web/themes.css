@@ -327,50 +327,25 @@ tbody tr:last-child td { border-bottom: 0; }
 .heat.h4 { background: var(--heat-4); }
 .heat.h5 { background: var(--heat-5); }
 
-/* Threat level: one straight heat bar, the same scale as everything else. */
-.threat-meter { display: grid; gap: 10px; }
-.threat-read { display: flex; align-items: baseline; gap: 10px; }
-.threat-val { font: 700 var(--fs-2xl)/1 var(--sans); font-variant-numeric: tabular-nums; }
-.threat-of { color: var(--dim); font-size: var(--fs-sm); }
-.threat-lbl { margin-left: auto; font: 600 var(--fs-base)/1 var(--sans); }
-.threat-bar {
-  position: relative;
-  height: 8px;
-  border-radius: 4px;
-  background: var(--glass-2);
-  overflow: hidden;
+.sensor-headline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
 }
-.threat-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 0;
-  border-radius: 4px;
-  background: var(--heat-2);
-  transition: width 0.4s var(--ease-out);
-}
-.threat-meter[data-level="2"] .threat-fill { background: var(--heat-2); }
-.threat-meter[data-level="3"] .threat-fill { background: var(--heat-3); }
-.threat-meter[data-level="4"] .threat-fill { background: var(--heat-4); }
-.threat-meter[data-level="5"] .threat-fill { background: var(--heat-5); }
-/* Only the hot steps colour the label: they clear 4.5:1 as text, the cooler
-   ones do not, so those stay in ink. */
-.threat-meter[data-level="4"] .threat-lbl { color: var(--heat-4); }
-.threat-meter[data-level="5"] .threat-lbl { color: var(--heat-5); }
-.gauge-breakdown {
+.sensor-headline strong { font: 700 var(--fs-xl)/1.2 var(--sans); font-variant-numeric: tabular-nums; }
+.sensor-baseline, .sensor-footer { margin-block: 7px 0; color: var(--dim); font-size: var(--fs-xs); }
+.sensor-signals {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 4px 16px;
-  color: var(--dim);
-  font: var(--fs-xs)/1.4 var(--sans);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 126px), 1fr));
+  gap: 4px 14px;
+  margin-block: 10px;
+  font-size: var(--fs-xs);
 }
-.gauge-breakdown .gb-row { display: flex; justify-content: space-between; gap: 8px; }
-.gauge-breakdown .gb-val { color: var(--text); font-family: var(--mono); font-variant-numeric: tabular-nums; }
-.gauge-breakdown .gb-foot {
-  grid-column: 1 / -1;
-  padding-top: 6px;
-  margin-top: 2px;
-  border-top: 1px solid var(--line-soft);
-}
+.sensor-signals div { display: flex; justify-content: space-between; gap: 6px; }
+.sensor-signals dt { color: var(--dim); }
+.sensor-signals dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.sensor-footer { padding-block-start: 7px; border-top: 1px solid var(--line-soft); }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
