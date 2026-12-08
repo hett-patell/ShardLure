@@ -12,6 +12,8 @@ type ArchiveSample struct {
 	SHA256   string
 	Size     int64
 	Archived time.Time
+	Upload   bool // an exact retained upload event, not protocol attribution
+	Download bool
 }
 
 const researchArchivePredicate = `origin='cowrie_file_download' AND status='fetched'
@@ -20,13 +22,20 @@ AND local_path<>'' AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'`
 // ResearchArchiveSamples returns newest distinct Cowrie archive hashes by
 // archive time. One extra result lets the caller report a bounded sample.
 func (s *Store) ResearchArchiveSamples(ctx context.Context, since, until time.Time, limit int) ([]ArchiveSample, error) {
-	rows, err := s.db.QueryContext(ctx, `WITH recent AS (
-  SELECT id,sha256,size_bytes,created_at,
-    ROW_NUMBER() OVER (PARTITION BY sha256 ORDER BY created_at DESC,id DESC) AS rank
+	rows, err := s.db.QueryContext(ctx, `WITH eligible AS (
+  SELECT id,sha256,size_bytes,created_at,url
   FROM artifacts WHERE created_at>=? AND created_at<? AND `+researchArchivePredicate+`
+), recent AS (
+  SELECT a.sha256,a.size_bytes,a.created_at,a.id,
+    MAX(CASE WHEN e.kind='file_upload' THEN 1 ELSE 0 END) OVER (PARTITION BY a.sha256) AS upload,
+    MAX(CASE WHEN e.kind='file_download' THEN 1 ELSE 0 END) OVER (PARTITION BY a.sha256) AS download,
+    ROW_NUMBER() OVER (PARTITION BY a.sha256 ORDER BY a.created_at DESC,a.id DESC) AS rank
+  FROM eligible a LEFT JOIN events e
+    ON a.url GLOB 'cowrie-event:*' AND e.id=CAST(substr(a.url,14) AS INTEGER)
+    AND a.url='cowrie-event:'||e.id AND e.source='cowrie'
 )
-SELECT sha256,size_bytes,created_at FROM recent WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?`,
-		captureTime(since), captureTime(until), limit)
+SELECT sha256,size_bytes,created_at,upload,download FROM recent
+WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?`, captureTime(since), captureTime(until), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -35,13 +44,56 @@ SELECT sha256,size_bytes,created_at FROM recent WHERE rank=1 ORDER BY created_at
 	for rows.Next() {
 		var row ArchiveSample
 		var raw string
-		if err := rows.Scan(&row.SHA256, &row.Size, &raw); err != nil {
+		if err := rows.Scan(&row.SHA256, &row.Size, &raw, &row.Upload, &row.Download); err != nil {
 			return nil, err
 		}
 		if row.Archived, err = parseTime(raw); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// ResearchUploadCount describes either a wire observation (Protocol set) or
+// the current archive job for a retained upload event (Protocol empty).
+// These populations cannot be joined by order, byte count, or session alone.
+type ResearchUploadCount struct {
+	Day, Protocol, Outcome, Reason string
+	Count                          int
+}
+
+// ResearchUploadDiagnostics groups the exact half-open window by UTC day.
+// Zero observations produce no row; this is not a collection coverage claim.
+func (s *Store) ResearchUploadDiagnostics(ctx context.Context, since, until time.Time) ([]ResearchUploadCount, error) {
+	uploads, args := globalEventTimeBranches("id", &since, "+source='cowrie' AND +kind='file_upload'", nil)
+	args = append(args, formatFixedUTC(until), formatFixedUTC(since), formatFixedUTC(until))
+	rows, err := s.db.QueryContext(ctx, `WITH uploads AS (`+uploads+`)
+SELECT substr(exact_ts,1,10) AS day, '' AS protocol,
+  COALESCE(j.state,CASE WHEN d.event_id IS NULL THEN 'no job' ELSE 'discovery rejected' END) AS state,
+  COALESCE(j.reason,d.reason,'') AS reason, COUNT(*)
+FROM uploads u
+LEFT JOIN capture_file_jobs j ON j.event_id=u.id
+LEFT JOIN capture_discovery_errors d ON d.event_id=u.id
+WHERE exact_ts<?
+GROUP BY 1,3,4
+UNION ALL
+SELECT substr(ts,1,10), value, `+researchTransferDisplayOutcome+`, '', COUNT(*)
+FROM research_sensor_evidence
+WHERE ts>=? AND ts<? AND kind='transfer'
+GROUP BY substr(ts,1,10),value,`+researchTransferDisplayOutcome+`
+ORDER BY 1 DESC,2,3,4`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ResearchUploadCount
+	for rows.Next() {
+		var count ResearchUploadCount
+		if err := rows.Scan(&count.Day, &count.Protocol, &count.Outcome, &count.Reason, &count.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, count)
 	}
 	return out, rows.Err()
 }

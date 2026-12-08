@@ -379,7 +379,7 @@ func TestResearchArchiveDistinctHashesFailuresAndNoJob(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantCounts := []ResearchTransferObservationCount{{"scp", "partial", 2}, {"sftp", "closed_unknown", 1}}
+	wantCounts := []ResearchTransferObservationCount{{"scp", "partial_unknown", 2}, {"sftp", "closed_unknown", 1}}
 	if page.TotalTransfers != 4 || page.ArchivedJobs != 2 || page.TotalTransferObservations != 3 ||
 		!reflect.DeepEqual(page.TransferObservationCounts, wantCounts) || len(page.TransferObservations) != 1 ||
 		page.TransferObservations[0].Protocol != "sftp" || page.TransferObservations[0].Outcome != "closed_unknown" {
