@@ -24,6 +24,11 @@ func (s *Server) handleResearchArchiveIntegrity(w http.ResponseWriter, r *http.R
 		httpError(w, "research archive integrity", err, http.StatusInternalServerError)
 		return
 	}
+	diagnostics, err := s.st.ResearchUploadDiagnostics(r.Context(), since, until)
+	if err != nil {
+		httpError(w, "research upload diagnostics", err, http.StatusInternalServerError)
+		return
+	}
 	more := len(rows) > researchArchiveSampleLimit
 	if more {
 		rows = rows[:researchArchiveSampleLimit]
@@ -35,28 +40,61 @@ func (s *Server) handleResearchArchiveIntegrity(w http.ResponseWriter, r *http.R
 			defer root.Close()
 		}
 	}
-	counts := make(map[string]int)
-	samples := researchTable{Title: "Archive sample", Columns: []string{"SHA-256", "Recorded bytes", "Archive time (UTC)", "ELF check"}}
+	counts := make(map[string][4]int)
+	samples := researchTable{Title: "Archive sample", Columns: []string{"SHA-256", "Recorded bytes", "Archive time (UTC)", "ELF check", "Linked events"}}
 	for _, row := range rows {
 		if r.Context().Err() != nil {
 			return
 		}
 		status := researchArchiveIntegrity(root, row)
-		counts[status]++
-		samples.Rows = append(samples.Rows, researchRow{Cells: []string{row.SHA256, strconv.FormatInt(row.Size, 10), researchTimeCell(row.Archived), status}})
+		direction := archiveDirection(row)
+		n := counts[status]
+		n[direction]++
+		counts[status] = n
+		samples.Rows = append(samples.Rows, researchRow{Cells: []string{
+			row.SHA256, strconv.FormatInt(row.Size, 10), researchTimeCell(row.Archived), status, archiveDirections[direction],
+		}})
 	}
-	summary := researchTable{Title: "File completeness in this sample", Columns: []string{"Result", "Distinct hashes"}}
+	summary := researchTable{Title: "File completeness in this sample", Columns: []string{"Result", "Distinct hashes", "Upload only", "Download only", "Both", "Unknown"}}
 	for _, state := range []string{"Truncated ELF", "ELF: no truncation detected", "ELF: unreadable structure", "Not ELF", "File unavailable", "Archived size differs", "Outside inspection size limit"} {
-		summary.Rows = append(summary.Rows, researchRow{Cells: []string{state, strconv.Itoa(counts[state])}})
+		n := counts[state]
+		summary.Rows = append(summary.Rows, researchRow{Cells: []string{state, strconv.Itoa(n[0] + n[1] + n[2] + n[3]),
+			strconv.Itoa(n[0]), strconv.Itoa(n[1]), strconv.Itoa(n[2]), strconv.Itoa(n[3])}})
 	}
-	note := fmt.Sprintf("Inspected records for the newest %d distinct Cowrie archive hashes in the selected window. This checks retained ELF structure, not transfer success, hash integrity, or share eligibility. A missing file is unknown, not complete.", len(rows))
+	wire := researchTable{Title: "Observed upload outcomes by day", Columns: []string{"Day (UTC)", "Protocol", "Outcome", "Observations"}}
+	jobs := researchTable{Title: "Archive jobs for upload events by day", Columns: []string{"Event day (UTC)", "Job state", "Reason", "Upload events"}}
+	for _, row := range diagnostics {
+		if row.Protocol != "" {
+			wire.Rows = append(wire.Rows, researchRow{Cells: []string{row.Day, row.Protocol, researchTransferOutcomeLabel(row.Outcome), strconv.Itoa(row.Count)}})
+		} else {
+			jobs.Rows = append(jobs.Rows, researchRow{Cells: []string{row.Day, row.Outcome, row.Reason, strconv.Itoa(row.Count)}})
+		}
+	}
+	note := "Wire outcomes count only explicit observations, by UTC day (first and last day may be partial). No observation does not mean no transfer. SFTP close does not prove completion; quota and write errors are local observations, not evidence of sender disconnect. Archive jobs show current states for recorded upload events, not a join to wire outcomes."
+	if len(rows) != 0 {
+		note += fmt.Sprintf(" ELF checks cover the newest %d distinct Cowrie archive hashes in the selected window, not transfer success, hash integrity, or share eligibility. Direction comes only from exact retained event links in that sample's archive window; otherwise it is unknown.", len(rows))
+	} else {
+		note += " No Cowrie archives were recorded in the selected window."
+	}
 	if more {
 		note += " Older archive results were not inspected; this is not a rate for the entire window."
 	}
-	if len(rows) == 0 {
-		note = "No Cowrie archives were recorded in the selected window. There is nothing to inspect."
+	writeResearch(w, researchResponse{Note: note, Tables: []researchTable{wire, jobs, summary, samples}})
+}
+
+var archiveDirections = [...]string{"Upload only", "Download only", "Both", "Unknown"}
+
+func archiveDirection(row store.ArchiveSample) int {
+	switch {
+	case row.Upload && row.Download:
+		return 2
+	case row.Upload:
+		return 0
+	case row.Download:
+		return 1
+	default:
+		return 3
 	}
-	writeResearch(w, researchResponse{Note: note, Tables: []researchTable{summary, samples}})
 }
 
 func researchArchiveIntegrity(root *safefile.Root, row store.ArchiveSample) string {
@@ -174,6 +212,8 @@ func researchTransferOutcomeLabel(state string) string {
 		return "Declared length received"
 	case "partial":
 		return "Shorter than declared"
+	case "partial_unknown":
+		return "Partial reported; declared length unavailable"
 	case "quota":
 		return "Transfer quota reached"
 	case "write_error":
@@ -199,7 +239,11 @@ func researchWireTransfers(archive store.ResearchArchive) (researchTable, resear
 	}
 	detail := researchTable{Title: "Observed upload outcomes", Columns: []string{"Time (UTC)", "Protocol", "Outcome", "Declared bytes", "Received bytes"}}
 	for _, row := range archive.TransferObservations {
-		detail.Rows = append(detail.Rows, researchRow{Cells: []string{row.TS.UTC().Format(time.RFC3339Nano), row.Protocol, researchTransferOutcomeLabel(row.Outcome), researchOptionalBytes(row.DeclaredBytes), researchOptionalBytes(row.ReceivedBytes)}})
+		outcome := row.Outcome
+		if outcome == "partial" && row.DeclaredBytes == nil {
+			outcome = "partial_unknown"
+		}
+		detail.Rows = append(detail.Rows, researchRow{Cells: []string{row.TS.UTC().Format(time.RFC3339Nano), row.Protocol, researchTransferOutcomeLabel(outcome), researchOptionalBytes(row.DeclaredBytes), researchOptionalBytes(row.ReceivedBytes)}})
 	}
 	return summary, detail
 }

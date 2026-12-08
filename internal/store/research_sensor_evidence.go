@@ -202,10 +202,14 @@ func (s *Store) purgeResearchSensorEvidence(ctx context.Context, cutoff time.Tim
 	}
 }
 
+// An SCP observation can report a partial result without a representable
+// declared length. Keep it separate from a measured shortfall.
+const researchTransferDisplayOutcome = `CASE WHEN outcome='partial' AND declared_bytes=-1 THEN 'partial_unknown' ELSE outcome END`
+
 func readResearchTransferObservations(ctx context.Context, tx *sql.Tx, sessionID string, limit int, out *ResearchArchive) error {
-	counts, err := tx.QueryContext(ctx, `SELECT value, outcome, COUNT(*)
+	counts, err := tx.QueryContext(ctx, `SELECT value, `+researchTransferDisplayOutcome+`, COUNT(*)
 FROM research_sensor_evidence WHERE session_id=? AND kind='transfer'
-GROUP BY value, outcome ORDER BY value, outcome`, sessionID)
+GROUP BY 1,2 ORDER BY 1,2`, sessionID)
 	if err != nil {
 		return err
 	}

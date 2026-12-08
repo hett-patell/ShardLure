@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/networkshard/shardlure/internal/settings"
 	"github.com/networkshard/shardlure/internal/store"
+	"github.com/networkshard/shardlure/pkg/models"
 )
 
 func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing.T) {
@@ -51,13 +53,30 @@ func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing
 	if err := os.Symlink(filepath.Join(dir, hash("b")), filepath.Join(dir, hash("e"))); err != nil {
 		t.Fatal(err)
 	}
+	now := time.Now().UTC()
+	recordEvent := func(kind models.EventKind) int64 {
+		t.Helper()
+		e := &models.Event{TS: now, Source: models.SourceCowrie, Kind: kind, SessionID: "same-session"}
+		if err := s.st.InsertEvent(e); err != nil {
+			t.Fatal(err)
+		}
+		return e.ID
+	}
+	up, down := recordEvent(models.KindFileUp), recordEvent(models.KindFileDown)
+	upOnly, downOnly := recordEvent(models.KindFileUp), recordEvent(models.KindFileDown)
 	for _, input := range []struct {
-		key, id string
-		size    int64
+		key, url string
+		size     int64
 	}{
-		{"a", "1", 200}, {"a", "2", 200}, {"b", "3", 256}, {"c", "4", 10}, {"d", "5", 200}, {"e", "6", 256}, {"f", "7", 256},
+		{"a", fmt.Sprintf("cowrie-event:%d", up), 200},
+		{"a", fmt.Sprintf("cowrie-event:%d", down), 200},
+		{"b", fmt.Sprintf("cowrie-event:%d", upOnly), 256},
+		{"c", fmt.Sprintf("cowrie-event:%d", downOnly), 10},
+		{"d", fmt.Sprintf("cowrie-event:%d-extra", up), 200},
+		{"e", "cowrie-event:999", 256},
+		{"f", "cowrie-event:1000", 256},
 	} {
-		if err := s.st.RecordArtifact(store.Artifact{URL: "cowrie-event:" + input.id, SHA256: hash(input.key), LocalPath: "/must/not/echo/this", SizeBytes: input.size, Origin: "cowrie_file_download", Status: "fetched"}); err != nil {
+		if err := s.st.RecordArtifact(store.Artifact{URL: input.url, SHA256: hash(input.key), LocalPath: "/must/not/echo/this", SizeBytes: input.size, Origin: "cowrie_file_download", Status: "fetched"}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -70,13 +89,20 @@ func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing
 	if len(audit.Rows) != 6 {
 		t.Fatalf("archive sample counted duplicate or skipped records: %+v", audit.Rows)
 	}
-	got := map[string]string{}
+	got := map[string][2]string{}
 	for _, row := range audit.Rows {
-		got[row.Cells[0][:1]] = row.Cells[3]
+		got[row.Cells[0][:1]] = [2]string{row.Cells[3], row.Cells[4]}
 	}
-	want := map[string]string{"a": "Truncated ELF", "b": "ELF: no truncation detected", "c": "Not ELF", "d": "Archived size differs", "e": "File unavailable", "f": "File unavailable"}
+	want := map[string][2]string{
+		"a": {"Truncated ELF", "Both"},
+		"b": {"ELF: no truncation detected", "Upload only"},
+		"c": {"Not ELF", "Download only"},
+		"d": {"Archived size differs", "Unknown"},
+		"e": {"File unavailable", "Unknown"},
+		"f": {"File unavailable", "Unknown"},
+	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("archive classifications = %v, want %v", got, want)
+		t.Fatalf("archive classifications and links = %v, want %v", got, want)
 	}
 }
 
