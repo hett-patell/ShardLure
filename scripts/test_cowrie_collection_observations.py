@@ -13,10 +13,15 @@ import unittest
 COWRIE_HOME = None
 
 
-def load_class(path, name, **scope):
+def load_class(path, name, *, members=None, **scope):
     file = COWRIE_HOME / "src/cowrie" / path
     tree = ast.parse(file.read_text(encoding="utf-8"), filename=str(file))
     node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == name)
+    if members is not None:
+        node.bases = []
+        node.body = [member for member in node.body
+                     if (member.name if isinstance(member, ast.FunctionDef)
+                         else member.target.id if isinstance(member, ast.AnnAssign) else None) in members]
     future = ast.parse("from __future__ import annotations").body
     exec(compile(ast.Module(body=[*future, node], type_ignores=[]), str(file), "exec"), scope)
     return scope[name]
@@ -64,9 +69,18 @@ class CollectionObservations(unittest.TestCase):
             filetransfer=SimpleNamespace(SFTPError=SFTPError, FX_FAILURE=4),
         )
         cls.event_log = load_class("core/events.py", "EventLog")
+        cls.clock = SimpleNamespace(now=0.0)
+        cls.transport_class = load_class(
+            "ssh/transport.py", "HoneyPotSSHTransport",
+            members={"_sftp_upload_hard_deadline", "_sftp_upload_last_progress",
+                     "note_sftp_upload_progress", "timeoutConnection", "setService"},
+            time=SimpleNamespace(monotonic=lambda: cls.clock.now),
+            transport=SimpleNamespace(SSHServerTransport=SimpleNamespace(setService=lambda *_: None)),
+        )
 
     def setUp(self):
         self.records = []
+        self.progress = []
         self.log = self.event_log(SimpleNamespace(dispatch=self.records.append),
                                   session="owned", src_ip="127.0.0.1")
 
@@ -113,7 +127,9 @@ class CollectionObservations(unittest.TestCase):
                 writes.append(data)
                 return len(data)
             fs.write = write
-        handle = self.sftp_file(SimpleNamespace(fs=fs), "inert-filename", flags, {})
+        transport = SimpleNamespace(note_sftp_upload_progress=lambda: self.progress.append(len(writes)))
+        server = SimpleNamespace(fs=fs, avatar=SimpleNamespace(conn=SimpleNamespace(transport=transport)))
+        handle = self.sftp_file(server, "inert-filename", flags, {})
         handle.bytesReceivedLimit = limit
         return handle, sizes, writes, result
 
@@ -123,6 +139,7 @@ class CollectionObservations(unittest.TestCase):
         handle.writeChunk(4096, b"de")
         self.assertIs(handle.close(), result)
         self.assertEqual(sizes, [("inert-filename", 4099)])
+        self.assertEqual(self.progress, [1, 2])
         self.assertEqual(writes, [b"abc", b"de"])
         self.assertIs(handle.close(), result)
         self.assert_outcome("closed_unknown", received_bytes=5)
@@ -143,6 +160,7 @@ class CollectionObservations(unittest.TestCase):
         self.assertEqual(sizes, [("inert-filename", 5)])
         self.assertEqual(writes, [b"abc"])
         self.assert_outcome("quota", received_bytes=3)
+        self.assertEqual(self.progress, [1])  # rejected attempts do not extend the timer
 
     def test_write_error_propagates_without_claiming_failed_bytes(self):
         error = OSError(errno.ENOSPC, "inert write failure")
@@ -156,12 +174,14 @@ class CollectionObservations(unittest.TestCase):
         self.assertIs(raised.exception, error)
         self.assertIs(handle.close(), result)
         self.assert_outcome("write_error")
+        self.assertEqual(self.progress, [])
 
     def test_short_write_keeps_return_value_and_reports_only_written_bytes(self):
         handle, _, _, _ = self.handle(write=lambda *_: 1)
         self.assertIsNone(handle.writeChunk(0, b"abc"))
         handle.close()
         self.assert_outcome("write_error", received_bytes=1)
+        self.assertEqual(self.progress, [])
 
     def test_close_error_propagates_without_claiming_stored_bytes(self):
         error = OSError(errno.EIO, "inert close failure")
@@ -175,6 +195,62 @@ class CollectionObservations(unittest.TestCase):
             handle.close()
         self.assertIs(raised.exception, error)
         self.assert_outcome("write_error")
+
+    def test_empty_and_read_only_writes_do_not_buy_grace(self):
+        handle, _, _, _ = self.handle()
+        handle.writeChunk(0, b"")
+        handle, _, _, _ = self.handle(flags=READ)
+        handle.writeChunk(0, b"inert")
+        self.assertEqual(self.progress, [])
+
+    def transport_timer(self):
+        timer = self.transport_class()
+        self.clock.now = 0
+        timer.interactive_timeout = 300
+        timer.incomingCompressionType = timer.outgoingCompressionType = b"none"
+        timer._log = SimpleNamespace(info=lambda _: None)
+        timer.transport = SimpleNamespace(loseConnection=lambda: setattr(timer, "closed", True))
+        timer.closed = False
+        timer.setTimeout = lambda delay: setattr(timer, "alarm", self.clock.now + delay)
+        service = SimpleNamespace(name=b"ssh-connection")
+        timer.setService(service)
+
+        def advance(at):
+            while not timer.closed and timer.alarm <= at:
+                self.clock.now = timer.alarm
+                timer.timeoutConnection()
+            self.clock.now = at
+
+        return timer, service, advance
+
+    def test_no_progress_keeps_the_original_deadline(self):
+        timer, service, advance = self.transport_timer()
+        advance(299)
+        timer.setService(service)
+        self.assertFalse(timer.closed)
+        advance(300)
+        self.assertTrue(timer.closed)
+
+    def test_sftp_stall_expires_after_last_write(self):
+        timer, _, advance = self.transport_timer()
+        advance(295)
+        timer.note_sftp_upload_progress()
+        advance(300)
+        self.assertFalse(timer.closed)
+        advance(324)
+        self.assertFalse(timer.closed)
+        advance(325)
+        self.assertTrue(timer.closed)
+
+    def test_sftp_same_connection_hard_deadline_wins_over_progress(self):
+        timer, service, advance = self.transport_timer()
+        for at in (*range(290, 891, 20), 899):
+            advance(at)
+            self.assertFalse(timer.closed)
+            timer.note_sftp_upload_progress()
+        timer.setService(service)
+        advance(900)
+        self.assertTrue(timer.closed)
 
 
 if __name__ == "__main__":

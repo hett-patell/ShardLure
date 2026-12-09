@@ -50,6 +50,7 @@ partial_awk_patterns="$tmp_root/cowrie-partial-awk-patterns"
 partial_python3_emulation="$tmp_root/cowrie-partial-python3-emulation"
 partial_shell_parse_bounds="$tmp_root/cowrie-partial-shell-parse-bounds"
 partial_collection="$tmp_root/cowrie-partial-collection"
+partial_sftp_deadline="$tmp_root/cowrie-partial-sftp-deadline"
 git init -q "$cowrie"
 git -C "$cowrie" remote add origin https://github.com/cowrie/cowrie.git
 git -C "$cowrie" fetch -q --depth 1 origin "$EXPECTED_PIN"
@@ -83,6 +84,7 @@ cp -a "$cowrie" "$partial_awk_patterns"
 cp -a "$cowrie" "$partial_python3_emulation"
 cp -a "$cowrie" "$partial_shell_parse_bounds"
 cp -a "$cowrie" "$partial_collection"
+cp -a "$cowrie" "$partial_sftp_deadline"
 
 # Build exact incomplete states from the patch scripts' literal blocks:
 # passwd has the piped-stdin branch without its early return, and builtins
@@ -133,7 +135,8 @@ python3 - \
   "$partial_awk_patterns/src/cowrie/commands/awk.py" \
   "$partial_python3_emulation/src/cowrie/commands/python.py" \
   "$partial_shell_parse_bounds/src/cowrie/shell/bashparse.py" \
-  "$partial_collection/src/cowrie/ssh/session.py" <<'PY'
+  "$partial_collection/src/cowrie/ssh/session.py" \
+  "$partial_sftp_deadline/src/cowrie/ssh/transport.py" <<'PY'
 import ast
 import sys
 from pathlib import Path
@@ -356,6 +359,10 @@ if any(content.count(bounds[name]) != count for name, count in expected.items())
 # Only the SSH channel has its new hooks; transfer methods are still pristine.
 collection = string_constants(root / "install/persona/patches/collection-observations.py")
 replace_once(Path(sys.argv[24]), collection["OLD"], collection["NEW"], "collection partial")
+
+# The transport half has no SFTP progress hook yet.
+deadline = string_constants(root / "install/persona/patches/sftp-upload-deadline.py")
+replace_once(Path(sys.argv[25]), deadline["OLD"], deadline["NEW"], "SFTP deadline partial")
 PY
 
 # Every entry point must reject extra or misplaced arguments rather than
@@ -385,7 +392,8 @@ for patch in \
   "$ROOT/install/persona/patches/python3-emulation.py" \
   "$ROOT/install/persona/patches/shell-parse-bounds.py" \
   "$ROOT/install/persona/patches/sftp-capture-permissions.py" \
-  "$ROOT/install/persona/patches/collection-observations.py"; do
+  "$ROOT/install/persona/patches/collection-observations.py" \
+  "$ROOT/install/persona/patches/sftp-upload-deadline.py"; do
   if python3 "$patch" "$args_checkout" --unexpected; then
     echo "[cowrie-patches] $(basename "$patch") accepted an unexpected argument" >&2
     exit 1
@@ -602,6 +610,11 @@ for mode in individual-check individual-apply orchestrator-check orchestrator-ap
     "$partial_collection" \
     "$ROOT/install/persona/patches/collection-observations.py" \
     "$mode"
+  assert_partial_rejected_unchanged \
+    "sftp-upload-deadline" \
+    "$partial_sftp_deadline" \
+    "$ROOT/install/persona/patches/sftp-upload-deadline.py" \
+    "$mode"
 done
 if ((partial_failures != 0)); then
   exit 1
@@ -645,6 +658,7 @@ expected_changed=(
   "src/cowrie/shell/script.py"
   "src/cowrie/shell/session.py"
   "src/cowrie/ssh/session.py"
+  "src/cowrie/ssh/transport.py"
 )
 mapfile -t actual_changed < <(git -C "$cowrie" diff --name-only --)
 if [[ "${actual_changed[*]}" != "${expected_changed[*]}" ]]; then
@@ -785,4 +799,4 @@ if [[ "$drifted_after" != "$drifted_before" ]]; then
   exit 1
 fi
 
-echo "[cowrie-patches] pin, 92 partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, collection observations, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"
+echo "[cowrie-patches] pin, 96 partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, collection observations, SFTP upload deadline, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"
