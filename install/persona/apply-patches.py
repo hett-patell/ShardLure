@@ -115,6 +115,9 @@ PATCHES = (
     # Accepted SSH modes and upload outcomes; SCP/SFTP anchors do not overlap
     # the sink-target, shared-filesystem, or capture-permissions edits.
     "collection-observations.py",
+    # The fixed SSH deadline cut active SFTP uploads on ARM (#25). Observe
+    # successful writes after collection-observations, without changing quotas.
+    "sftp-upload-deadline.py",
 )
 
 
