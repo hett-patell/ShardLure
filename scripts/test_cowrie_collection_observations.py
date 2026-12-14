@@ -2,10 +2,17 @@
 """Exercise pinned collection hooks with inert SSH and filesystem fixtures."""
 import ast
 import errno
+import hashlib
+import io
+import itertools
+import json
 import os
 from pathlib import Path
+import posixpath
+import stat
 import struct
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -69,13 +76,18 @@ class CollectionObservations(unittest.TestCase):
             filetransfer=SimpleNamespace(SFTPError=SFTPError, FX_FAILURE=4),
         )
         cls.event_log = load_class("core/events.py", "EventLog")
+        cls.json_output = load_class("output/jsonlog.py", "Output", members={"write"}, json=json)
         cls.clock = SimpleNamespace(now=0.0)
         cls.transport_class = load_class(
             "ssh/transport.py", "HoneyPotSSHTransport",
             members={"_sftp_upload_hard_deadline", "_sftp_upload_last_progress",
-                     "note_sftp_upload_progress", "timeoutConnection", "setService"},
-            time=SimpleNamespace(monotonic=lambda: cls.clock.now),
-            transport=SimpleNamespace(SSHServerTransport=SimpleNamespace(setService=lambda *_: None)),
+                     "sftp_close_reason", "note_sftp_upload_progress", "timeoutConnection",
+                     "setService", "connectionLost", "_emit_connect_pending", "startTime"},
+            time=SimpleNamespace(monotonic=lambda: cls.clock.now, time=lambda: cls.clock.now),
+            connectionDone=None,
+            transport=SimpleNamespace(SSHServerTransport=SimpleNamespace(
+                setService=lambda *_: None, connectionLost=lambda timer, _: timer.close_handles(),
+            )),
         )
 
     def setUp(self):
@@ -119,7 +131,7 @@ class CollectionObservations(unittest.TestCase):
         fs = SimpleNamespace(
             events=self.log, open=lambda *_: fd, file_contents=lambda _: b"inert",
             lseek=lambda *_: None, update_size=lambda *args: sizes.append(args),
-            write=write or (lambda _: None), close=close or (lambda _: result),
+            write=write, close=close or (lambda *_: result),
         )
         if write is None:
             def write(fd_arg, data):
@@ -127,7 +139,8 @@ class CollectionObservations(unittest.TestCase):
                 writes.append(data)
                 return len(data)
             fs.write = write
-        transport = SimpleNamespace(note_sftp_upload_progress=lambda: self.progress.append(len(writes)))
+        transport = SimpleNamespace(sftp_close_reason="closed",
+                                    note_sftp_upload_progress=lambda: self.progress.append(len(writes)))
         server = SimpleNamespace(fs=fs, avatar=SimpleNamespace(conn=SimpleNamespace(transport=transport)))
         handle = self.sftp_file(server, "inert-filename", flags, {})
         handle.bytesReceivedLimit = limit
@@ -203,15 +216,75 @@ class CollectionObservations(unittest.TestCase):
         handle.writeChunk(0, b"inert")
         self.assertEqual(self.progress, [])
 
+    def upload_fs(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.downloads = Path(directory.name)
+        sequence = itertools.count()
+        # Only the virtual node operations are inert. Use the actual fd,
+        # capture publication, EventLog and JSON writer from the pin.
+        fs_class = load_class(
+            "shell/fs.py", "HoneyPotFilesystem", members={"open", "write", "lseek", "close"},
+            os=os, stat=stat, hashlib=hashlib, posixpath=posixpath, A_REALFILE=9,
+            CowrieConfig=SimpleNamespace(get=lambda *_: directory.name),
+            temp_download_path=lambda prefix: str(self.downloads / f"{prefix}_{next(sequence)}"),
+        )
+        fs = fs_class()
+        fs.tempfiles, fs.filenames = {}, {}
+        fs.events = self.log
+        fs.mkfile = fs.update_size = fs.update_realfile = fs.getfile = lambda *_: None
+
+        def close_unfinished():
+            for fd in fs.tempfiles:
+                os.close(fd)
+
+        self.addCleanup(close_unfinished)
+        return fs
+
+    def open_upload(self, timer, name="fixture"):
+        server = SimpleNamespace(fs=timer.fs, avatar=SimpleNamespace(conn=SimpleNamespace(transport=timer)))
+        handle = self.sftp_file(server, "/tmp/" + name, WRITE | CREAT | TRUNC, {})
+        timer.handles.append(handle)
+        return handle
+
+    def assert_uploads(self, *expected):
+        output = self.json_output()
+        output.epoch_timestamp = False
+        output.outfile = io.StringIO()
+        for record in self.records:
+            output.write(record)
+        uploads = []
+        for line in output.outfile.getvalue().splitlines():
+            row = json.loads(line)
+            if row["eventid"] == "cowrie.session.file_upload":
+                uploads.append((row["filename"], row["shasum"], row["sftp_close_reason"]))
+                self.assertEqual(row["outfile"], str(self.downloads / row["shasum"]))
+                self.assertEqual(row["session"], "owned")
+            else:
+                self.assertNotIn("sftp_close_reason", row)
+        self.assertEqual(uploads, [(name, hashlib.sha256(data).hexdigest(), reason)
+                                   for name, data, reason in expected])
+
     def transport_timer(self):
         timer = self.transport_class()
         self.clock.now = 0
         timer.interactive_timeout = 300
         timer.incomingCompressionType = timer.outgoingCompressionType = b"none"
         timer._log = SimpleNamespace(info=lambda _: None)
-        timer.transport = SimpleNamespace(loseConnection=lambda: setattr(timer, "closed", True))
+        timer.fs = self.upload_fs()
+        timer.events = self.log
+        timer.handles = []
         timer.closed = False
-        timer.setTimeout = lambda delay: setattr(timer, "alarm", self.clock.now + delay)
+
+        def close_handles():
+            timer.closed = True
+            for handle in timer.handles:
+                handle.close()
+
+        # Immediate teardown makes setting the reason after either call too late.
+        timer.close_handles = close_handles
+        timer.transport = SimpleNamespace(loseConnection=timer.connectionLost)
+        timer.setTimeout = lambda delay: setattr(timer, "alarm", None if delay is None else self.clock.now + delay)
         service = SimpleNamespace(name=b"ssh-connection")
         timer.setService(service)
 
@@ -223,34 +296,74 @@ class CollectionObservations(unittest.TestCase):
 
         return timer, service, advance
 
+    def test_handle_close_and_transport_teardown_label_only_their_own_uploads(self):
+        timer, _, _ = self.transport_timer()
+        self.open_upload(timer, "first").writeChunk(0, b"same")
+        self.open_upload(timer, "second").writeChunk(0, b"same")
+        timer.handles.pop(0).close()
+        # Even past a deadline, a transport loss without the timeout callback
+        # is not evidence of a timeout. The two handles share a SHA and fs.
+        self.clock.now = 901
+        timer.connectionLost()
+        self.assert_uploads(("first", b"same", "closed"),
+                            ("second", b"same", "connection_lost"))
+
+    def test_quota_outcome_survives_transport_teardown(self):
+        timer, _, _ = self.transport_timer()
+        handle = self.open_upload(timer)
+        handle.bytesReceivedLimit = 3
+        handle.writeChunk(0, b"abc")
+        with self.assertRaises(SFTPError):
+            handle.writeChunk(3, b"def")
+        timer.connectionLost()
+        self.assert_uploads(("fixture", b"abc", "connection_lost"))
+        outcomes = [(row["transfer_outcome"], row["received_bytes"]) for row in self.records
+                    if row["eventid"] == "cowrie.shardlure.transfer_outcome"]
+        self.assertEqual(outcomes, [("quota", 3)])
+
     def test_no_progress_keeps_the_original_deadline(self):
         timer, service, advance = self.transport_timer()
+        self.open_upload(timer)
         advance(299)
         timer.setService(service)
         self.assertFalse(timer.closed)
         advance(300)
         self.assertTrue(timer.closed)
+        self.assert_uploads(("fixture", b"", "session_timeout"))
 
     def test_sftp_stall_expires_after_last_write(self):
         timer, _, advance = self.transport_timer()
+        handle = self.open_upload(timer)
         advance(295)
-        timer.note_sftp_upload_progress()
+        handle.writeChunk(0, b"inert")
         advance(300)
         self.assertFalse(timer.closed)
         advance(324)
         self.assertFalse(timer.closed)
         advance(325)
         self.assertTrue(timer.closed)
+        self.assert_uploads(("fixture", b"inert", "idle_timeout"))
+
+    def test_delayed_idle_callback_does_not_become_a_hard_timeout(self):
+        timer, _, advance = self.transport_timer()
+        advance(295)
+        self.open_upload(timer).writeChunk(0, b"inert")
+        advance(300)
+        self.clock.now = 901
+        timer.timeoutConnection()
+        self.assert_uploads(("fixture", b"inert", "idle_timeout"))
 
     def test_sftp_same_connection_hard_deadline_wins_over_progress(self):
         timer, service, advance = self.transport_timer()
+        handle = self.open_upload(timer)
         for at in (*range(290, 891, 20), 899):
             advance(at)
             self.assertFalse(timer.closed)
-            timer.note_sftp_upload_progress()
+            handle.writeChunk(0, b"inert")
         timer.setService(service)
         advance(900)
         self.assertTrue(timer.closed)
+        self.assert_uploads(("fixture", b"inert", "hard_timeout"))
 
 
 if __name__ == "__main__":

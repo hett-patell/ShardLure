@@ -111,7 +111,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 	incomplete := researchTable{
 		Title: fmt.Sprintf("Incomplete observations (%s total, newest %s)",
 			strconv.Itoa(out.IncompleteTotal), strconv.Itoa(len(out.Incomplete))),
-		Columns: []string{"Session", "Source IP", "Start", "Last seen", "Accepted", "Post commands", "Post tunnels", "Post transfers"},
+		Columns: []string{"Session", "Source IP", "Start", "Last seen", "Accepted", "Post commands", "Post tunnels", "Post file events"},
 	}
 	for _, sess := range out.Incomplete {
 		incomplete.Rows = append(incomplete.Rows, researchRow{
@@ -135,7 +135,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 	sessions := researchTable{
 		Title: fmt.Sprintf("Cohort sessions (showing %s of %s, newest first)",
 			strconv.Itoa(len(out.Sessions)), strconv.Itoa(out.TotalSessions)),
-		Columns: []string{"Session", "Source IP", "Start", "Last seen", "Complete", "Accepted", "Failed attempts", "Post commands", "Post tunnels", "Post transfers", "Outcome"},
+		Columns: []string{"Session", "Source IP", "Start", "Last seen", "Complete", "Accepted", "Failed attempts", "Post commands", "Post tunnels", "Post file events", "Outcome"},
 	}
 	for _, sess := range out.Sessions {
 		sessions.Rows = append(sessions.Rows, researchRow{
@@ -161,7 +161,7 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 
 	contributions := researchTable{
 		Title:   "Recent post-login contributions (bounded)",
-		Columns: []string{"Event", "Session", "Kind", "Time", "Capture job", "State", "Reason", "Result hash"},
+		Columns: []string{"Event", "Session", "Sensor kind", "Time", "Capture job", "State", "Reason", "Result hash"},
 	}
 	for _, c := range out.Contributions {
 		job, state, reason := "none", "no job", ""
@@ -196,11 +196,11 @@ func researchOutcomeResponse(out store.ResearchOutcomes) researchResponse {
 }
 
 func researchArchiveResponse(archive store.ResearchArchive, limit int) researchResponse {
-	shown := fmt.Sprintf("Showing up to %d of %d transfer event(s).", limit, archive.TotalTransfers)
+	shown := fmt.Sprintf("Showing up to %d of %d file event(s).", limit, archive.TotalTransfers)
 	if archive.TotalTransfers == 0 {
-		shown = "No Cowrie transfer events were recorded for this session."
+		shown = "No Cowrie file events were recorded for this session."
 	} else if archive.TotalTransfers <= limit {
-		shown = fmt.Sprintf("Showing all %d transfer event(s).", archive.TotalTransfers)
+		shown = fmt.Sprintf("Showing all %d file event(s).", archive.TotalTransfers)
 	}
 	note := fmt.Sprintf(
 		"Transfer evidence for the selected session. %s archived capture job(s) produced %s distinct archived result hash(es). That count is not a disk-integrity check and does not prove execution. %d explicit upload outcome(s) were observed; the newest %d are shown separately. SFTP byte counts sum successful writes, which can overlap. Neither a close nor a missing outcome proves the whole file arrived. URLs, commands, filenames and credential values are omitted. %s",
@@ -211,7 +211,7 @@ func researchArchiveResponse(archive store.ResearchArchive, limit int) researchR
 	)
 	result := researchTable{
 		Title:   "Session archive result",
-		Columns: []string{"Transfers", "Archived jobs", "Distinct archived hashes"},
+		Columns: []string{"File events", "Archived jobs", "Distinct archived hashes"},
 		Rows: []researchRow{{
 			Cells: []string{
 				strconv.Itoa(archive.TotalTransfers),
@@ -221,8 +221,8 @@ func researchArchiveResponse(archive store.ResearchArchive, limit int) researchR
 		}},
 	}
 	transfers := researchTable{
-		Title:   "Transfer events and capture outcomes",
-		Columns: []string{"Event", "Kind", "Time", "Job", "State", "Reason", "Result hash", "Bytes"},
+		Title:   "File events and capture outcomes",
+		Columns: []string{"Event", "File activity", "Time", "Job", "State", "Job reason", "Result hash", "Bytes", "SFTP close reason"},
 	}
 	for _, t := range archive.Transfers {
 		job, state, reason, size := "none", "no job", "", ""
@@ -236,13 +236,14 @@ func researchArchiveResponse(archive store.ResearchArchive, limit int) researchR
 		transfers.Rows = append(transfers.Rows, researchRow{
 			Cells: []string{
 				strconv.FormatInt(t.EventID, 10),
-				t.Kind,
+				t.Activity,
 				t.TS.UTC().Format(time.RFC3339),
 				job,
 				state,
 				reason,
 				t.ResultSHA256,
 				size,
+				t.SFTPCloseReason,
 			},
 		})
 	}
@@ -257,13 +258,13 @@ func researchOutcomeLabel(category string) string {
 	case store.ResearchOutcomeAuthRejected:
 		return "authentication attempted, no accepted login"
 	case store.ResearchOutcomeAcceptedNoAct:
-		return "accepted, no command, tunnel or transfer recorded"
+		return "accepted, no command, tunnel or file event recorded"
 	case store.ResearchOutcomeTunnel:
 		return "accepted, tunnel only"
 	case store.ResearchOutcomeCommands:
 		return "accepted, commands only"
 	case store.ResearchOutcomeTransfer:
-		return "accepted, transfer only"
+		return "accepted, file events only"
 	case store.ResearchOutcomeMixed:
 		return "accepted, mixed action"
 	case store.ResearchOutcomeIncomplete:

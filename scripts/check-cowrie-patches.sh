@@ -682,6 +682,55 @@ if [[ "$reapplied_diff_hash" != "$patched_diff_hash" ]]; then
 fi
 git -C "$cowrie" diff --check
 
+# Reconstruct a fully installed be11196 tree, including the previous progress
+# hook. A transport-only upgrade must fail rather than silently omit the
+# reason on file_upload. The complete old set must upgrade to the same bytes
+# as a clean install without changing anything in --check mode.
+previous_sftp="$tmp_root/cowrie-previous-sftp"
+partial_sftp_reason="$tmp_root/cowrie-partial-sftp-reason"
+deadline="$ROOT/install/persona/patches/sftp-upload-deadline.py"
+cp -a "$cowrie" "$previous_sftp"
+python3 - "$deadline" "$previous_sftp" <<'PY'
+import runpy
+import sys
+from pathlib import Path
+
+patch = runpy.run_path(sys.argv[1])
+root = Path(sys.argv[2]) / "src/cowrie"
+for name, edits in {
+    "ssh/transport.py": (("NEW", "PREVIOUS"), ("NEW_LOST", "OLD_LOST")),
+    "shell/filetransfer.py": (("NEW_UPLOAD", "PREVIOUS_UPLOAD"),
+                              ("NEW_HANDLE", "OLD_HANDLE"), ("NEW_CLOSE", "OLD_CLOSE")),
+    "shell/fs.py": (("NEW_FS_CLOSE", "OLD_FS_CLOSE"), ("NEW_EVENT", "OLD_EVENT")),
+}.items():
+    path = root / name
+    text = path.read_text(encoding="utf-8")
+    for current, previous in edits:
+        if text.count(patch[current]) != 1 or patch[previous] in text:
+            raise SystemExit(f"cannot reconstruct previous SFTP block {previous} in {name}")
+        text = text.replace(patch[current], patch[previous], 1)
+    path.write_text(text, encoding="utf-8")
+PY
+cp -a "$previous_sftp" "$partial_sftp_reason"
+cp "$cowrie/src/cowrie/ssh/transport.py" "$partial_sftp_reason/src/cowrie/ssh/transport.py"
+for mode in individual-check individual-apply orchestrator-check orchestrator-apply; do
+  assert_partial_rejected_unchanged "sftp-close-reason" "$partial_sftp_reason" "$deadline" "$mode"
+done
+if ((partial_failures != 0)); then
+  exit 1
+fi
+before="$(working_tree_hash "$previous_sftp")"
+python3 "$ORCHESTRATOR" "$previous_sftp" --check
+if [[ "$(working_tree_hash "$previous_sftp")" != "$before" ]]; then
+  echo "[cowrie-patches] --check changed the previous SFTP patch set" >&2
+  exit 1
+fi
+python3 "$ORCHESTRATOR" "$previous_sftp"
+if [[ "$(working_tree_hash "$previous_sftp")" != "$(working_tree_hash "$cowrie")" ]]; then
+  echo "[cowrie-patches] SFTP upgrade differed from a clean install" >&2
+  exit 1
+fi
+
 # scripts/install.sh fetches some patches from the release tag and runs each
 # one ALONE against a fresh pin checkout. Prove each applies that way too, so a
 # tag can never ship a patch install.sh fetches but the pin rejects (Task 2 of
@@ -799,4 +848,4 @@ if [[ "$drifted_after" != "$drifted_before" ]]; then
   exit 1
 fi
 
-echo "[cowrie-patches] pin, 96 partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, collection observations, SFTP upload deadline, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"
+echo "[cowrie-patches] pin, 100 partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, collection observations, SFTP upload deadline and close-reason upgrade, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"

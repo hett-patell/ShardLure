@@ -89,6 +89,7 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 - **SSH session outcomes:** Separate no observed authentication from login attempts that did not succeed. See explicit exec, shell and SFTP requests after login and open a session to compare upload outcomes with its archive jobs. A missing request or outcome is unknown; an SFTP close does not prove the whole file arrived. These extra observations require the collection instrumentation included in the full Cowrie persona patch workflow.
 - **Upload completeness and archive integrity:** Compare explicit SCP and SFTP outcomes by UTC day, upload archive-job states (including discovery errors and missing jobs), and ELF truncation in a bounded sample of recent Cowrie archives. The sample splits distinct hashes by exact retained upload/download event links, or unknown; it is not a transfer success rate. SFTP close, missing observations, unreadable files and unsupported formats are not proof of completeness. No file runs and no service is contacted.
 - **Slow SFTP uploads:** With the full Cowrie persona patches, a successful write can extend an upload beyond the usual SSH deadline. After that deadline, at most 30 seconds without write progress are allowed, and the connection still ends at three times `interactive_timeout` after login (15 minutes by default). SSH sessions without upload progress and the transfer size limit are unchanged.
+- **Payload activity:** In Intel → Overview, use the time window and activity filter to see the newest 60 matching records, including repeat uploads, failed downloads and separate quarantine attempts. Select **SCP & SFTP outcomes** for reported byte counts and partial writes. The full sensor patches distinguish an SFTP handle close, connection loss, session timeout, write-idle timeout and hard deadline. Older records have no inferred reason. Redirections, standard input and unclassified file events do not count as network downloads. Terminal recordings stay in session details.
 - **Behavior changes and authentication waves:** Script changes use completed UTC hours and comparable coverage. The wave view ranks coincident failed-authentication records by source spread and category overlap; Cowrie and host SSH are separate. These are review leads, not attribution, alerts, or reporting rules.
 - **Payload verdicts:** Open the payload inspector for cached VirusTotal findings and bounded change history. Analysis and retrieval dates are separate. “Not found in VirusTotal” is not evidence of novelty. With a dashboard token, you can record independently checked aliases and exact-hash report references; ShardLure does not fetch those URLs.
 - **SSH key roles:** Set `SHARDLURE_KEY_INVENTORY` to a local JSON file containing only public `SHA256:…` fingerprints and optional labels, for example an array of `{"fingerprint":"SHA256:…","label":"deployment key"}` objects. The token-gated audit compares this current inventory with retained host acceptances and decoy mentions. Accepted logins filtered out at ingest by `admin_ips` are not recovered. An exact match is not a compromise finding.
@@ -433,6 +434,11 @@ way, so if you change a widget's data source, run this.
 
 For the team tabs, compare windowed counts with retained event and artifact
 records, and sharing counts with the status in the corresponding local ledger.
+**View activity** in the Red team library opens the per-event timeline.
+Quarantine shows the latest attempt or queue time per URL version; it is
+not additional attacker traffic. When quarantine fetching is enabled, an
+explicit failed download can supply Cowrie's normalized HTTP(S) URL even
+when the original command had no scheme. The same fetch restrictions apply.
 The payload library groups non-TTY artifact records by hash before applying
 its page limit. Cowrie TTY transcripts remain in session details; they are
 not payloads. An artifact record is not proof of a distinct successful

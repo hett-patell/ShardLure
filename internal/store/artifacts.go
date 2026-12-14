@@ -292,7 +292,7 @@ SELECT
   COUNT(1),
   COALESCE(SUM(CASE WHEN status='fetched' THEN 1 ELSE 0 END), 0),
   COALESCE(SUM(CASE WHEN status='capturing' THEN 1 ELSE 0 END), 0),
-  COALESCE(SUM(CASE WHEN status IN ('failed','blocked') THEN 1 ELSE 0 END), 0),
+  COALESCE(SUM(CASE WHEN status IN ('failed','failed_permanently','blocked','empty','invalid') THEN 1 ELSE 0 END), 0),
   (SELECT COALESCE(SUM(sz), 0) FROM (
      SELECT MAX(size_bytes) AS sz
      FROM artifacts

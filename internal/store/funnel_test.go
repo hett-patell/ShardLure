@@ -10,9 +10,31 @@ import (
 	"github.com/networkshard/shardlure/pkg/models"
 )
 
+const (
+	funnelNetworkRaw  = `{"eventid":"cowrie.session.file_download","url":"https://files.invalid/sample","destfile":"/tmp/sample"}`
+	funnelFailedRaw   = `{"eventid":"cowrie.session.file_download.failed","url":"http://files.invalid/missing"}`
+	funnelRedirectRaw = `{"eventid":"cowrie.session.file_download","message":"Saved redir contents with SHA-256: abcd","destfile":"/tmp/output"}`
+	funnelStdinRaw    = `{"eventid":"cowrie.session.file_download","message":"Saved stdin contents with SHA-256: abcd","destfile":""}`
+)
+
+func funnelFileActivity(t *testing.T, s *Store, ts time.Time, session, raw string) int64 {
+	t.Helper()
+	e := &models.Event{TS: ts, Source: models.SourceCowrie, Kind: models.KindFileDown, SessionID: session, Raw: raw}
+	if err := s.InsertEvent(e); err != nil {
+		t.Fatal(err)
+	}
+	return e.ID
+}
+
 func funnelEventFrom(t *testing.T, s *Store, ts time.Time, source models.Source, kind models.EventKind, session, command string) int64 {
 	t.Helper()
 	e := &models.Event{TS: ts, Source: source, Kind: kind, SrcIP: "203.0.113.9", SessionID: session, Command: command}
+	switch kind {
+	case models.KindFileDown:
+		e.Raw = funnelNetworkRaw
+	case models.KindFileUp:
+		e.Raw = `{"eventid":"cowrie.session.file_upload","filename":"sample","url":"/tmp/sample"}`
+	}
 	if err := s.InsertEvent(e); err != nil {
 		t.Fatal(err)
 	}
@@ -134,7 +156,7 @@ func TestPayloadFunnelCountsEachStage(t *testing.T) {
 	// s4 is an upload event with no capture job: the event count and the
 	// untracked (pending) classification are telemetry, separate from stages.
 	want := FunnelCounts{Connected: 4, LoggedIn: 2, RanCommands: 2, DownloadAttempt: 2, Captured: 2, NewPayloads: 1, SharedBazaar: 1, SharedURLhaus: 2, SharedThreatFox: 1,
-		UploadEvents: 1, UploadPending: 1}
+		UploadEvents: 1, UploadPending: 1, TTYRecordings: 1}
 	if got != want {
 		t.Fatalf("funnel = %+v, want %+v", got, want)
 	}
@@ -285,6 +307,63 @@ func TestTransferTelemetryCountsDirectionsAndOutcomes(t *testing.T) {
 	}
 }
 
+func TestPayloadFunnelSeparatesFileActivity(t *testing.T) {
+	s := newTestStore(t, "funnel-activity.db")
+	since := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	before := since.Add(-time.Nanosecond)
+	// Simultaneous network records in one session are two events but one
+	// signal. A session-less network record does not add another signal.
+	funnelFileActivity(t, s, since, "network", funnelFailedRaw)
+	funnelFileActivity(t, s, since, "network", `{"eventid":"cowrie.session.file_download","url":"tftp://192.0.2.7/x"}`)
+	funnelFileActivity(t, s, since, "", `{"eventid":"cowrie.session.file_download","url":"HTTPS://[2001:db8::1]/x"}`)
+	funnelFileActivity(t, s, since, "failed-only", `{"eventid":"cowrie.session.file_download.failed"}`)
+	funnelFileActivity(t, s, before, "old", funnelNetworkRaw)
+	funnelFileActivity(t, s, since, "redirect", funnelRedirectRaw)
+	funnelFileActivity(t, s, since, "stdin", funnelStdinRaw)
+	funnelFileActivity(t, s, since, "redirect", `{"eventid":"cowrie.session.file_download","message":"Saved redir contents with SHA-256: abcd","url":"http://files.invalid/local","destfile":"http://files.invalid/local"}`)
+	funnelEventFrom(t, s, since, models.SourceJournal, models.KindFileDown, "journal", "")
+	// A command field that looks like a URL isn't proof of a download.
+	unknown := []string{
+		"", `{"eventid":"cowrie.session.file_download","url":"http://files.invalid/`,
+		`{"eventid":"cowrie.session.file_download"}`,
+		`{"eventid":"cowrie.session.file_download","destfile":"/tmp/no-proof"}`,
+		`{"eventid":"cowrie.session.file_download","url":"/tmp/local"}`,
+		`{"eventid":"cowrie.session.file_download","url":"file:///tmp/local"}`,
+		`{"eventid":"cowrie.session.file_download","url":"https://"}`,
+		`{"eventid":"cowrie.session.file_download","url":["https://files.invalid/a"]}`,
+		`{"eventid":"cowrie.command.input","url":"https://files.invalid/a"}`,
+		`{"eventid":"cowrie.session.file_download","message":"Saved stdin contents with SHA-256: abcd","destfile":"/tmp/conflict"}`,
+	}
+	for _, raw := range unknown {
+		e := &models.Event{TS: since, Source: models.SourceCowrie, Kind: models.KindFileDown, SessionID: "unknown", Command: "http://files.invalid/a", Raw: raw}
+		if err := s.InsertEvent(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// TTY recording counts are artifacts (not unique hashes), have no
+	// successful-fetch clock and must not enter the payload stages.
+	for i, item := range []struct {
+		when   time.Time
+		status string
+	}{{before, "fetched"}, {since, "fetched"}, {since, "fetched"}, {since, "empty"}} {
+		if _, err := s.execWrite(`INSERT INTO artifacts(url,created_at,ts,sha256,origin,status)
+VALUES(?,?,?,'abcd','cowrie_tty',?)`, fmt.Sprintf("cowrie-tty:%d", i), captureTime(item.when), captureTime(since), item.status); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := s.PayloadFunnel(t.Context(), since, funnelPolicy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := FunnelCounts{
+		DownloadAttempt: 2, DownloadEvents: 4, FailedDownloads: 2, DownloadPending: 4,
+		RedirectEvents: 2, StdinEvents: 1, UnknownFileEvents: int64(len(unknown)), TTYRecordings: 2,
+	}
+	if got != want {
+		t.Fatalf("funnel activity = %+v, want %+v", got, want)
+	}
+}
+
 // TestTransferTelemetryPayloadDirections pins that an artifact hash's direction
 // comes from archived capture jobs linked to Cowrie events, not from the
 // artifact's origin or URL. Pending-only, out-of-window, journal and unhashed
@@ -319,16 +398,32 @@ func TestTransferTelemetryPayloadDirections(t *testing.T) {
 	funnelFileJob(t, s, outside, "archived", "dddd")
 	funnelFileJob(t, s, journal, "archived", "ffff")
 	funnelFileJob(t, s, empty, "archived", "")
+	// Overlapping event times and identical session IDs must not lend
+	// activity across hashes. A failed network attempt proves no bytes.
+	for _, item := range []struct{ hash, raw string }{
+		{"redir", funnelRedirectRaw}, {"stdin", funnelStdinRaw},
+		{"local", funnelRedirectRaw}, {"local", funnelStdinRaw},
+		{"mixed", funnelNetworkRaw}, {"mixed", funnelRedirectRaw},
+		{"failed", funnelFailedRaw}, {"unknown", `{"eventid":`},
+		{"eeee", funnelFailedRaw},
+	} {
+		id := funnelFileActivity(t, s, in, "same", item.raw)
+		funnelFileJob(t, s, id, "archived", item.hash)
+	}
 
 	got, err := s.PayloadTransferDirections(context.Background(), since,
-		[]string{"aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "", "aaaa"})
+		[]string{"aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff", "", "aaaa", "redir", "stdin", "local", "mixed", "failed", "unknown"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]PayloadTransferDirection{
-		"aaaa": {Uploads: 2, Downloads: 1},
-		"bbbb": {Downloads: 1},
-		"eeee": {Uploads: 1},
+		"aaaa":  {Uploads: 2, Downloads: 1},
+		"bbbb":  {Downloads: 1},
+		"eeee":  {Uploads: 1},
+		"redir": {Redirects: 1},
+		"stdin": {Stdin: 1},
+		"local": {Redirects: 1, Stdin: 1},
+		"mixed": {Downloads: 1, Redirects: 1},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("directions = %+v, want %+v", got, want)
@@ -338,12 +433,15 @@ func TestTransferTelemetryPayloadDirections(t *testing.T) {
 			t.Fatalf("%s = %+v, want %+v (all: %+v)", sha, got[sha], d, got)
 		}
 	}
-	for sha, label := range map[string]string{"aaaa": "both", "bbbb": "download", "eeee": "upload"} {
+	for sha, label := range map[string]string{
+		"aaaa": "both", "bbbb": "download", "eeee": "upload",
+		"redir": "redirect", "stdin": "stdin", "local": "mixed", "mixed": "mixed",
+	} {
 		if l := got[sha].Label(); l != label {
 			t.Fatalf("%s label = %q, want %q", sha, l, label)
 		}
 	}
-	for _, unknown := range []string{"cccc", "dddd", "ffff", "0000"} {
+	for _, unknown := range []string{"cccc", "dddd", "ffff", "0000", "failed", "unknown"} {
 		if _, ok := got[unknown]; ok {
 			t.Fatalf("%s must stay unknown: %+v", unknown, got)
 		}

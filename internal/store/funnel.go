@@ -25,13 +25,14 @@ type FunnelCounts struct {
 	Captured, NewPayloads                                                 int64
 	SharedBazaar, SharedURLhaus, SharedThreatFox                          int64
 
-	// UploadEvents/DownloadEvents count Cowrie file-transfer events (not
-	// sessions) in the window. Every event is classified exactly once by
+	// UploadEvents/DownloadEvents count Cowrie network file events (not
+	// sessions). FailedDownloads is the subset explicitly reported as failed
+	// by Cowrie, independent of the archive job. Each event is counted once by
 	// UploadArchived/UploadPending/UploadRejected (or the Download trio):
 	// archived means a capture job reached state 'archived'; pending includes
 	// pending/retry/leased jobs and events with no capture job at all
 	// (untracked); rejected groups rejected and failed jobs.
-	UploadEvents, DownloadEvents                        int64
+	UploadEvents, DownloadEvents, FailedDownloads       int64
 	UploadArchived, UploadPending, UploadRejected       int64
 	DownloadArchived, DownloadPending, DownloadRejected int64
 
@@ -39,14 +40,45 @@ type FunnelCounts struct {
 	// archived jobs only. A pending or rejected job has no observed payload
 	// hash we can vouch for, and a job's expected hash is attacker-supplied.
 	UploadHashes, DownloadHashes int64
+
+	// Non-transfer file events and separately recorded TTY artifacts.
+	RedirectEvents, StdinEvents, UnknownFileEvents, TTYRecordings int64
 }
 
-// funnelDownloadPredicate identifies sessions with transfer signals: a Cowrie
-// file transfer in either direction, or a command naming a remote address.
+// Cowrie's normalized file_download kind includes local writes and failures.
+// Keep the raw JSON behind a lazy CASE: it can be missing or clipped, and most
+// events aren't file events at all. file_upload, unlike file_download, maps
+// one-to-one. A path or URL-looking command alone never proves a download.
+// The events table (or a window of it) must be aliased as e.
+const fileActivityKindSQL = `CASE
+  WHEN e.source IS NOT 'cowrie' THEN 'unknown'
+  WHEN e.kind='file_upload' THEN 'upload'
+  WHEN e.kind IS NOT 'file_download' THEN 'unknown'
+  WHEN json_valid(e.raw) IS NOT 1 THEN 'unknown'
+  WHEN json_extract(e.raw,'$.eventid')='cowrie.session.file_download.failed' THEN 'download_failed'
+  WHEN json_extract(e.raw,'$.eventid') IS NOT 'cowrie.session.file_download' THEN 'unknown'
+  WHEN json_extract(e.raw,'$.message') GLOB 'Saved redir contents with SHA-256*' THEN
+    CASE WHEN json_type(e.raw,'$.destfile') IS NULL OR
+      (json_type(e.raw,'$.destfile')='text' AND json_extract(e.raw,'$.destfile')<>'')
+      THEN 'redirect' ELSE 'unknown' END
+  WHEN json_extract(e.raw,'$.message') GLOB 'Saved stdin contents with SHA-256*' THEN
+    CASE WHEN json_type(e.raw,'$.destfile') IS NULL OR json_extract(e.raw,'$.destfile')=''
+      THEN 'stdin' ELSE 'unknown' END
+  WHEN json_type(e.raw,'$.url')='text' AND (
+    lower(json_extract(e.raw,'$.url')) GLOB 'http://[a-z0-9[]*' OR
+    lower(json_extract(e.raw,'$.url')) GLOB 'https://[a-z0-9[]*' OR
+    lower(json_extract(e.raw,'$.url')) GLOB 'ftp://[a-z0-9[]*' OR
+    lower(json_extract(e.raw,'$.url')) GLOB 'tftp://[a-z0-9[]*'
+  ) THEN 'download'
+  ELSE 'unknown'
+END`
+
+// A transfer signal is a classified file transfer in either direction
+// (including failed attempts), or a command naming a remote address.
 // Command text isn't proof a transfer ran. The match approximates
 // capture.ExtractURLs in SQL, but is deliberately broader (it includes FTP
 // and TFTP even though capture cannot fetch them).
-const funnelDownloadPredicate = `kind IN ('file_download','file_upload') OR (kind='command' AND (instr(command,'http://')>0 OR instr(command,'https://')>0 OR instr(command,'ftp://')>0 OR instr(command,'tftp ')>0 OR instr(command,'tftp'||char(9))>0 OR instr(lower(command),'/dev/tcp/')>0))`
+const funnelDownloadPredicate = `kind='transfer' OR (kind='command' AND (instr(command,'http://')>0 OR instr(command,'https://')>0 OR instr(command,'ftp://')>0 OR instr(command,'tftp ')>0 OR instr(command,'tftp'||char(9))>0 OR instr(lower(command),'/dev/tcp/')>0))`
 
 // funnelAuthKinds are the failed-authentication event kinds Cowrie records
 // before (or instead of) an accepted login. AuthFailed counts sessions with at
@@ -113,42 +145,60 @@ func (s *Store) PayloadFunnel(ctx context.Context, since time.Time, pol SharePol
 	}
 	defer tx.Rollback()
 
-	// Command text feeds the session-level transfer-signal predicate only.
-	window, args := globalEventTimeBranches("session_id,kind,command", &since,
-		"source='cowrie' AND session_id<>'' AND kind IN ('connect','accepted','command','file_download','file_upload','tunnel',"+funnelAuthKinds+")", nil)
-	query := `WITH w AS (` + window + `) SELECT
-  COUNT(DISTINCT CASE WHEN kind='connect' THEN session_id END),
-  COUNT(DISTINCT CASE WHEN kind IN (` + funnelAuthKinds + `) THEN session_id END),
-  COUNT(DISTINCT CASE WHEN kind='accepted' THEN session_id END),
-  COUNT(DISTINCT CASE WHEN kind='command' THEN session_id END),
-  COUNT(DISTINCT CASE WHEN kind='tunnel' THEN session_id END),
-  COUNT(DISTINCT CASE WHEN ` + funnelDownloadPredicate + ` THEN session_id END)
-FROM w`
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(&out.Connected, &out.AuthFailed, &out.LoggedIn, &out.RanCommands, &out.Tunnel, &out.DownloadAttempt); err != nil {
-		return out, err
-	}
-
-	// File events need no session ID to be archived. Count them independently
-	// of the session-scoped query, without loading unrelated command text.
-	transferWindow, transferArgs := globalEventTimeBranches("id,kind", &since,
-		"source='cowrie' AND kind IN ('file_upload','file_download')", nil)
-	telemetry := `WITH w AS (` + transferWindow + `) SELECT
-  COALESCE(SUM(kind='file_upload'),0),
-  COALESCE(SUM(kind='file_download'),0),
-  COALESCE(SUM(kind='file_upload' AND j.state='archived'),0),
-  COALESCE(SUM(kind='file_upload' AND (j.id IS NULL OR j.state IN ('pending','retry','leased'))),0),
-  COALESCE(SUM(kind='file_upload' AND j.state IN ('rejected','failed')),0),
-  COALESCE(SUM(kind='file_download' AND j.state='archived'),0),
-  COALESCE(SUM(kind='file_download' AND (j.id IS NULL OR j.state IN ('pending','retry','leased'))),0),
-  COALESCE(SUM(kind='file_download' AND j.state IN ('rejected','failed')),0),
-  COUNT(DISTINCT CASE WHEN kind='file_upload' AND j.state='archived' AND j.result_sha256<>'' THEN j.result_sha256 END),
-  COUNT(DISTINCT CASE WHEN kind='file_download' AND j.state='archived' AND j.result_sha256<>'' THEN j.result_sha256 END)
-FROM w LEFT JOIN capture_file_jobs j ON j.event_id=w.id`
-	if err := tx.QueryRowContext(ctx, telemetry, transferArgs...).Scan(
-		&out.UploadEvents, &out.DownloadEvents,
+	// Only file events need raw evidence. Classify that narrow window once,
+	// retaining session-less events for archive telemetry but not for stages.
+	// +source keeps SQLite off the full-history (source,session_id,ts) index.
+	files, args := globalEventTimeBranches("id,session_id,source,kind,raw", &since,
+		"+source='cowrie' AND kind IN ('file_upload','file_download')", nil)
+	window, sessionArgs := globalEventTimeBranches("session_id,kind,command", &since,
+		"+source='cowrie' AND session_id<>'' AND kind IN ('connect','accepted','command','tunnel',"+funnelAuthKinds+")", nil)
+	args = append(args, sessionArgs...)
+	args = append(args, captureTime(since))
+	query := `WITH files AS MATERIALIZED (
+  SELECT e.id,e.session_id,` + fileActivityKindSQL + ` AS activity FROM (` + files + `) e
+), sessions AS (
+  SELECT session_id,kind,command FROM (` + window + `)
+  UNION ALL
+  SELECT session_id,'transfer',NULL FROM files
+  WHERE session_id<>'' AND activity IN ('upload','download','download_failed')
+), stages AS (
+  SELECT
+    COUNT(DISTINCT CASE WHEN kind='connect' THEN session_id END),
+    COUNT(DISTINCT CASE WHEN kind IN (` + funnelAuthKinds + `) THEN session_id END),
+    COUNT(DISTINCT CASE WHEN kind='accepted' THEN session_id END),
+    COUNT(DISTINCT CASE WHEN kind='command' THEN session_id END),
+    COUNT(DISTINCT CASE WHEN kind='tunnel' THEN session_id END),
+    COUNT(DISTINCT CASE WHEN ` + funnelDownloadPredicate + ` THEN session_id END)
+  FROM sessions
+), telemetry AS (
+  SELECT
+    COUNT(*) FILTER (WHERE activity='upload'),
+    COUNT(*) FILTER (WHERE activity IN ('download','download_failed')),
+    COUNT(*) FILTER (WHERE activity='download_failed'),
+    COUNT(*) FILTER (WHERE activity='redirect'),
+    COUNT(*) FILTER (WHERE activity='stdin'),
+    COUNT(*) FILTER (WHERE activity='unknown'),
+    COUNT(*) FILTER (WHERE activity='upload' AND j.state='archived'),
+    COUNT(*) FILTER (WHERE activity='upload' AND (j.id IS NULL OR j.state IN ('pending','retry','leased'))),
+    COUNT(*) FILTER (WHERE activity='upload' AND j.state IN ('rejected','failed')),
+    COUNT(*) FILTER (WHERE activity IN ('download','download_failed') AND j.state='archived'),
+    COUNT(*) FILTER (WHERE activity IN ('download','download_failed') AND (j.id IS NULL OR j.state IN ('pending','retry','leased'))),
+    COUNT(*) FILTER (WHERE activity IN ('download','download_failed') AND j.state IN ('rejected','failed')),
+    COUNT(DISTINCT j.result_sha256) FILTER (WHERE activity='upload' AND j.state='archived' AND j.result_sha256<>''),
+    COUNT(DISTINCT j.result_sha256) FILTER (WHERE activity='download' AND j.state='archived' AND j.result_sha256<>'')
+  FROM files f LEFT JOIN capture_file_jobs j ON j.event_id=f.id
+)
+SELECT stages.*,telemetry.*,
+  (SELECT COUNT(*) FROM artifacts INDEXED BY idx_artifacts_created
+   WHERE created_at>=? AND origin='cowrie_tty' AND status='fetched')
+FROM stages CROSS JOIN telemetry`
+	if err := tx.QueryRowContext(ctx, query, args...).Scan(
+		&out.Connected, &out.AuthFailed, &out.LoggedIn, &out.RanCommands, &out.Tunnel, &out.DownloadAttempt,
+		&out.UploadEvents, &out.DownloadEvents, &out.FailedDownloads,
+		&out.RedirectEvents, &out.StdinEvents, &out.UnknownFileEvents,
 		&out.UploadArchived, &out.UploadPending, &out.UploadRejected,
 		&out.DownloadArchived, &out.DownloadPending, &out.DownloadRejected,
-		&out.UploadHashes, &out.DownloadHashes); err != nil {
+		&out.UploadHashes, &out.DownloadHashes, &out.TTYRecordings); err != nil {
 		return out, err
 	}
 
@@ -200,21 +250,30 @@ FROM (SELECT DISTINCT sha256 FROM artifacts
 	return out, tx.Commit()
 }
 
-// PayloadTransferDirection is the actual Cowrie transfer direction observed for
-// one payload hash: archived capture jobs whose source event was a Cowrie
-// file_upload and/or file_download. It is deliberately not derived from an
-// artifact's origin or URL — an upload and a download both archive under
-// origin cowrie_file_download, so only the linked event kind proves direction.
+// PayloadTransferDirection counts known sources of archived bytes per hash.
+// The artifact origin alone can't distinguish these activities. A failed
+// download is evidence of an attempt, not a source of bytes.
 type PayloadTransferDirection struct {
-	Uploads, Downloads int64
+	Uploads, Downloads, Redirects, Stdin int64
 }
 
-// Label renders the direction for an artifact row: "upload", "download",
-// "both", or "" when no archived capture job proves a direction (unknown
-// provenance). Empty is the fail-closed answer; an artifact row with no
-// transfer evidence must not guess.
+const payloadActivityCountsSQL = `
+  COUNT(*) FILTER (WHERE activity='upload'),
+  COUNT(*) FILTER (WHERE activity='download'),
+  COUNT(*) FILTER (WHERE activity='redirect'),
+  COUNT(*) FILTER (WHERE activity='stdin')`
+
+// Label reserves "both" for upload + download. Mixtures involving local
+// writes are "mixed"; no known activity yields an empty label.
 func (d PayloadTransferDirection) Label() string {
 	switch {
+	case (d.Redirects > 0 || d.Stdin > 0) && (d.Uploads > 0 || d.Downloads > 0),
+		d.Redirects > 0 && d.Stdin > 0:
+		return "mixed"
+	case d.Redirects > 0:
+		return "redirect"
+	case d.Stdin > 0:
+		return "stdin"
 	case d.Uploads > 0 && d.Downloads > 0:
 		return "both"
 	case d.Uploads > 0:
@@ -254,14 +313,18 @@ func (s *Store) PayloadTransferDirections(ctx context.Context, since time.Time, 
 	// a membership set, and only matching archive jobs probe events by PK.
 	// No new index build on startup and no capture-ledger scan per hash.
 	rows, err := s.db.QueryContext(ctx, `
-SELECT j.result_sha256, SUM(e.kind='file_upload'), SUM(e.kind='file_download')
-FROM capture_file_jobs j CROSS JOIN events e ON e.id=j.event_id
-WHERE j.state='archived' AND j.result_sha256<>''
-  AND j.result_sha256 IN (SELECT value FROM json_each(?))
-  AND e.source='cowrie' AND e.kind IN ('file_upload','file_download')
-  AND ((e.ts_unix_ns IS NOT NULL AND e.ts>=?)
-    OR (e.ts_unix_ns IS NULL AND shardlure_event_time(e.ts,e.id)>=?))
-GROUP BY j.result_sha256`, string(wanted), cutoff, cutoff)
+WITH linked AS MATERIALIZED (
+  SELECT j.result_sha256,`+fileActivityKindSQL+` AS activity
+  FROM capture_file_jobs j CROSS JOIN events e ON e.id=j.event_id
+  WHERE j.state='archived' AND j.result_sha256<>''
+    AND j.result_sha256 IN (SELECT value FROM json_each(?))
+    AND e.source='cowrie' AND e.kind IN ('file_upload','file_download')
+    AND ((e.ts_unix_ns IS NOT NULL AND e.ts>=?)
+      OR (e.ts_unix_ns IS NULL AND shardlure_event_time(e.ts,e.id)>=?))
+)
+SELECT result_sha256,`+payloadActivityCountsSQL+`
+FROM linked WHERE activity NOT IN ('unknown','download_failed')
+GROUP BY result_sha256`, string(wanted), cutoff, cutoff)
 	if err != nil {
 		return nil, err
 	}
@@ -270,7 +333,7 @@ GROUP BY j.result_sha256`, string(wanted), cutoff, cutoff)
 	for rows.Next() {
 		var sha string
 		var dir PayloadTransferDirection
-		if err := rows.Scan(&sha, &dir.Uploads, &dir.Downloads); err != nil {
+		if err := rows.Scan(&sha, &dir.Uploads, &dir.Downloads, &dir.Redirects, &dir.Stdin); err != nil {
 			return nil, err
 		}
 		out[sha] = dir

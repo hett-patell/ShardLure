@@ -27,8 +27,16 @@ type funnelDirectionJSON struct {
 }
 
 type funnelTransferJSON struct {
-	Uploads   funnelDirectionJSON `json:"uploads"`
-	Downloads funnelDirectionJSON `json:"downloads"`
+	Uploads         funnelDirectionJSON `json:"uploads"`
+	Downloads       funnelDirectionJSON `json:"downloads"`
+	FailedDownloads int64               `json:"failedDownloads"` // subset of downloads.events, not archive failures
+}
+
+type funnelFileJSON struct {
+	Redirects     int64 `json:"redirects"`
+	Stdin         int64 `json:"stdin"`
+	Unknown       int64 `json:"unknown"`
+	TTYRecordings int64 `json:"ttyRecordings"`
 }
 
 // funnelActivityJSON counts session activity separately from the funnel
@@ -47,6 +55,7 @@ type funnelActivityJSON struct {
 type funnelTelemetryJSON struct {
 	Activity  funnelActivityJSON `json:"activity"`
 	Transfers funnelTransferJSON `json:"transfers"`
+	Files     funnelFileJSON     `json:"files"`
 }
 
 type funnelJSON struct {
@@ -81,6 +90,13 @@ func funnelTelemetry(w observability.FunnelWindow) funnelTelemetryJSON {
 				Rejected:       w.DownloadRejected,
 				ArchivedHashes: w.DownloadHashes,
 			},
+			FailedDownloads: w.FailedDownloads,
+		},
+		Files: funnelFileJSON{
+			Redirects:     w.RedirectEvents,
+			Stdin:         w.StdinEvents,
+			Unknown:       w.UnknownFileEvents,
+			TTYRecordings: w.TTYRecordings,
 		},
 	}
 }

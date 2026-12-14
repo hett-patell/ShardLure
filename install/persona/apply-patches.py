@@ -116,7 +116,8 @@ PATCHES = (
     # the sink-target, shared-filesystem, or capture-permissions edits.
     "collection-observations.py",
     # The fixed SSH deadline cut active SFTP uploads on ARM (#25). Observe
-    # successful writes after collection-observations, without changing quotas.
+    # successful writes after collection-observations, without changing quotas;
+    # carry the transport's close reason through the handle to file_upload.
     "sftp-upload-deadline.py",
 )
 

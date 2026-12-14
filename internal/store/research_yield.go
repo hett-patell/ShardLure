@@ -9,11 +9,10 @@ import (
 // ArchiveSample is a Cowrie archive record, not a verdict about the bytes.
 // The reader opens only the canonical content-addressed file under its root.
 type ArchiveSample struct {
-	SHA256   string
-	Size     int64
-	Archived time.Time
-	Upload   bool // an exact retained upload event, not protocol attribution
-	Download bool
+	SHA256    string
+	Size      int64
+	Archived  time.Time
+	Direction PayloadTransferDirection // exact retained event links, not protocol attribution
 }
 
 const researchArchivePredicate = `origin='cowrie_file_download' AND status='fetched'
@@ -22,20 +21,29 @@ AND local_path<>'' AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'`
 // ResearchArchiveSamples returns newest distinct Cowrie archive hashes by
 // archive time. One extra result lets the caller report a bounded sample.
 func (s *Store) ResearchArchiveSamples(ctx context.Context, since, until time.Time, limit int) ([]ArchiveSample, error) {
-	rows, err := s.db.QueryContext(ctx, `WITH eligible AS (
+	// Limit the sample before consulting events.raw. Include every exact
+	// link in the archive window for those hashes, not just the newest row.
+	rows, err := s.db.QueryContext(ctx, `WITH eligible AS MATERIALIZED (
   SELECT id,sha256,size_bytes,created_at,url
-  FROM artifacts WHERE created_at>=? AND created_at<? AND `+researchArchivePredicate+`
+  FROM artifacts INDEXED BY idx_artifacts_created
+  WHERE created_at>=? AND created_at<? AND `+researchArchivePredicate+`
 ), recent AS (
-  SELECT a.sha256,a.size_bytes,a.created_at,a.id,
-    MAX(CASE WHEN e.kind='file_upload' THEN 1 ELSE 0 END) OVER (PARTITION BY a.sha256) AS upload,
-    MAX(CASE WHEN e.kind='file_download' THEN 1 ELSE 0 END) OVER (PARTITION BY a.sha256) AS download,
-    ROW_NUMBER() OVER (PARTITION BY a.sha256 ORDER BY a.created_at DESC,a.id DESC) AS rank
+  SELECT sha256,size_bytes,created_at,id,
+    ROW_NUMBER() OVER (PARTITION BY sha256 ORDER BY created_at DESC,id DESC) AS rank
+  FROM eligible
+), sample AS MATERIALIZED (
+  SELECT sha256,size_bytes,created_at,id FROM recent
+  WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?
+), linked AS MATERIALIZED (
+  SELECT a.sha256,`+fileActivityKindSQL+` AS activity
   FROM eligible a LEFT JOIN events e
     ON a.url GLOB 'cowrie-event:*' AND e.id=CAST(substr(a.url,14) AS INTEGER)
-    AND a.url='cowrie-event:'||e.id AND e.source='cowrie'
+    AND a.url='cowrie-event:'||e.id
+  WHERE a.sha256 IN (SELECT sha256 FROM sample)
 )
-SELECT sha256,size_bytes,created_at,upload,download FROM recent
-WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?`, captureTime(since), captureTime(until), limit)
+SELECT s.sha256,s.size_bytes,s.created_at,`+payloadActivityCountsSQL+`
+FROM sample s JOIN linked l ON l.sha256=s.sha256
+GROUP BY s.sha256 ORDER BY s.created_at DESC,s.id DESC`, captureTime(since), captureTime(until), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +52,8 @@ WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?`, captureTime(since), capt
 	for rows.Next() {
 		var row ArchiveSample
 		var raw string
-		if err := rows.Scan(&row.SHA256, &row.Size, &raw, &row.Upload, &row.Download); err != nil {
+		d := &row.Direction
+		if err := rows.Scan(&row.SHA256, &row.Size, &raw, &d.Uploads, &d.Downloads, &d.Redirects, &d.Stdin); err != nil {
 			return nil, err
 		}
 		if row.Archived, err = parseTime(raw); err != nil {

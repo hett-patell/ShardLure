@@ -45,12 +45,6 @@ func (s *Server) handleCapture(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "capture", err, http.StatusInternalServerError)
 		return
 	}
-	rows, err := s.st.ListRecentArtifacts(35)
-	if err != nil {
-		httpError(w, "capture", err, http.StatusInternalServerError)
-		return
-	}
-
 	resp := captureResponse{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		Summary: captureSummary{
@@ -63,6 +57,15 @@ func (s *Server) handleCapture(w http.ResponseWriter, r *http.Request) {
 	}
 	if !sum.LastTS.IsZero() {
 		resp.Summary.LastAt = sum.LastTS.UTC().Format(time.RFC3339)
+	}
+	if scope := r.URL.Query().Get("activity"); scope != "" {
+		s.servePayloadActivity(w, r, scope, resp.Summary)
+		return
+	}
+	rows, err := s.st.ListRecentArtifacts(35)
+	if err != nil {
+		httpError(w, "capture", err, http.StatusInternalServerError)
+		return
 	}
 	for _, a := range rows {
 		url := a.URL

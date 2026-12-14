@@ -178,10 +178,25 @@ func classifyOpen(f *os.File) (Classification, error) {
 	return c, readErr
 }
 
+// ELFStructure checks the tables and declared length of an already identified
+// ELF. Dashboard polls don't need the family/packing scan of ClassifyFile.
+func ELFStructure(f io.ReaderAt, size int64) (truncated, malformed bool) {
+	_, truncated, malformed = readELFStructure(f, size)
+	return truncated, malformed
+}
+
+func readELFStructure(f io.ReaderAt, size int64) (*elf.File, bool, bool) {
+	ef, err := elf.NewFile(f)
+	if err != nil {
+		// A short read of a declared table is positive truncation evidence.
+		return nil, errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF), true
+	}
+	// A parseable table can still declare a PT_LOAD past the last byte.
+	// Size zero means Stat failed, not proof the file is complete.
+	return ef, size > 0 && elfProgramEnd(ef) > uint64(size), false
+}
+
 // classifyELF reads the ELF header to attach format and arch tags.
-// We open with debug/elf rather than parsing by hand because the
-// e_machine field encoding is annoyingly broad (EM_ARM, EM_AARCH64,
-// EM_X86_64, EM_386, EM_MIPS, EM_MIPSEL, EM_PPC, EM_PPC64, ...).
 func classifyELF(f io.ReaderAt, size int64, buf []byte, c *Classification) {
 	c.FileKind = "ELF"
 	c.Tags = append(c.Tags, "elf")
@@ -201,18 +216,9 @@ func classifyELF(f io.ReaderAt, size int64, buf []byte, c *Classification) {
 	// generic-build exclusion, which keys on that family, let the payload
 	// link (campaign final audit M-1). Cowrie does capture partial downloads.
 	// Outbound() strips that family again for anything shipped to abuse.ch.
-	ef, err := elf.NewFile(f)
-	if err != nil {
-		ef = nil // isPackedELF and the checks below take nil as "no structure"
-		c.HeaderMalformed = true
-		// A short read is truncation, not corruption: the header announced a
-		// table this file does not contain. Cowrie captures exactly this shape
-		// when a session dies mid-download (section headers sit at the END of
-		// an ELF, so the fragment is a valid prefix and nothing else).
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			c.Truncated = true
-		}
-	} else {
+	var ef *elf.File
+	ef, c.Truncated, c.HeaderMalformed = readELFStructure(f, size)
+	if ef != nil {
 		switch ef.Machine {
 		case elf.EM_X86_64:
 			c.Tags = append(c.Tags, "x86-64")
@@ -233,14 +239,6 @@ func classifyELF(f io.ReaderAt, size int64, buf []byte, c *Classification) {
 		// they bundle libc to avoid the target's missing dynamic loader.
 		if isStaticELF(ef) {
 			c.Tags = append(c.Tags, "static")
-		}
-		// A header that parses can still describe a longer file than the one we
-		// hold: a cut that lands after the section table but before the last
-		// PT_LOAD body parses cleanly and would otherwise look whole. Compare
-		// the highest segment end against the real size (size 0 = Stat failed,
-		// check skipped rather than trusted).
-		if size > 0 && elfProgramEnd(ef) > uint64(size) {
-			c.Truncated = true
 		}
 	}
 	// Packing detection (verdict signal + reason to withhold a family guess).

@@ -30,6 +30,7 @@ func TestFunnelWindowCopiesEveryField(t *testing.T) {
 		UploadArchived: 14, UploadPending: 15, UploadRejected: 16,
 		DownloadArchived: 17, DownloadPending: 18, DownloadRejected: 19,
 		UploadHashes: 20, DownloadHashes: 21,
+		FailedDownloads: 22, RedirectEvents: 23, StdinEvents: 24, UnknownFileEvents: 25, TTYRecordings: 26,
 	}
 	want := observability.FunnelWindow{
 		Connected: 1, AuthFailed: 2, LoggedIn: 3, RanCommands: 4, Tunnel: 5, DownloadAttempt: 6,
@@ -38,6 +39,7 @@ func TestFunnelWindowCopiesEveryField(t *testing.T) {
 		UploadArchived: 14, UploadPending: 15, UploadRejected: 16,
 		DownloadArchived: 17, DownloadPending: 18, DownloadRejected: 19,
 		UploadHashes: 20, DownloadHashes: 21,
+		FailedDownloads: 22, RedirectEvents: 23, StdinEvents: 24, UnknownFileEvents: 25, TTYRecordings: 26,
 	}
 	if got := funnelWindow(c); got != want {
 		t.Fatalf("funnelWindow = %+v, want %+v", got, want)

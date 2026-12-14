@@ -256,13 +256,15 @@ type sessionTranscript struct {
 }
 
 type sessionEventRow struct {
-	TS       string `json:"ts"`
-	OffsetMs int64  `json:"offsetMs"`
-	Kind     string `json:"kind"`
-	User     string `json:"user,omitempty"`
-	Command  string `json:"command,omitempty"`
-	SHA256   string `json:"sha256,omitempty"`
-	Filename string `json:"filename,omitempty"`
+	Activity        string `json:"activity,omitempty"`
+	SFTPCloseReason string `json:"sftpCloseReason,omitempty"`
+	TS              string `json:"ts"`
+	OffsetMs        int64  `json:"offsetMs"`
+	Kind            string `json:"kind"`
+	User            string `json:"user,omitempty"`
+	Command         string `json:"command,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	Filename        string `json:"filename,omitempty"`
 	// Dst is the proxy/pivot destination (host:port) on tunnel lines, so the
 	// timeline shows where the attacker forwarded to. Empty on other kinds.
 	Dst   string   `json:"dst,omitempty"`
@@ -325,17 +327,24 @@ func (s *Server) handleIntelSession(w http.ResponseWriter, r *http.Request) {
 			resp.DurMillis = d
 		}
 	}
+	files, err := s.st.FileObservations(r.Context(), events)
+	if err != nil {
+		httpError(w, "session file observations", err, http.StatusInternalServerError)
+		return
+	}
 	t0 := events[0].TS
 	for _, e := range events {
 		row := sessionEventRow{
-			TS:       e.TS.UTC().Format(time.RFC3339),
-			OffsetMs: e.TS.Sub(t0).Milliseconds(),
-			Kind:     string(e.Kind),
-			User:     e.Username,
-			Command:  e.Command,
-			SHA256:   e.SHA256,
-			Filename: e.Filename,
-			Techs:    mitre.ClassifyOne(e),
+			Activity:        files[e.ID].Activity,
+			SFTPCloseReason: files[e.ID].SFTPCloseReason,
+			TS:              e.TS.UTC().Format(time.RFC3339),
+			OffsetMs:        e.TS.Sub(t0).Milliseconds(),
+			Kind:            string(e.Kind),
+			User:            e.Username,
+			Command:         e.Command,
+			SHA256:          e.SHA256,
+			Filename:        e.Filename,
+			Techs:           mitre.ClassifyOne(e),
 		}
 		if e.Kind == models.KindTunnel && e.DstIP != "" {
 			row.Dst = e.DstIP
@@ -1911,15 +1920,23 @@ func (s *Server) handleIntelTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	files, err := s.st.FileObservations(r.Context(), events)
+	if err != nil {
+		httpError(w, "timeline file observations", err, http.StatusInternalServerError)
+		return
+	}
+
 	type timelineEvent struct {
-		TS       string `json:"ts"`
-		Kind     string `json:"kind"`
-		SrcIP    string `json:"srcIp"`
-		Username string `json:"username,omitempty"`
-		Command  string `json:"command,omitempty"`
-		Session  string `json:"session,omitempty"`
-		Actor    string `json:"actor,omitempty"`
-		Source   string `json:"source"`
+		TS              string `json:"ts"`
+		Activity        string `json:"activity,omitempty"`
+		SFTPCloseReason string `json:"sftpCloseReason,omitempty"`
+		Kind            string `json:"kind"`
+		SrcIP           string `json:"srcIp"`
+		Username        string `json:"username,omitempty"`
+		Command         string `json:"command,omitempty"`
+		Session         string `json:"session,omitempty"`
+		Actor           string `json:"actor,omitempty"`
+		Source          string `json:"source"`
 	}
 	rows := make([]timelineEvent, 0, len(events))
 	for _, e := range events {
@@ -1927,14 +1944,16 @@ func (s *Server) handleIntelTimeline(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rows = append(rows, timelineEvent{
-			TS:       e.TS.UTC().Format(time.RFC3339),
-			Kind:     string(e.Kind),
-			SrcIP:    e.SrcIP,
-			Username: e.Username,
-			Command:  e.Command,
-			Session:  e.SessionID,
-			Actor:    actor.TrimActorPrefix(e.ActorID),
-			Source:   string(e.Source),
+			Activity:        files[e.ID].Activity,
+			SFTPCloseReason: files[e.ID].SFTPCloseReason,
+			TS:              e.TS.UTC().Format(time.RFC3339),
+			Kind:            string(e.Kind),
+			SrcIP:           e.SrcIP,
+			Username:        e.Username,
+			Command:         e.Command,
+			Session:         e.SessionID,
+			Actor:           actor.TrimActorPrefix(e.ActorID),
+			Source:          string(e.Source),
 		})
 	}
 	resp := struct {

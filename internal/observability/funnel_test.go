@@ -64,6 +64,7 @@ func TestTransferTelemetryWindowPreserved(t *testing.T) {
 		UploadArchived: 14, UploadPending: 15, UploadRejected: 16,
 		DownloadArchived: 17, DownloadPending: 18, DownloadRejected: 19,
 		UploadHashes: 20, DownloadHashes: 21,
+		FailedDownloads: 22, RedirectEvents: 23, StdinEvents: 24, UnknownFileEvents: 25, TTYRecordings: 26,
 	}
 	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	m := New(func() time.Time { return now }, 0)

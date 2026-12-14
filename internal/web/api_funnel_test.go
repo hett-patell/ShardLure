@@ -35,14 +35,16 @@ var funnelTestDay = observability.FunnelWindow{Connected: 101, AuthFailed: 110, 
 	UploadEvents: 112, DownloadEvents: 113,
 	UploadArchived: 114, UploadPending: 115, UploadRejected: 116,
 	DownloadArchived: 117, DownloadPending: 118, DownloadRejected: 119,
-	UploadHashes: 120, DownloadHashes: 121}
+	UploadHashes: 120, DownloadHashes: 121,
+	FailedDownloads: 122, RedirectEvents: 123, StdinEvents: 124, UnknownFileEvents: 125, TTYRecordings: 126}
 var funnelTestWeek = observability.FunnelWindow{Connected: 701, AuthFailed: 710, LoggedIn: 702, RanCommands: 703,
 	Tunnel: 711, DownloadAttempt: 704, Captured: 705, NewPayloads: 706,
 	SharedBazaar: 707, SharedURLhaus: 708, SharedThreatFox: 709,
 	UploadEvents: 712, DownloadEvents: 713,
 	UploadArchived: 714, UploadPending: 715, UploadRejected: 716,
 	DownloadArchived: 717, DownloadPending: 718, DownloadRejected: 719,
-	UploadHashes: 720, DownloadHashes: 721}
+	UploadHashes: 720, DownloadHashes: 721,
+	FailedDownloads: 722, RedirectEvents: 723, StdinEvents: 724, UnknownFileEvents: 725, TTYRecordings: 726}
 
 func wantFunnelStages() []funnelStageJSON {
 	names := []string{"connected", "logged_in", "ran_commands", "download_attempt", "captured",
@@ -158,16 +160,20 @@ func TestTransferTelemetryFunnelAPI(t *testing.T) {
 	wantDay := funnelTelemetryJSON{
 		Activity: funnelActivityJSON{Connected: 101, AuthFailed: 110, Accepted: 102, Commands: 103, Tunnels: 111},
 		Transfers: funnelTransferJSON{
-			Uploads:   funnelDirectionJSON{Events: 112, Archived: 114, Pending: 115, Rejected: 116, ArchivedHashes: 120},
-			Downloads: funnelDirectionJSON{Events: 113, Archived: 117, Pending: 118, Rejected: 119, ArchivedHashes: 121},
+			Uploads:         funnelDirectionJSON{Events: 112, Archived: 114, Pending: 115, Rejected: 116, ArchivedHashes: 120},
+			Downloads:       funnelDirectionJSON{Events: 113, Archived: 117, Pending: 118, Rejected: 119, ArchivedHashes: 121},
+			FailedDownloads: 122,
 		},
+		Files: funnelFileJSON{Redirects: 123, Stdin: 124, Unknown: 125, TTYRecordings: 126},
 	}
 	wantWeek := funnelTelemetryJSON{
 		Activity: funnelActivityJSON{Connected: 701, AuthFailed: 710, Accepted: 702, Commands: 703, Tunnels: 711},
 		Transfers: funnelTransferJSON{
-			Uploads:   funnelDirectionJSON{Events: 712, Archived: 714, Pending: 715, Rejected: 716, ArchivedHashes: 720},
-			Downloads: funnelDirectionJSON{Events: 713, Archived: 717, Pending: 718, Rejected: 719, ArchivedHashes: 721},
+			Uploads:         funnelDirectionJSON{Events: 712, Archived: 714, Pending: 715, Rejected: 716, ArchivedHashes: 720},
+			Downloads:       funnelDirectionJSON{Events: 713, Archived: 717, Pending: 718, Rejected: 719, ArchivedHashes: 721},
+			FailedDownloads: 722,
 		},
+		Files: funnelFileJSON{Redirects: 723, Stdin: 724, Unknown: 725, TTYRecordings: 726},
 	}
 	if got.Day != wantDay || got.Week != wantWeek {
 		t.Fatalf("telemetry day=%+v week=%+v, want day=%+v week=%+v", got.Day, got.Week, wantDay, wantWeek)
