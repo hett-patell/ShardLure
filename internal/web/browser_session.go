@@ -121,6 +121,9 @@ func writeDashboardSignIn(w http.ResponseWriter, r *http.Request) {
 		action = "/intel"
 	}
 	w.Header().Set("WWW-Authenticate", `Bearer realm="shardlure-dashboard"`)
+	// no-referrer can turn a native form POST's Origin into "null".
+	// Retain the origin for this same-origin form, never for other sites.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusUnauthorized)
 	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · ShardLure</title><main><h1>Sign in to ShardLure</h1><form method="post" action="`+action+`"><label>Dashboard token <input name="token" type="password" autocomplete="current-password" required></label> <button type="submit">Sign in</button></form></main></html>`)

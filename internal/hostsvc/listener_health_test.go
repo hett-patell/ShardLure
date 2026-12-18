@@ -53,6 +53,8 @@ func TestManagedListenerPlan(t *testing.T) {
 		{"other service", "User=cowrie", "User=sshd", 0},
 		{"wrong working directory", "WorkingDirectory=" + target.Home, "WorkingDirectory=/elsewhere", 0},
 		{"uncertain precedence", "EnvironmentFiles=", "EnvironmentFiles=/etc/extra", 0},
+		{"systemd omits empty environment files", "EnvironmentFiles=\n", "", 1},
+		{"missing required property", "NeedDaemonReload=no\n", "", 0},
 		{"disabled by override", "TZ=UTC", "TZ=UTC COWRIE_SSH_ENABLED=false", 0},
 		{"wrong log", "TZ=UTC", "TZ=UTC COWRIE_OUTPUT_JSONLOG_LOGFILE=other", 0},
 		{"reloading", "NeedDaemonReload=no", "NeedDaemonReload=yes", 0},

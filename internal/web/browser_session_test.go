@@ -11,12 +11,18 @@ import (
 func TestBrowserSignInUsesDistinctSessionCredential(t *testing.T) {
 	const token = "operator-test-value"
 	s := newAuthTestServer(t, token)
+	w := httptest.NewRecorder()
+	handler := securityHeaders(s.routes())
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "https://example.test/intel", nil))
+	if w.Code != http.StatusUnauthorized || w.Header().Get("Referrer-Policy") != "same-origin" {
+		t.Fatal("sign-in form must allow the browser to send its same-origin POST's Origin")
+	}
 	values := url.Values{"token": {token}}
 	r := httptest.NewRequest(http.MethodPost, "https://example.test/intel", strings.NewReader(values.Encode()))
 	r.Header.Set("Origin", "https://example.test")
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	w := httptest.NewRecorder()
-	s.routes().ServeHTTP(w, r)
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, r)
 	cookies := w.Result().Cookies()
 	if w.Code != http.StatusSeeOther || w.Header().Get("Location") != "/intel" || len(cookies) != 1 {
 		t.Fatalf("invalid sign-in response: status %d, %d cookies", w.Code, len(cookies))

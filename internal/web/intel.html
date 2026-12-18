@@ -3128,7 +3128,7 @@ function buildPalette(q) {
     }
   });
   (_lastIntel && _lastIntel.recentCommands ? _lastIntel.recentCommands : []).forEach(function (c) {
-    if ((c.command || '').toLowerCase().indexOf(q) < 0) return;
+    if (c.nonText || (c.command || '').toLowerCase().indexOf(q) < 0) return;
     if (out.filter(function (r) { return r.group === 'Commands'; }).length >= 5) return;
     out.push({
       group: 'Commands', label: c.command, sub: c.ip || '',

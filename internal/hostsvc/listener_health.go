@@ -187,7 +187,9 @@ func listenerPlan(t ListenerTarget, body []byte, cfg string) managedListenerPlan
 		props[key] = value
 	}
 	for key := range strings.SplitSeq(listenerKeys, ",") {
-		if _, present := props[key]; !present {
+		// systemctl show on systemd 255 omits an empty EnvironmentFiles
+		// array even with --all. A reported file is still rejected below.
+		if _, present := props[key]; !present && key != "EnvironmentFiles" {
 			return none
 		}
 	}
