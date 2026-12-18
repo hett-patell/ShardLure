@@ -80,6 +80,7 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 ### Interpreting sensor telemetry
 
 - **Sensor activity:** The rolling 24h panel counts distinct Cowrie sessions per signal, excluding unclustered observations from known admin traffic. It compares connection volume with the median of up to seven complete UTC days preceding the live window; the panel needs at least three days with observed connections. A missing day is not proof of downtime. Actual host SSH acceptances are separate; verify unexpected logins against the host's own access records.
+- **Sessions per port:** Compare Cowrie connection counts and traffic shares over the last 24 hours on **Activity**, or use the time chips in **Intel → Overview**. Each session counts once, even if it never logs in. Like Sensor activity, this excludes host SSH and unattributed sessions. Missing or conflicting listener evidence appears as **Unknown**, not port 22. On managed multi-port installs, configured ports can show zero sessions; this is not a reachability check.
 - **Payload collection:** Blue Team separates observed upload and download events from archived jobs, pending/untracked events, rejected/failed jobs, and distinct archived hashes. Counts overlap and are not a conversion funnel. The Payload Library shows direction only when a retained archive job links the hash to a Cowrie transfer event; a missing label is not evidence that no transfer occurred. Archive completion is not malware execution or a new disk integrity check.
 - **Measurement limits:** [Munteanu et al. (IMC ’25)](https://doi.org/10.1145/3730567.3764475) separate scanning, authentication and post-login actions and show that file activity need not produce a captured hash. [Shamsi et al.](https://arxiv.org/abs/2206.13614) find that common client fingerprints and credentials are weak links without corroboration. [Mikuláš et al. (*Scientific Data*, 2026)](https://doi.org/10.1038/s41597-026-08668-0) provide configuration-stratified Cowrie observations. Treat a single deployment’s changes as local measurements, not internet-wide rates or proof that a client recognized the sensor.
 
@@ -164,6 +165,39 @@ stays stopped. If the replacement fails to start or listen, the upgrade
 stops it, restores the old tree and any changed unit, and brings back the
 previous service if it had been running. A failed replacement is kept as
 `cowrie.failed-<commit>-<time>` for inspection.
+
+### Optional extra SSH ports
+
+Both installers still configure **one** Cowrie SSH port by default. After
+installation, run these commands from the release checkout. Use the same
+`SHARDLURE_DATA` and `COWRIE_USER` as the original install if customized.
+
+```bash
+sudo python3 scripts/shardlure.py cowrie-ports                              # current listeners
+sudo python3 scripts/shardlure.py cowrie-ports --extra-ssh 2022,8022        # preview
+sudo python3 scripts/shardlure.py cowrie-ports --extra-ssh 2022,8022 --apply
+sudo python3 scripts/shardlure.py cowrie-ports --reset --apply              # original port only
+```
+
+`--extra-ssh` replaces the **extra** list, never the primary. Choose up to
+eight distinct free TCP ports (1024–65535), excluding admin SSH and the
+dashboard. All listeners use the original IPv4 bind (`0.0.0.0` or `127.0.0.1`),
+host keys, capture limits and log. Custom endpoints, proxy setups and Telnet
+are not managed. Do not use port 2222 if that is your admin SSH port.
+
+**Review inbound network rules first.** A wildcard listener may be public
+immediately. This command never changes UFW, cloud firewall rules, admin SSH
+or the dashboard. Allow only the intended sensor ports separately and close
+those rules when retiring the listeners. Use an idle window: `--apply` refuses
+established Cowrie connections and restarts only Cowrie. A new connection
+during the restart can be interrupted. If Cowrie does not own every expected
+listener, the command restores and verifies the previous settings.
+
+The managed `cowrie.service.d/50-shardlure-ssh-ports.conf` drop-in survives
+`cowrie-upgrade`. Reset before reinstalling. Uninstall removes the managed
+drop-in, not your own overrides. **Sessions per port** uses `dst_port` from
+`cowrie.session.connect` in the Cowrie JSON log. On tunnel events `dst_port`
+is the requested remote target, **not** the sensor listener.
 
 ### Supported data filesystems
 
@@ -420,6 +454,7 @@ make fuzz                     # fuzz the 4 attacker-input parsers (FUZZTIME=5m t
 # on the honeypot host, where both the DB and the API are reachable
 curl -s localhost:8080/api/dashboard -o /tmp/d.json
 curl -s localhost:8080/api/intel     -o /tmp/i.json
+curl -s localhost:8080/api/intel/session-ports -o /tmp/ports.json
 sudo python3 scripts/verify-widgets.py
 ```
 

@@ -347,6 +347,27 @@ tbody tr:last-child td { border-bottom: 0; }
 .sensor-signals dd { margin: 0; font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .sensor-footer { padding-block-start: 7px; border-top: 1px solid var(--line-soft); }
 
+/* Session counts are exact; the bars show shares of the whole window. */
+#port-list { margin: 0; max-height: 224px; overflow: auto; font: var(--fs-sm)/1.4 var(--mono); }
+#port-list > div {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 5px 8px;
+  padding-block: 5px 9px;
+}
+#port-list > div::after {
+  content: ""; grid-column: 1 / -1;
+  height: 5px; border-radius: 3px;
+  background: linear-gradient(to right, var(--heat-4) var(--share), var(--glass-2) var(--share));
+}
+#port-list dd {
+  display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 8px;
+  margin: 0; text-align: right; font-variant-numeric: tabular-nums;
+}
+#port-list dd span { min-width: 6ch; color: var(--dim); font-size: var(--fs-xs); }
+#ports-note { line-height: 1.5; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;

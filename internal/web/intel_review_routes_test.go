@@ -20,6 +20,7 @@ func TestIntelReviewRoutesAreReadOnly(t *testing.T) {
 	}{
 		{"/api/intel/campaign/evidence?id=c-0123456789ab", http.StatusNotFound},
 		{"/api/intel/reporting-queue", http.StatusOK},
+		{"/api/intel/session-ports", http.StatusOK},
 	} {
 		for _, attempt := range []struct {
 			method, token string

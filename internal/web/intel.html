@@ -27,7 +27,7 @@
 <!-- Typography is self-hosted (internal/web/fonts, see its README): no egress,
      no third-party host in the CSP, identical rendering on an air-gapped box. -->
 <link rel="stylesheet" href="/fonts/fonts.css?v=3">
-<link rel="stylesheet" href="/themes.css?v=42" />
+<link rel="stylesheet" href="/themes.css?v=43" />
 <style>
   /* Pre-theme fallback: Obsidian's values, so the console stays legible if
      themes.css ever fails to load. themes.css's [data-theme] blocks win. */
@@ -109,10 +109,9 @@
   .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
   .grid > .panel { min-width: 0; overflow: hidden; }
   .grid .full { grid-column: 1 / -1; }
-  .grid.trio { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .grid + .grid { margin-top: 16px; }
-  @media (max-width: 1200px) { .grid.trio { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 1000px) { .grid, .grid.trio { grid-template-columns: 1fr; } }
+  @media (min-width: 1320px) { .grid.sensor-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
   .panel-head .meta { margin-right: auto; }
   .panel h2 .unit { color: var(--dim); font-weight: 400; font-size: var(--fs-sm); }
 
@@ -1005,7 +1004,7 @@
     </section>
   </div>
 
-  <div class="grid trio">
+  <div class="grid sensor-grid">
     <section class="panel">
       <h2>Sensor activity</h2>
       <div id="sensor-activity">
@@ -1020,6 +1019,11 @@
         </dl>
         <p class="sensor-footer">Host SSH acceptances (separate): <strong id="sensor-journal">—</strong> · as of <time id="sensor-as-of">—</time></p>
       </div>
+    </section>
+    <section class="panel session-ports" aria-labelledby="ports-title">
+      <div class="panel-head"><h2 id="ports-title">Sessions per port</h2><span class="meta" id="ports-window">Last 24h</span></div>
+      <dl id="port-list"></dl>
+      <p class="sensor-footer" id="ports-note">Loading sessions…</p>
     </section>
     <section class="panel">
       <h2>Attack geography</h2>
@@ -2596,13 +2600,18 @@ function overviewActive() {
   return !v || v.classList.contains('active');
 }
 pollEvery(5000, function(){ if (overviewActive()) refresh(); });
-pollEvery(15000, function(){ if (overviewActive()) refreshCapture(); });
+pollEvery(15000, function(){ if (overviewActive()) refreshOverviewWindow(); });
 window.addEventListener('resize', function() {
   if (window._lastHeatmap) drawHeatmap(window._lastHeatmap);
 });
 
 /* ==== Slice A: tabs, sticky filter bar, search ==== */
 const Filters = { window: '24h', search: '' };
+
+function refreshOverviewWindow() {
+  refreshCapture();
+  refreshSessionPorts(Filters.window);
+}
 
 function setActiveView(name) {
   document.querySelectorAll('.tab').forEach(function(t) {
@@ -2614,7 +2623,7 @@ function setActiveView(name) {
   document.querySelectorAll('.view').forEach(function(v) {
     v.classList.toggle('active', v.id === 'view-' + name);
   });
-  if (name === 'overview') refreshCapture();
+  if (name === 'overview') refreshOverviewWindow();
   // Persist via hash so refresh keeps the user on the same tab.
   if (location.hash.replace('#', '') !== 'tab=' + name) {
     history.replaceState(null, '', '#tab=' + name);
@@ -3070,7 +3079,7 @@ function onWindowChange(viewId, fn) {
   });
 }
 
-onWindowChange('view-overview', refreshCapture);
+onWindowChange('view-overview', refreshOverviewWindow);
 const searchInput = document.getElementById('search-input');
 
 /* Module state caches feeding the command palette so it can find items

@@ -226,7 +226,7 @@ func TestPollingIsVisibilityGated(t *testing.T) {
 			t.Errorf("intel.html missing %s", want)
 		}
 	}
-	// index.html has one poller. Every setInterval on the page must carry the
+	// Every setInterval on index.html must carry the
 	// hidden-tab guard in the same statement — a count, not a literal, so a
 	// second unguarded timer cannot slip in.
 	index := inlineScripts(indexHTML)

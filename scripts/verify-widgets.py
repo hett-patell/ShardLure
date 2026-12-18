@@ -5,6 +5,7 @@ Run ON the honeypot host, where the DB and the API are both reachable:
 
     curl -s localhost:8080/api/dashboard -o /tmp/d.json
     curl -s localhost:8080/api/intel     -o /tmp/i.json
+    curl -s localhost:8080/api/intel/session-ports -o /tmp/ports.json
     sudo python3 scripts/verify-widgets.py
 
 Every widget number is recomputed from `events`/`actors` with a query written
@@ -150,6 +151,33 @@ if landing_activity["window_end"] == intel_activity["window_end"]:
     exact("Sensor Activity", "same cached sample on both views", landing_activity, intel_activity)
 else:
     check_sensor_activity("Sensor Activity / intel", intel_activity)
+
+# Validate raw connect evidence independently of SQLite's JSON conversions.
+ports = json.load(open("/tmp/ports.json"))
+by_session = {}
+for sid, raw in con.execute("""
+        SELECT session_id, raw FROM events WHERE kind='connect' AND source='cowrie'
+          AND actor_id<>'' AND session_id<>'' AND julianday(ts)>=julianday(?) AND julianday(ts)<julianday(?)""",
+        (ports["windowStart"], ports["windowEnd"])):
+    seen = by_session.setdefault(sid, set())
+    try:
+        event = json.loads(raw or "{}")
+    except ValueError:
+        continue
+    port = event.get("dst_port") if isinstance(event, dict) else None
+    if isinstance(port, str) and port.isascii() and port.isdecimal():
+        digits = port.lstrip("0")
+        port = int(digits) if 1 <= len(digits) <= 5 else None
+    if type(port) is int and 1 <= port <= 65535:
+        seen.add(port)
+expected = {}
+for seen in by_session.values():
+    key = next(iter(seen)) if len(seen) == 1 else None
+    expected[key] = expected.get(key, 0) + 1
+observed = {row.get("port"): row["sessions"] for row in ports["rows"] if row["sessions"]}
+exact("Sessions per port", "observed sessions", observed, expected)
+exact("Sessions per port", "distinct connections", ports["total"], len(by_session))
+exact("Sessions per port", "row sum", sum(row["sessions"] for row in ports["rows"]), ports["total"])
 
 # ── Brute-Force Radar ────────────────────────────────────────────────────
 dead, wrong = [], []

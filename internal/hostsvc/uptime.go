@@ -1,10 +1,6 @@
-// Package hostsvc reads liveness facts about sibling systemd units.
-//
-// ShardLure and Cowrie run as SEPARATE systemd units with no IPC — the only
-// data contract between them is the JSON log file on disk. That boundary is
-// deliberate, so this package is intentionally tiny and read-only: it asks
-// systemd when a unit last started, and nothing else. It never starts, stops,
-// or reconfigures anything.
+// Package hostsvc reads uptime and configured listener metadata from systemd.
+// It never starts, stops or reconfigures a unit. Cowrie's JSON log remains
+// the only source of session activity.
 package hostsvc
 
 import (

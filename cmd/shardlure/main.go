@@ -395,7 +395,7 @@ func webOptions(cfg config.Config) web.Options {
 		GeoInsecureHTTP: cfg.GeoIP.InsecureHTTP,
 		GeoMMDB:         cfg.GeoIP.MMDB,
 		EvidenceDir:     cfg.CaptureEvidenceDir(),
-		// Read-only: used to show the honeypot's uptime on the dashboard.
+		// Read-only: honeypot uptime and configured SSH listeners.
 		CowrieUnit:          cfg.Cowrie.Unit,
 		BazaarAPIKey:        cfg.Intel.Bazaar.APIKey,
 		BazaarEndpoint:      cfg.Intel.Bazaar.Endpoint,

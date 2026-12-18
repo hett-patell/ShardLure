@@ -27,7 +27,7 @@
 <!-- Typography is self-hosted (internal/web/fonts, see its README): no egress,
      no third-party host in the CSP, identical rendering on an air-gapped box. -->
 <link rel="stylesheet" href="/fonts/fonts.css?v=3">
-<link rel="stylesheet" href="/themes.css?v=42" />
+<link rel="stylesheet" href="/themes.css?v=43" />
 <style>
   /* Pre-theme fallback: Obsidian's values, so the page stays legible if
      themes.css ever fails to load. themes.css's [data-theme] blocks win. */
@@ -56,7 +56,7 @@
 
   /* ── Watch floor ──
      The globe owns the stage and the feed runs beside it; the strip and the
-     three readouts sit below. Grid areas, never inline templates, so every
+     four readouts sit below. Grid areas, never inline templates, so every
      breakpoint can rearrange them. */
   .watch {
     display: grid;
@@ -64,7 +64,7 @@
     grid-template-areas:
       "stage stage stage stage stage stage stage stage feed feed feed feed"
       "spark spark spark spark spark spark spark spark spark spark spark spark"
-      "sources sources sources sources sources health health health threat threat threat threat";
+      "sources sources sources sources health health threat threat threat ports ports ports";
     gap: 16px;
     max-width: 1600px;
     margin: 0 auto;
@@ -83,6 +83,7 @@
   .rail-topips { grid-area: sources; }
   .landing-health { grid-area: health; }
   .landing-threat { grid-area: threat; }
+  .session-ports { grid-area: ports; }
 
   /* Identity before infrastructure: actors first, addresses second. */
   .landing-summary { padding: 2px 2px 0; }
@@ -217,7 +218,7 @@
 
   .hp-grid { margin: 0; }
   .hp-row {
-    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px;
     padding: 7px 0; border-bottom: 1px solid var(--line-soft);
   }
   .hp-row:last-child { border-bottom: 0; }
@@ -259,7 +260,7 @@
         "stage stage stage stage stage stage stage stage stage stage stage stage"
         "feed feed feed feed feed feed sources sources sources sources sources sources"
         "spark spark spark spark spark spark spark spark spark spark spark spark"
-        "health health health health health health threat threat threat threat threat threat";
+        "health health health health threat threat threat threat ports ports ports ports";
     }
     .globe-area { --globe-h: clamp(380px, 62vh, 640px); }
     .rail.right { min-height: 360px; }
@@ -271,7 +272,7 @@
     .topbar .tools { margin-left: auto; }
     .watch {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-areas: "stage" "feed" "spark" "sources" "threat" "health";
+      grid-template-areas: "stage" "feed" "spark" "sources" "threat" "ports" "health";
       gap: 12px;
       padding: 12px 12px 40px;
     }
@@ -378,6 +379,12 @@
       </dl>
       <p class="sensor-footer">Host SSH acceptances (separate): <strong id="sensor-journal">—</strong> · as of <time id="sensor-as-of">—</time></p>
     </div>
+  </section>
+
+  <section class="panel session-ports" aria-labelledby="ports-title">
+    <div class="panel-head"><h2 id="ports-title">Sessions per port</h2><span class="meta" id="ports-window">Last 24h</span></div>
+    <dl id="port-list"></dl>
+    <p class="sensor-footer" id="ports-note">Loading sessions…</p>
   </section>
 </main>
 <!-- geoip-attribution -->
@@ -622,7 +629,7 @@ const scheduleWidgetLayout = (() => {
   const panelNames = new Map([
     ['.rail-feed', 'Live feed'], ['.sparkline', 'Events per hour'],
     ['.rail-topips', 'Top source addresses'], ['.landing-health', 'Honeypot'],
-    ['.landing-threat', 'Sensor activity'],
+    ['.landing-threat', 'Sensor activity'], ['.session-ports', 'Sessions per port'],
   ]);
   const reset = document.getElementById('reset-widgets');
   const status = document.getElementById('widget-move-status');
@@ -1061,13 +1068,18 @@ async function refresh() {
 })();
 
 refresh();
+refreshSessionPorts('24h');
 // Skip ticks while the tab is hidden (a background tab polled the slowest
 // endpoint for nobody) and refresh immediately when it becomes visible again.
 setInterval(function () { if (!document.hidden) refresh(); }, 5000);
+setInterval(function () { if (!document.hidden) refreshSessionPorts('24h'); }, 15000);
 // Half a period since the last run, or a rapid hide/show toggle would fire
 // overlapping bursts of the slowest endpoint.
 document.addEventListener('visibilitychange', function () {
-  if (!document.hidden && Date.now() - _lastRefreshAt > 2500) refresh();
+  if (!document.hidden && Date.now() - _lastRefreshAt > 2500) {
+    refresh();
+    refreshSessionPorts('24h');
+  }
 });
 window.addEventListener('resize', function() { drawSpark(sparkData); });
 </script>

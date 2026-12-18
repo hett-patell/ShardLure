@@ -108,8 +108,7 @@ type Server struct {
 	abuseRewindowDefault   time.Duration
 	abuseCommentDefault    string
 	abuseAdmin             *netmatch.Set
-	// cowrieUnit names the sibling systemd unit running the honeypot. Used only
-	// to read its uptime for the dashboard; never to control it.
+	// cowrieUnit names the sibling unit. Read uptime and configured ports only.
 	cowrieUnit string
 	// tailscaleMode mirrors Options.TailscaleMode so RunContext can relax
 	// the wildcard-bind security check when Tailscale is the access control.
@@ -237,6 +236,9 @@ type Server struct {
 	sensorBaselineEnd   time.Time
 	sensorBaselineTried time.Time
 	sensorBaselineBusy  bool
+
+	// Shared across both pages, independent of their five-second refreshes.
+	sessionPorts [len(sessionPortHours)]sessionPortCache
 
 	// Windowed per-actor attack rates; see report_candidate.go.
 	ratesCache swrCache[*recentCounts]
@@ -756,9 +758,8 @@ type Options struct {
 	// GeoMMDB is the path to a MaxMind GeoLite2/GeoIP2 City database. When
 	// set, geolocation is resolved locally with no outbound HTTP.
 	GeoMMDB string
-	// CowrieUnit is the systemd unit running Cowrie, read ONLY to report the
-	// honeypot's uptime on the dashboard. Empty falls back to "cowrie"; a host
-	// without systemd simply reports uptime as unknown.
+	// CowrieUnit names the read-only source of uptime and configured SSH
+	// ports. Empty falls back to "cowrie". Both are optional without systemd.
 	CowrieUnit     string
 	BazaarAPIKey   string
 	BazaarEndpoint string
@@ -1049,6 +1050,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/intel", s.guardRead(s.handleIntel))
 	mux.HandleFunc("/api/intel/mitre", s.guardRead(s.handleIntelMitre))
 	mux.HandleFunc("/api/intel/sessions", s.guardRead(s.handleIntelSessions))
+	mux.HandleFunc("/api/intel/session-ports", s.guardRead(s.handleSessionPorts))
 	mux.HandleFunc("/api/intel/session", s.guardRead(s.handleIntelSession))
 	mux.HandleFunc("/api/intel/enrich", s.guardRead(s.requireQuotaHeader(s.handleIntelEnrich)))
 	mux.HandleFunc("/api/intel/ttp", s.guardRead(s.handleIntelTTP))
