@@ -122,6 +122,10 @@ const artifactsURLEpochIndex = `CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_
 // spelling, shared by it and the v27 rung, so fresh and migrated databases
 // carry identical index SQL (released_schema_test compares sqlite_master).
 var artifactsLazyIndexes = []string{
+	`CREATE INDEX IF NOT EXISTS idx_archive_signal_recent ON artifacts(id) WHERE ` + signalArchivePredicate,
+	`CREATE INDEX IF NOT EXISTS idx_archive_signal_hash ON artifacts(sha256,id) WHERE ` + signalArchivePredicate,
+	// Plain SQLite only: maintenance and legacy writers do not need Go functions.
+	`CREATE INDEX IF NOT EXISTS idx_artifacts_activity_time ON artifacts((` + quarantineActivityUTC + `),` + quarantineActivityTimestamp + `) WHERE origin='quarantine_fetch'`,
 	`CREATE INDEX IF NOT EXISTS idx_artifacts_sha256 ON artifacts(sha256)`,
 	`CREATE INDEX IF NOT EXISTS idx_artifacts_session ON artifacts(session_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_artifacts_created ON artifacts(created_at)`,

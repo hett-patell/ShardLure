@@ -5,6 +5,8 @@ import (
 	"errors"
 	"net/http"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/networkshard/shardlure/internal/safefile"
@@ -14,9 +16,10 @@ import (
 const activityPageSize = 60
 
 type payloadActivityResponse struct {
-	Summary captureSummary    `json:"summary"`
-	Rows    []payloadActivity `json:"rows"`
-	HasMore bool              `json:"hasMore"`
+	Summary   captureSummary    `json:"summary"`
+	Rows      []payloadActivity `json:"rows"`
+	HasMore   bool              `json:"hasMore"`
+	SampledAt time.Time         `json:"sampledAt"`
 }
 
 type payloadActivity struct {
@@ -39,10 +42,10 @@ type payloadActivity struct {
 // Called only after handleCapture's dashboard auth. Do not add paths, URLs or
 // free-form errors to this projection. A file job and an independent quarantine
 // attempt can have different outcomes, even within one session.
-func (s *Server) servePayloadActivity(w http.ResponseWriter, r *http.Request, scope string, sum captureSummary) {
+func (s *Server) servePayloadActivity(w http.ResponseWriter, r *http.Request, scope string) {
 	w.Header().Set("Cache-Control", "no-store")
-	hours := windowHoursFromQuery(r.URL.Query().Get("window"), 24)
-	if hours < 1 || hours > 90*24 {
+	hours, ok := activityWindowHours(r.URL.Query().Get("window"))
+	if !ok {
 		http.Error(w, "invalid window", http.StatusBadRequest)
 		return
 	}
@@ -56,7 +59,14 @@ func (s *Server) servePayloadActivity(w http.ResponseWriter, r *http.Request, sc
 		httpError(w, "payload activity", err, http.StatusInternalServerError)
 		return
 	}
-	resp := payloadActivityResponse{Summary: sum, HasMore: len(rows) > activityPageSize}
+	// PayloadActivity validates the scope before touching SQLite. Only spend
+	// an all-history summary read on a valid request with a readable page.
+	sum, err := s.activitySummary.get(r.Context(), &s.bg, s.st.CaptureSummaryContext)
+	if err != nil {
+		httpError(w, "capture", err, http.StatusInternalServerError)
+		return
+	}
+	resp := payloadActivityResponse{Summary: sum, HasMore: len(rows) > activityPageSize, SampledAt: now}
 	if resp.HasMore {
 		rows = rows[:activityPageSize]
 	}
@@ -99,4 +109,25 @@ func (s *Server) servePayloadActivity(w http.ResponseWriter, r *http.Request, sc
 		resp.Rows = append(resp.Rows, entry)
 	}
 	_ = json.NewEncoder(w).Encode(resp)
+}
+
+// Reject unsupported units rather than silently showing a different interval.
+// Check the bound before multiplying days: even a syntactically valid integer
+// can overflow when converted to hours.
+func activityWindowHours(raw string) (int, bool) {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	if v == "" {
+		return 24, true
+	}
+	unit := 1
+	if strings.HasSuffix(v, "d") {
+		unit, v = 24, strings.TrimSuffix(v, "d")
+	} else {
+		v = strings.TrimSuffix(v, "h")
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 1 || n > 90*24/unit {
+		return 0, false
+	}
+	return n * unit, true
 }

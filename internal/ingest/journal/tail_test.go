@@ -21,6 +21,7 @@ case " $* " in
   *" --show-cursor "*) printf '%s\n' '2026-07-27T10:00:00+0000 host sshd[101]: Accepted publickey for deploy from 198.51.100.27 port 52001 ssh2' '-- cursor: head-1';;
   *" --cursor=head-1 "*)
     case " $* " in *" --no-tail "*) ;; *) exit 13;; esac
+    case " $* " in *" --all "*) exit 16;; esac
     echo '{"__CURSOR":"head-1","__REALTIME_TIMESTAMP":"1785146400000000"}'
     cat "$RECORDS";;
   *" --cursor=tail-4 "*) echo '{"__CURSOR":"tail-4","__REALTIME_TIMESTAMP":"1785146401000000"}';;
@@ -34,8 +35,8 @@ esac
 	path := filepath.Join(dir, "records")
 	const attack = "Failed password for root from 203.0.113.44 port 52002 ssh2"
 	var data strings.Builder
-	for i, msg := range []string{attack, attack, "unrelated sshd notice", "unrelated sshd notice"} {
-		fmt.Fprintf(&data, `{"__CURSOR":"tail-%d","__REALTIME_TIMESTAMP":"1785146401000000","_HOSTNAME":"host","SYSLOG_IDENTIFIER":"sshd","_PID":"102","MESSAGE":%q}`+"\n", i+1, msg)
+	for i, encodedMessage := range []string{fmt.Sprintf("%q", attack), fmt.Sprintf("%q", attack), "null", `"unrelated sshd notice"`} {
+		fmt.Fprintf(&data, `{"__CURSOR":"tail-%d","__REALTIME_TIMESTAMP":"1785146401000000","_HOSTNAME":"host","SYSLOG_IDENTIFIER":"sshd","_PID":"102","MESSAGE":%s}`+"\n", i+1, encodedMessage)
 	}
 	if err := os.WriteFile(path, []byte(data.String()), 0600); err != nil {
 		t.Fatal(err)

@@ -17,7 +17,7 @@ import (
 func TestSessionPortsConfiguredAndObserved(t *testing.T) {
 	var got sessionPortResponse
 	got.setCounts(map[int]int{22: 8, 2223: 2, 0: 1}, []int{22, 2022, 8022})
-	want := []sessionPortRow{{22, 8}, {2223, 2}, {0, 1}, {2022, 0}, {8022, 0}}
+	want := []sessionPortRow{{Port: 22, Sessions: 8, Configured: true}, {Port: 2223, Sessions: 2}, {Port: 0, Sessions: 1}, {Port: 2022, Configured: true}, {Port: 8022, Configured: true}}
 	if got.Total != 11 || !slices.Equal(got.Rows, want) {
 		t.Fatalf("configured listeners changed observed counts: %+v", got)
 	}
@@ -125,11 +125,11 @@ func TestSessionPortsWindows(t *testing.T) {
 		rows   []sessionPortRow
 	}{
 		{"1h", 1, 0, []sessionPortRow{}},
-		{"24h", 24, 2, []sessionPortRow{{2022, 1}, {8022, 1}}},
-		{"7d", 168, 3, []sessionPortRow{{8022, 2}, {2022, 1}}},
-		{"30d", 720, 4, []sessionPortRow{{8022, 2}, {0, 1}, {2022, 1}}},
-		{"90d", 2160, 5, []sessionPortRow{{8022, 2}, {0, 1}, {22, 1}, {2022, 1}}},
-		{"", 24, 2, []sessionPortRow{{2022, 1}, {8022, 1}}},
+		{"24h", 24, 2, []sessionPortRow{{Port: 2022, Sessions: 1}, {Port: 8022, Sessions: 1}}},
+		{"7d", 168, 3, []sessionPortRow{{Port: 8022, Sessions: 2}, {Port: 2022, Sessions: 1}}},
+		{"30d", 720, 4, []sessionPortRow{{Port: 8022, Sessions: 2}, {Port: 0, Sessions: 1}, {Port: 2022, Sessions: 1}}},
+		{"90d", 2160, 5, []sessionPortRow{{Port: 8022, Sessions: 2}, {Port: 0, Sessions: 1}, {Port: 22, Sessions: 1}, {Port: 2022, Sessions: 1}}},
+		{"", 24, 2, []sessionPortRow{{Port: 2022, Sessions: 1}, {Port: 8022, Sessions: 1}}},
 	} {
 		w := httptest.NewRecorder()
 		mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/intel/session-ports?window="+tc.window, nil))

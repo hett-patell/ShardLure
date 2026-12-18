@@ -39,7 +39,7 @@ func TestLookupNoKeysIsFastAndFailOpen(t *testing.T) {
 	// Replace fetchGreyNoise indirectly: we can't swap the function
 	// pointer table, but we can short-circuit by pointing the client
 	// at a stub that 404s.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()

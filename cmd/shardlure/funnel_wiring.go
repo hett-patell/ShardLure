@@ -16,7 +16,7 @@ import (
 func funnelWindow(c store.FunnelCounts) observability.FunnelWindow {
 	return observability.FunnelWindow{
 		Connected: c.Connected, AuthFailed: c.AuthFailed, LoggedIn: c.LoggedIn,
-		RanCommands: c.RanCommands, Tunnel: c.Tunnel, DownloadAttempt: c.DownloadAttempt,
+		RanCommands: c.RanCommands, Tunnel: c.Tunnel, DownloadAttempt: c.DownloadAttempt, TransferSignals: c.TransferSignals,
 		Captured: c.Captured, NewPayloads: c.NewPayloads,
 		SharedBazaar: c.SharedBazaar, SharedURLhaus: c.SharedURLhaus, SharedThreatFox: c.SharedThreatFox,
 		UploadEvents: c.UploadEvents, DownloadEvents: c.DownloadEvents, FailedDownloads: c.FailedDownloads,

@@ -21,6 +21,9 @@ func (s *Server) writeDashboardHTML(w http.ResponseWriter, html string) {
 	_, _ = io.WriteString(w, html)
 }
 
+//go:embed canary-panel.html
+var canaryPanelHTML string
+
 //go:embed index.html
 var indexHTML string
 

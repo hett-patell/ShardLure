@@ -204,22 +204,32 @@ func restoreWithOperations(ctx context.Context, opts RestoreOptions, ops fileOpe
 	for _, e := range m.Entries {
 		entries[e.Path] = e
 	}
+	// Identical content-addressed files can have thousands of database
+	// references. Check every reference against the manifest, but hash each
+	// restored file at most once. This set is bounded by the manifest limit.
+	hashed := make(map[string]bool)
 	err = store.IterateSnapshotEvidence(ctx, db, func(ref store.EvidenceReference) error {
 		mapped, err := mapEvidencePath(targets["evidence"], ref.Path)
 		if err != nil {
 			return err
 		}
 		expected, ok := entries[mapped]
-		if !ok {
+		if !ok || expected.Role != "evidence" ||
+			(ref.SHA256 != "" && ref.SHA256 != expected.SHA256) ||
+			(ref.SizeBytes > 0 && ref.SizeBytes != expected.Bytes) {
 			return ErrInvalidManifest
 		}
-		actual, err := hashEntry(ctx, stage, strings.TrimPrefix(mapped, "files/"), "evidence")
+		if hashed[mapped] {
+			return nil
+		}
+		actual, err := hashEntryWithOperations(ctx, stage, strings.TrimPrefix(mapped, "files/"), "evidence", ops)
 		if err != nil {
 			return err
 		}
 		if actual.SHA256 != expected.SHA256 || actual.Bytes != expected.Bytes {
 			return ErrInvalidManifest
 		}
+		hashed[mapped] = true
 		return nil
 	})
 	db.Close()

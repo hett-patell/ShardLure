@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/networkshard/shardlure/internal/intel/enrich"
+	"github.com/networkshard/shardlure/internal/intel/intelutil"
 	"github.com/networkshard/shardlure/internal/settings"
 )
 
@@ -215,8 +218,17 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Action == "clear" {
+		if req.Key == settings.KeyDashToken && (s.requiresDashboardToken() || s.originPolicy.HasTrustedProxies()) &&
+			strings.TrimSpace(os.Getenv(settings.KeyDashToken)) == "" {
+			writeSettingsError(w, http.StatusConflict, "this listener or proxy requires a dashboard token; configure an environment fallback before clearing")
+			return
+		}
 		if err := s.keys.Clear(req.Key); err != nil {
 			httpError(w, "settings_save", err, http.StatusInternalServerError)
+			return
+		}
+		if req.Key == settings.KeyDashToken {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "cleared", "tokenSet": s.dashboardToken() != ""})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "cleared"})
@@ -295,8 +307,9 @@ func validateSetting(m settingMeta, val string) string {
 			}
 		}
 		if m.Key == settings.KeyBazaarEndpoint || m.Key == settings.KeyURLhausEndpoint {
-			if !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
-				return "endpoint must be an http(s) URL"
+			u, err := url.Parse(val)
+			if err != nil || intelutil.CheckProviderHTTPS(u) != nil || strings.ContainsAny(val, "?#") {
+				return "endpoint must be an HTTPS URL without credentials, query, or fragment"
 			}
 		}
 	}
@@ -383,11 +396,14 @@ func (s *Server) testBazaar(ctx context.Context) (bool, string) {
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	httpReq.Header.Set("Auth-Key", key)
 	client := &http.Client{Timeout: 6 * time.Second}
-	resp, err := client.Do(httpReq)
+	resp, err := intelutil.DoProviderRequest(client, httpReq)
 	if err != nil {
 		return false, "unreachable: " + externalHTTPError(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return false, "provider redirected the request; refusing to follow"
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	var parsed struct {
 		QueryStatus string `json:"query_status"`
@@ -563,20 +579,10 @@ func (s *Server) handleTokenRotate(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "token_rotate", err, http.StatusInternalServerError)
 		return
 	}
-	// Set the new token as the session cookie so the operator's session
-	// survives the rotation. Without this the old cookie value would no
-	// longer match and the next page load would force re-authentication.
-	http.SetCookie(w, &http.Cookie{
-		Name:     "shardlure_session",
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   secure,
-		MaxAge:   0, // session cookie
-	})
-	// This is the one place a token value is returned — to the authenticated
-	// operator who just rotated it, so their session survives.
+	// The browser session survives rotation without putting the new operator
+	// token in browser storage or navigation links. Its one-time reveal is
+	// for the operator to provision other clients.
+	s.writeDashboardSession(w, tok, secure)
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "rotated", "token": tok})
 }
 

@@ -108,7 +108,7 @@ func TestShareSkipsTruncatedELF(t *testing.T) {
 		Context map[string]string `json:"context"`
 	}
 	var got []upload
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil {
 			t.Error(err)
@@ -141,7 +141,8 @@ func TestShareSkipsTruncatedELF(t *testing.T) {
 		{SHA256: "11aa", LocalPath: writeSample(t, dir, "truncated", cut), SizeBytes: int64(len(cut)), CreatedAt: now, Origin: "cowrie_download", ObservedAt: now},
 		{SHA256: "22bb", LocalPath: writeSample(t, dir, "whole", whole), SizeBytes: int64(len(whole)), CreatedAt: now, Origin: "cowrie_download", ObservedAt: now},
 	}
-	opts := Options{APIKey: "k", Endpoint: srv.URL, MaxBytes: 1 << 20, RateLimit: time.Millisecond}
+	archiveShareFixtures(t, dir, cands)
+	opts := Options{EvidenceDir: dir, APIKey: "k", Endpoint: srv.URL, MaxBytes: 1 << 20, RateLimit: time.Millisecond}
 	uploaded, skipped, err := Share(context.Background(), newMemRecorder(), cands, opts)
 	if err != nil {
 		t.Fatalf("Share: %v", err)

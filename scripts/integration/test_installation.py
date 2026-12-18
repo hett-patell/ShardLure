@@ -181,12 +181,17 @@ class Acceptance:
         root = self.work / "release-fixture"
         root.mkdir(mode=0o755)
         helper = ROOT / "scripts/installer_safety.py"
+        bundle = root / "cowrie-safety.tar.gz"
+        run(["git", "-c", f"safe.directory={ROOT}", "archive", "--format=tar.gz", f"--output={bundle}",
+             "HEAD", "--", "install/cowrie.commit", "install/persona/apply-patches.py", "install/persona/patches"],
+            cwd=ROOT)
         sums = root / "SHA256SUMS"
         sums.write_text(hashlib.sha256(self.binary.read_bytes()).hexdigest() + "  shardlure-linux-amd64\n" +
-                        hashlib.sha256(helper.read_bytes()).hexdigest() + "  installer_safety.py\n")
+                        hashlib.sha256(helper.read_bytes()).hexdigest() + "  installer_safety.py\n" +
+                        hashlib.sha256(bundle.read_bytes()).hexdigest() + "  cowrie-safety.tar.gz\n")
         wrapper = root / "curl"
         wrapper.write_text("#!/usr/bin/python3\nimport pathlib,sys\n" +
-            f"sources={{'shardlure-linux-amd64':{str(self.binary)!r},'SHA256SUMS':{str(sums)!r},'installer_safety.py':{str(helper)!r},'cowrie.commit':{str(ROOT / 'install/cowrie.commit')!r},'sftp-capture-permissions.py':{str(ROOT / 'install/persona/patches/sftp-capture-permissions.py')!r}}}\n" +
+            f"sources={{'shardlure-linux-amd64':{str(self.binary)!r},'SHA256SUMS':{str(sums)!r},'installer_safety.py':{str(helper)!r},'cowrie-safety.tar.gz':{str(bundle)!r}}}\n" +
             "args=sys.argv[1:]; urls=[v for v in args if v.startswith('https://')]; assert len(urls)==1\n" +
             "name=urls[0].rsplit('/',1)[-1]; assert name in sources, 'unexpected download refused'\n" +
             "destination=args[args.index('-o')+1]; pathlib.Path(destination).write_bytes(pathlib.Path(sources[name]).read_bytes())\n")
@@ -401,15 +406,8 @@ class Acceptance:
                     raise RuntimeError("legacy Cowrie launcher did not fail as expected")
                 time.sleep(0.2)
 
-            install_cowrie = s.install_cowrie
-
-            def install_loopback(port):
-                install_cowrie(port)
-                cfg = home / "etc/cowrie.cfg"
-                cfg.write_text(cfg.read_text().replace("interface=0.0.0.0", "interface=127.0.0.1"))
-
-            with mock.patch.object(s, "install_cowrie", side_effect=install_loopback):
-                s.cmd_cowrie_upgrade()
+            s.cmd_cowrie_upgrade()
+            assert "listen_endpoints = tcp:" + str(self.admin) + ":interface=127.0.0.1" in (home / "etc/cowrie.cfg").read_text()
             assert unit.read_text() == modern and dropin.read_text() == local
             assert log.stat().st_ino == identity.st_ino
             assert s.cowrie_checkout_head(home) == s.read_cowrie_pin(s.COWRIE_PIN_FILE)

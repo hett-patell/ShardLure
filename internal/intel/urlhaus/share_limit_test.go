@@ -20,8 +20,9 @@ func freshCandidate(i int) Candidate {
 		// Pinned to vetNow (not time.Now()) so the fixture cannot age past the
 		// active-days window as wall-clock time passes — the time-bomb that hit
 		// the original share_test. Every Share call below passes Now: vetNow.
-		FetchedAt: vetNow.Add(-1 * time.Hour),
-		FileKind:  "ELF",
+		FetchedAt:     vetNow.Add(-1 * time.Hour),
+		FileKind:      "ELF",
+		MalwareSignal: true,
 	}
 }
 

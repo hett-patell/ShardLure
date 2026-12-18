@@ -16,7 +16,7 @@ func TestClientRejectsUnconfirmedSuccess(t *testing.T) {
 		`{"data":{"abuseConfidenceScore":null}}`, `{"data":{"abuseConfidenceScore":101}}`,
 		`{"data":{"abuseConfidenceScore":-1}}`} {
 		t.Run(body, func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = io.WriteString(w, body)
 			}))
 			defer upstream.Close()
@@ -32,7 +32,7 @@ func TestClientErrorsDoNotExposeProviderOrEndpointSecrets(t *testing.T) {
 	const secret = "sensitive-provider-token-1234"
 	for _, status := range []int{http.StatusBadRequest, http.StatusOK} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(status)
 				_, _ = io.WriteString(w, secret)
 			}))

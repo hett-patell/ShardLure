@@ -100,33 +100,10 @@ type Resolver struct {
 // provider.
 func NewResolver(st *store.Store) *Resolver {
 	return &Resolver{
-		St: st,
-		HTTP: &http.Client{
-			Timeout: 6 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				if len(via) >= 5 {
-					return errors.New("too many redirects")
-				}
-				if len(via) > 0 && req.URL.Host != via[0].URL.Host {
-					for k := range req.Header {
-						if isAuthHeader(k) {
-							req.Header.Del(k)
-						}
-					}
-				}
-				return nil
-			},
-		},
-		Now: time.Now,
+		St:   st,
+		HTTP: &http.Client{Timeout: 6 * time.Second},
+		Now:  time.Now,
 	}
-}
-
-func isAuthHeader(k string) bool {
-	switch strings.ToLower(k) {
-	case "authorization", "key", "x-apikey", "x-otx-api-key":
-		return true
-	}
-	return false
 }
 
 // LookupAll fans out to every provider and returns one Result per
@@ -395,7 +372,7 @@ func httpJSON(ctx context.Context, hc *http.Client, url string, headers map[stri
 	}
 	req.Header.Set("User-Agent", "ShardLure/0.1 (+honeypot-enrichment)")
 	observability.StartHTTP(ctx)
-	resp, err := hc.Do(req)
+	resp, err := intelutil.DoProviderRequest(hc, req)
 	observability.HTTPResult(ctx, resp, err)
 	if err != nil {
 		return nil, intelutil.SafeRequestError("enrichment", "get", err)

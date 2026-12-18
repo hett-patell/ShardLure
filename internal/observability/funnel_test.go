@@ -13,7 +13,7 @@ func TestFunnelExpositionUsesFixedLabels(t *testing.T) {
 	now := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
 	m := New(func() time.Time { return now }, 0)
 	m.RecordFunnel(FunnelSample{At: now.Add(-time.Minute), Valid: true,
-		Day:  FunnelWindow{Connected: 10, LoggedIn: 4, RanCommands: 3, DownloadAttempt: 2, Captured: 1, NewPayloads: 1, SharedBazaar: 1},
+		Day:  FunnelWindow{Connected: 10, LoggedIn: 4, RanCommands: 3, DownloadAttempt: 2, TransferSignals: 1, Captured: 1, NewPayloads: 1, SharedBazaar: 1},
 		Week: FunnelWindow{Connected: 70, Captured: 5}})
 	var buf bytes.Buffer
 	if err := WritePrometheus(&buf, m.Snapshot()); err != nil {
@@ -24,6 +24,7 @@ func TestFunnelExpositionUsesFixedLabels(t *testing.T) {
 		"shardlure_payload_funnel_available 1\n",
 		`shardlure_payload_funnel{window="24h",stage="connected"} 10` + "\n",
 		`shardlure_payload_funnel{window="24h",stage="download_attempt"} 2` + "\n",
+		`shardlure_payload_funnel{window="24h",stage="transfer_signal"} 1` + "\n",
 		`shardlure_payload_funnel{window="7d",stage="captured"} 5` + "\n",
 		`shardlure_payload_funnel{window="7d",stage="shared_threatfox"} 0` + "\n",
 		"shardlure_capture_paused 0\n",
@@ -72,16 +73,16 @@ func TestTransferTelemetryWindowPreserved(t *testing.T) {
 	if got := m.Snapshot().Funnel.Day; got != w {
 		t.Fatalf("recorded window = %+v, want %+v", got, w)
 	}
-	if got := len(w.Stages()); got != 9 {
+	if got := len(w.Stages()); got != 10 {
 		t.Fatalf("Stages() = %d entries, want the fixed 9", got)
 	}
 }
 
 func TestStagesAreFixedAndOrdered(t *testing.T) {
-	w := FunnelWindow{Connected: 1, LoggedIn: 2, RanCommands: 3, DownloadAttempt: 4, Captured: 5,
+	w := FunnelWindow{Connected: 1, LoggedIn: 2, RanCommands: 3, DownloadAttempt: 4, TransferSignals: 10, Captured: 5,
 		NewPayloads: 6, SharedBazaar: 7, SharedURLhaus: 8, SharedThreatFox: 9}
 	want := []FunnelStage{{"connected", 1}, {"logged_in", 2}, {"ran_commands", 3}, {"download_attempt", 4},
-		{"captured", 5}, {"new_payloads", 6}, {"shared_bazaar", 7}, {"shared_urlhaus", 8}, {"shared_threatfox", 9}}
+		{"captured", 5}, {"new_payloads", 6}, {"shared_bazaar", 7}, {"shared_urlhaus", 8}, {"shared_threatfox", 9}, {"transfer_signal", 10}}
 	got := w.Stages()
 	if len(got) != len(want) {
 		t.Fatalf("stages = %v", got)

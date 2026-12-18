@@ -83,6 +83,7 @@ class CollectionObservations(unittest.TestCase):
             "ssh/transport.py", "HoneyPotSSHTransport",
             members={"_logged_in", "dispatchMessage", "_sftp_uploads", "_sftp_upload_deadline",
                      "begin_sftp_upload", "end_sftp_upload", "_sftp_upload_last_progress",
+                     "_sftp_upload_has_opened", "_sftp_upload_initial_until",
                      "sftp_close_reason", "note_sftp_upload_progress", "timeoutConnection",
                      "setService", "connectionLost", "_emit_connect_pending", "startTime"},
             time=SimpleNamespace(monotonic=lambda: cls.clock.now, time=lambda: cls.clock.now),
@@ -357,6 +358,49 @@ class CollectionObservations(unittest.TestCase):
         advance(300)
         self.assertTrue(timer.closed)
         self.assert_uploads(("fixture", b"", "session_timeout"))
+
+    def test_first_late_writable_open_allows_a_normal_first_write(self):
+        timer, _, advance = self.transport_timer()
+        advance(250)
+        timer.dispatchMessage(CHANNEL_DATA, b"")
+        advance(350)
+        handle = self.open_upload(timer)
+        advance(351)
+        self.assertFalse(timer.closed)
+        handle.writeChunk(0, b"ordinary contents")
+        timer.handles.pop().close()
+        self.assert_uploads(("fixture", b"ordinary contents", "closed"))
+
+    def test_late_first_open_is_clamped_to_login_hard_deadline(self):
+        timer, _, advance = self.transport_timer()
+        for at in (250, 500, 750):
+            advance(at)
+            timer.dispatchMessage(CHANNEL_DATA, b"")
+        advance(895)
+        self.open_upload(timer, "first")
+        advance(898)
+        self.assertFalse(timer.closed)
+        self.open_upload(timer, "parallel")
+        advance(899)
+        self.assertFalse(timer.closed)
+        advance(900)
+        self.assertTrue(timer.closed)
+        self.assert_uploads(("first", b"", "hard_timeout"), ("parallel", b"", "hard_timeout"))
+
+    def test_subsequent_upload_does_not_get_a_fresh_initial_grace(self):
+        timer, _, advance = self.transport_timer()
+        advance(250)
+        timer.dispatchMessage(CHANNEL_DATA, b"")
+        advance(350)
+        self.open_upload(timer, "first")
+        advance(355)
+        self.assertFalse(timer.closed)
+        timer.handles.pop().close()
+        advance(360)
+        self.open_upload(timer, "second")
+        advance(360)
+        self.assertTrue(timer.closed)
+        self.assert_uploads(("first", b"", "closed"), ("second", b"", "session_timeout"))
 
     def test_quota_packets_cannot_extend_sftp_grace(self):
         timer, _, advance = self.transport_timer()

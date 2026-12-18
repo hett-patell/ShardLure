@@ -30,7 +30,7 @@ func newAuthTestServer(t *testing.T, token string) *Server {
 			t.Fatalf("seed token: %v", err)
 		}
 	}
-	return &Server{keys: keys}
+	return &Server{keys: keys, addr: "127.0.0.1:0"}
 }
 
 // TestAuthGates is the regression guard for HIGH-2: a configured dashboard
@@ -66,7 +66,7 @@ func TestAuthGates(t *testing.T) {
 		{"page valid header", true, tok, "", "", true, 0},
 		{"page valid cookie", true, "", "", tok, true, 0},
 		{"page valid query redirects", true, "", tok, "", false, http.StatusFound},
-		{"page bad query", true, "", "wrong", "", false, http.StatusUnauthorized},
+		{"page bad query cleans URL", true, "", "wrong", "", false, http.StatusFound},
 		{"page bad cookie", true, "", "", "wrong", false, http.StatusUnauthorized},
 		{"page no creds", true, "", "", "", false, http.StatusUnauthorized},
 		{"api valid header", false, tok, "", "", true, 0},
@@ -84,7 +84,7 @@ func TestAuthGates(t *testing.T) {
 			rec := httptest.NewRecorder()
 			r := req("/", c.header, c.query)
 			if c.cookie != "" {
-				r.AddCookie(&http.Cookie{Name: "shardlure_session", Value: c.cookie})
+				r.AddCookie(&http.Cookie{Name: "shardlure_session", Value: s.dashboardSessionValue(c.cookie)})
 			}
 			var ok bool
 			if c.page {
@@ -129,7 +129,7 @@ func TestCookieAuthenticatedAPIWritesRequireSameOrigin(t *testing.T) {
 			rec := httptest.NewRecorder()
 			r := httptest.NewRequest(http.MethodPost, "http://example.com/api/settings", nil)
 			if c.cookie {
-				r.AddCookie(&http.Cookie{Name: "shardlure_session", Value: tok})
+				r.AddCookie(&http.Cookie{Name: "shardlure_session", Value: s.dashboardSessionValue(tok)})
 			}
 			if c.bearer {
 				r.Header.Set("Authorization", "Bearer "+tok)
@@ -257,8 +257,8 @@ func TestCookieBootstrapRedirect(t *testing.T) {
 	for _, c := range ck {
 		if c.Name == "shardlure_session" {
 			found = true
-			if c.Value != tok {
-				t.Errorf("cookie value = %q, want %q", c.Value, tok)
+			if c.Value == tok || c.Value != s.dashboardSessionValue(tok) {
+				t.Error("cookie must hold a distinct session credential")
 			}
 			if !c.HttpOnly {
 				t.Error("cookie should be HttpOnly")

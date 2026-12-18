@@ -175,25 +175,22 @@ func fprintURLhausStatus(w io.Writer, rows []store.URLhausSubmission) {
 	}
 }
 
-// urlhausCandidateFromRow classifies the payload off disk for the file kind:
-// Vet needs it to confirm the URL actually served a payload (and to reject
-// SSH keys / unknown blobs). Reuses the bazaar classifier rather than
-// duplicating it. Depth is carried so Vet refuses a harvested URL.
+// urlhausCandidateFromRow reuses the outbound classifier so file format
+// alone never approves a URL and partial ELF evidence cannot qualify.
 func urlhausCandidateFromRow(r store.URLhausCandidateRow) urlhaus.Candidate {
-	kind := ""
+	var cls bazaar.Classification
 	if r.LocalPath != "" {
-		if cls, cerr := bazaar.Classify(r.LocalPath); cerr == nil {
-			kind = cls.FileKind
-		}
+		cls, _ = bazaar.Classify(r.LocalPath)
 	}
 	return urlhaus.Candidate{
-		URL:       r.URL,
-		SHA256:    r.SHA256,
-		SizeBytes: r.SizeBytes,
-		Origin:    r.Origin,
-		Status:    r.Status,
-		FetchedAt: r.FetchedAt,
-		FileKind:  kind,
-		Depth:     r.Depth,
+		URL:           r.URL,
+		SHA256:        r.SHA256,
+		SizeBytes:     r.SizeBytes,
+		Origin:        r.Origin,
+		Status:        r.Status,
+		FetchedAt:     r.FetchedAt,
+		FileKind:      cls.FileKind,
+		MalwareSignal: cls.HasMalwareSignal(),
+		Depth:         r.Depth,
 	}
 }

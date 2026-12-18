@@ -136,7 +136,7 @@ func (c *Client) Submit(ctx context.Context, apiKey string, entries []Entry, ano
 	req.Header.Set("Accept", "application/json")
 
 	observability.StartHTTP(ctx)
-	resp, err := c.hc.Do(req)
+	resp, err := intelutil.DoProviderRequest(c.hc, req)
 	observability.HTTPResult(ctx, resp, err)
 	if err != nil {
 		serr := intelutil.SafeRequestError("urlhaus", "post", err)

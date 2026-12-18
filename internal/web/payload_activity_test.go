@@ -27,6 +27,9 @@ func requestActivity(t *testing.T, handler http.Handler, scope string) payloadAc
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
+	if resp.SampledAt.IsZero() {
+		t.Fatal("payload activity omitted the sample boundary")
+	}
 	return resp
 }
 
@@ -150,6 +153,22 @@ func TestPayloadActivityScopesAndFailures(t *testing.T) {
 		routes.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/capture?activity="+q, nil))
 		if rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: status %d", q, rec.Code)
+		}
+	}
+}
+
+// Reject malformed requests before any all-history capture summary scan.
+// A closed database here makes an accidental scan observable.
+func TestPayloadActivityRejectsBadFilterBeforeScanning(t *testing.T) {
+	s := newIntelTestServer(t, nil)
+	if err := s.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{"activity=typo", "activity=uploads&window=91d", "activity=uploads&window=90m", "activity=uploads&window=-1", "activity=uploads&window=0", "activity=uploads&window=768614336404564651d"} {
+		r := httptest.NewRecorder()
+		s.handleCapture(r, httptest.NewRequest(http.MethodGet, "/api/capture?"+q, nil))
+		if r.Code != http.StatusBadRequest {
+			t.Errorf("%s: got %d, want 400 before querying", q, r.Code)
 		}
 	}
 }

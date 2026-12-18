@@ -24,7 +24,7 @@ func TestObserverClassifiesActualResponses(t *testing.T) {
 		body string
 		want observability.Outcome
 	}{{401, "no", observability.Unauthorized}, {429, "no", observability.RateLimited}, {200, "not-json", observability.InvalidResponse}, {200, `{"query_status":"invalid_auth_key"}`, observability.Unauthorized}} {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.code); _, _ = w.Write([]byte(tc.body)) }))
+		server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.code); _, _ = w.Write([]byte(tc.body)) }))
 		m := observability.New(time.Now, 0)
 		ctx := observability.WithMonitor(context.Background(), m)
 		_, _ = NewClient(server.URL).Submit(ctx, "inert", []Entry{{URL: "http://8.8.8.8/inert"}}, false)
@@ -36,7 +36,7 @@ func TestObserverClassifiesActualResponses(t *testing.T) {
 }
 
 func TestObserverSeparatesUpstreamAndDurableOutcomes(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/lookup" {
 			_, _ = w.Write([]byte(`{"query_status":"no_results"}`))
 			return
@@ -46,7 +46,7 @@ func TestObserverSeparatesUpstreamAndDurableOutcomes(t *testing.T) {
 	defer server.Close()
 	m := observability.New(time.Now, 0)
 	ctx := observability.WithMonitor(context.Background(), m)
-	candidate := Candidate{URL: "http://8.8.8.8/inert", SHA256: strings.Repeat("a", 64), SizeBytes: 128, Origin: "quarantine_fetch", Status: "fetched", FetchedAt: time.Now(), FileKind: "script"}
+	candidate := Candidate{URL: "http://8.8.8.8/inert", SHA256: strings.Repeat("a", 64), SizeBytes: 128, Origin: "quarantine_fetch", Status: "fetched", FetchedAt: time.Now(), FileKind: "script", MalwareSignal: true}
 	sent, _, err := Share(ctx, observerLedger{}, []Candidate{candidate}, Options{APIKey: "inert", Endpoint: server.URL, LookupEndpoint: server.URL + "/lookup"})
 	if err == nil || sent != 0 {
 		t.Fatal("failed ledger reported success")

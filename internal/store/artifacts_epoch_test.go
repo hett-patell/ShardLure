@@ -475,7 +475,7 @@ func TestArtifactRetentionLiveIsEpochZeroOnly(t *testing.T) {
 	old := captureTime(time.Now().UTC().Add(-30 * 24 * time.Hour))
 	insertArtifactRow(t, st, epochURL, 0, map[string]any{"status": "failed", "attempt_count": 1, "ts": old, "last_seen_at": old})
 	insertArtifactRow(t, st, epochURL, 1, map[string]any{"status": "failed", "attempt_count": 1, "ts": old, "last_seen_at": old})
-	expired, _, _, err := artifactRetentionPageTx(st.db, 0, time.Now().UTC())
+	expired, _, _, err := artifactRetentionPageTx(t.Context(), st.db, 0, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -52,7 +52,7 @@ func (f *fakeRecorder) RecordAbuseIPDBReport(ip, status string, score int, cats 
 // orchestrator against a fake AbuseIPDB, then confirms a second run dedups it.
 func TestReportHappyPathAndDedup(t *testing.T) {
 	var posts int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts++
 		if r.Header.Get("Key") == "" {
 			t.Errorf("missing Key header")
@@ -114,7 +114,7 @@ func TestReportHappyPathAndDedup(t *testing.T) {
 // never reaches the network and is counted as skipped.
 func TestReportVetRejectsNeverPost(t *testing.T) {
 	var posts int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts++
 		w.Write([]byte(`{"data":{"abuseConfidenceScore":0}}`))
 	}))
@@ -150,7 +150,7 @@ func TestReportVetRejectsNeverPost(t *testing.T) {
 // calls progress, and returns a machine-detectable error.
 func TestReportRateLimitHalts(t *testing.T) {
 	var posts int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts++
 		w.WriteHeader(http.StatusTooManyRequests)
 		w.Write([]byte(`{"errors":[{"detail":"Daily rate limit"}]}`))
@@ -197,7 +197,7 @@ func TestReportRateLimitHalts(t *testing.T) {
 // TestReportDryRunNoNetwork confirms --dry-run never POSTs.
 func TestReportDryRunNoNetwork(t *testing.T) {
 	var posts int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts++
 	}))
 	defer srv.Close()
@@ -236,7 +236,7 @@ func TestReportDryRunNoNetwork(t *testing.T) {
 // already-reported IPs — including the operator's top attacker, which made a
 // working gate look like a broken one.
 func TestReportDedupSkipIsReported(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"data":{"abuseConfidenceScore":100}}`))
 	}))
@@ -281,7 +281,7 @@ func TestReportDedupSkipIsReported(t *testing.T) {
 // long enough to straddle the day boundary of the staleness gate would report the
 // head of the list and refuse the tail for no reason the operator can see.
 func TestReportUsesOneClockForTheBatch(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"data":{"abuseConfidenceScore":100}}`))
 	}))
@@ -311,7 +311,7 @@ func TestReportUsesOneClockForTheBatch(t *testing.T) {
 // the gate rather than accepted and dropped.
 func TestReportMaxAgeDaysReachesVet(t *testing.T) {
 	var posts int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts++
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"data":{"abuseConfidenceScore":100}}`))
@@ -371,7 +371,7 @@ func TestReportHooksRunOnlyForRealAttempts(t *testing.T) {
 
 func TestReportSharedSlotOwnsPacing(t *testing.T) {
 	var posts int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts++
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"data":{"abuseConfidenceScore":100}}`))
@@ -422,7 +422,7 @@ func TestReportTargetReleaseLifecycle(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts int
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				posts++
 				w.WriteHeader(tc.status)
 				w.Write([]byte(tc.body))

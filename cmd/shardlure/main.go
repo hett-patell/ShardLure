@@ -70,6 +70,18 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	if args[0] == "canary-webhook" {
+		if err := runCanaryWebhook(ctx, cfg, args[1:], os.Getenv, os.Stdout); err != nil {
+			fatal(err)
+		}
+		return
+	}
+	if args[0] == "decoy-ai" {
+		if err := runDecoyAI(ctx, cfg, args[1:], os.Getenv, os.Stdout); err != nil {
+			fatal(err)
+		}
+		return
+	}
 	// admin_ips entries may be bare IPs or CIDR ranges. Anything that parses
 	// as neither would silently match no traffic (and previously did so with
 	// no signal), so warn loudly rather than treat the operator's own
@@ -397,6 +409,7 @@ func webOptions(cfg config.Config) web.Options {
 		EvidenceDir:     cfg.CaptureEvidenceDir(),
 		// Read-only: honeypot uptime and configured SSH listeners.
 		CowrieUnit:          cfg.Cowrie.Unit,
+		CanaryEnabled:       cfg.Canary.Enabled || cfg.DecoyAI.Enabled,
 		BazaarAPIKey:        cfg.Intel.Bazaar.APIKey,
 		BazaarEndpoint:      cfg.Intel.Bazaar.Endpoint,
 		BazaarTags:          cfg.Intel.Bazaar.Tags,
@@ -762,6 +775,8 @@ Usage:
   shardlure dashboard
   shardlure web [:8080] [--tailscale]
   shardlure live [:8080] [--cowrie=/path/cowrie.json] [--interval=5s] [--no-journal] [--tailscale]
+	  shardlure canary-webhook [127.0.0.1:19092]  (opt-in canary receipt listener)
+	  shardlure decoy-ai [127.0.0.1:19093]  (opt-in, canned inference replies)
   shardlure run
   shardlure status
   shardlure ioc

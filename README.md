@@ -79,7 +79,7 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 
 ### Interpreting sensor telemetry
 
-- **Sensor activity:** The rolling 24h panel counts distinct Cowrie sessions per signal, excluding unclustered observations from known admin traffic. It compares connection volume with the median of up to seven complete UTC days preceding the live window; the panel needs at least three days with observed connections. A missing day is not proof of downtime. Actual host SSH acceptances are separate; verify unexpected logins against the host's own access records.
+- **Sensor activity:** The rolling 24h panel counts distinct Cowrie sessions per signal, excluding unclustered observations from known admin traffic. It compares connection volume with the median of up to seven complete UTC days preceding the live window; the panel needs at least three days with observed connections. A missing day is not proof of downtime. Host SSH acceptances are shown separately from Cowrie. The journal parser records successful public-key, password and keyboard-interactive logins; the SSH key audit still uses only public-key evidence. Verify unexpected logins against the host's own access records.
 - **Sessions per port:** Compare Cowrie connection counts and traffic shares over the last 24 hours on **Activity**, or use the time chips in **Intel → Overview**. Each session counts once, even if it never logs in. Like Sensor activity, this excludes host SSH and unattributed sessions. Missing or conflicting listener evidence appears as **Unknown**, not port 22. On managed multi-port installs, configured ports can show zero sessions; this is not a reachability check.
 - **Payload collection:** Blue Team separates observed upload and download events from archived jobs, pending/untracked events, rejected/failed jobs, and distinct archived hashes. Counts overlap and are not a conversion funnel. The Payload Library shows direction only when a retained archive job links the hash to a Cowrie transfer event; a missing label is not evidence that no transfer occurred. Archive completion is not malware execution or a new disk integrity check.
 - **Measurement limits:** [Munteanu et al. (IMC ’25)](https://doi.org/10.1145/3730567.3764475) separate scanning, authentication and post-login actions and show that file activity need not produce a captured hash. [Shamsi et al.](https://arxiv.org/abs/2206.13614) find that common client fingerprints and credentials are weak links without corroboration. [Mikuláš et al. (*Scientific Data*, 2026)](https://doi.org/10.1038/s41597-026-08668-0) provide configuration-stratified Cowrie observations. Treat a single deployment’s changes as local measurements, not internet-wide rates or proof that a client recognized the sensor.
@@ -120,8 +120,12 @@ Cowrie's pip install.
 Each ShardLure release is built and tested against **one exact Cowrie commit**,
 pinned in `install/cowrie.commit`. Run the Cowrie version your ShardLure release
 pins, and no other: both installers fetch that commit, and the stealth patches
-are exact-text edits to that commit's source, so `apply-stealth.sh` and
-`shardlure.py run` refuse any other Cowrie checkout rather than half-patch it.
+are exact-text edits to that commit's source. The maintained install and
+upgrade paths refuse incompatible Cowrie checkouts rather than half-patching them. A
+fresh release install verifies and applies the complete patch bundle from the
+release assets before publishing the Cowrie tree. An existing Cowrie tree is
+left untouched; a matching version alone does not prove those patches are
+installed.
 
 | ShardLure | Cowrie | Pinned commit |
 |---|---|---|
@@ -146,11 +150,17 @@ release:
 sudo python3 scripts/shardlure.py cowrie-upgrade
 ```
 
+For a running sensor it first checks for established Cowrie connections and
+refuses to interrupt an observed session. Schedule an idle maintenance window:
+a new connection can still arrive between the check and stop.
 It stops `cowrie.service`, moves its tree aside as `cowrie.<old commit>`, and
 installs the pinned commit with the persona and patches. It moves the logs,
 downloads, TTY logs, `etc/userdb.txt`, sensor UUID and SSH host keys back by
-rename, so ingest keeps its place in `cowrie.json`. Hand edits to the old
-`etc/cowrie.cfg` stay in the old tree; review them before deleting it.
+rename, so ingest keeps its place in `cowrie.json`. The upgrade preserves the
+verified native listener address and ports, including loopback-only binds. It
+refuses unsupported listener overrides rather than changing them silently.
+Other hand edits to the old `etc/cowrie.cfg` stay in the old tree; review them
+before deleting it.
 
 It also updates a verified `install.sh`-managed unit that still uses
 `cowrie start -n --umask=0027` to run `twistd` directly. Custom units and
@@ -184,6 +194,11 @@ eight distinct free TCP ports (1024–65535), excluding admin SSH and the
 dashboard. All listeners use the original IPv4 bind (`0.0.0.0` or `127.0.0.1`),
 host keys, capture limits and log. Custom endpoints, proxy setups and Telnet
 are not managed. Do not use port 2222 if that is your admin SSH port.
+
+If a managed multiport change leaves Cowrie stopped or failed, use
+`cowrie-ports --reset --apply` to remove ShardLure's extra-listener drop-in
+without starting the service. This does not modify other drop-ins or the
+firewall.
 
 **Review inbound network rules first.** A wildcard listener may be public
 immediately. This command never changes UFW, cloud firewall rules, admin SSH
@@ -305,7 +320,9 @@ internet** — port `22` is the bait, your dashboard is not bait, do not get tho
 confused. Tailscale or an SSH tunnel (`ssh -L 8080:127.0.0.1:8080 ...`) is the
 right way to reach it.
 
-For defense in depth, set a token the dashboard requires on every request:
+Without a token, an allowed private listener is for **viewing only**. To use
+Settings writes, credential exports, provider lookups, reporting, or sharing,
+provision the operator token outside the dashboard:
 
 ```bash
 sudo systemctl edit shardlure-live
@@ -320,14 +337,17 @@ installers record the units they write and refuse to touch one that was changed
 by hand, so an edited unit blocks every later `finish` or reinstall. Drop-ins are
 never modified and keep applying across upgrades.
 
-Then reach the dashboard with `?token=…` (page load) or an `Authorization: Bearer …`
-header (API calls — the token is never accepted in an `/api` URL, to keep it out
-of access logs).
+Then open the dashboard and enter the token in the sign-in form. Prefer HTTPS
+or an encrypted Tailscale/SSH tunnel. API clients still use an
+`Authorization: Bearer …` or `X-ShardLure-Token` header. Do not put a token in a
+bookmark or shareable URL; old sign-in links may have been recorded in access
+logs before redirecting.
 
-> **Fail-closed bind:** without a token, ShardLure **refuses to start** if the
-> dashboard would bind a *public* address — loopback, private, and Tailscale
-> (`100.64.0.0/10`) binds are allowed (with a warning). Either keep it private or
-> set `SHARDLURE_DASH_TOKEN`.
+> **Fail-closed bind:** public, wildcard, and hostname binds require a token
+> at startup and while running. The dashboard cannot clear the last token on
+> such a listener. Loopback, private, and Tailscale (`100.64.0.0/10`) IP binds
+> allow tokenless viewing (with a warning). Keep that view on a restricted
+> network; reachability is sufficient to read operational telemetry.
 >
 > Without a token the dashboard also refuses (`421`) any request whose `Host` is
 > not its listen IP, a loopback address, `localhost`, the `dashboard.public_origin`
@@ -357,18 +377,13 @@ If setup was interrupted after Cowrie/SSH changes:
 sudo python3 scripts/shardlure.py finish
 ```
 
-### Plant Bait Files
+### Persona maintenance
 
-```bash
-sudo python3 scripts/shardlure.py plant-bait
-```
-
-Verify from the honeypot shell:
-
-```bash
-ls -la /opt/app/
-cat /opt/app/.env
-```
+The old `plant-bait`, `apply-stealth.sh`, and `vps-finish.sh` recovery entry
+points are disabled: they used privileged writes under a running sensor’s
+service-owned directory. New source installs and the supported Cowrie
+upgrade build a fresh persona. Use `shardlure.py finish` to resume an
+interrupted supported installation.
 
 ## Upgrading
 
@@ -418,7 +433,7 @@ at step 1. `shardlure version` names the commit it was built from.
 - **Rolling back from the more-payloads release (schema 27):** restore the pre-upgrade bundle; don't run an older binary on the migrated database. Schema 27 lets one URL hold several samples, and older builds read every one of them as the URL's only row.
 - **Rolling back from v2.9 to an older build:** older binaries (v2.8 at schema 24, the v2.9 campaigns rc1 at schema 25) cannot create backups of the v26 database; restore the pre-upgrade bundle instead.
 - **Upgrading again after a rollback:** an older build writes bot-script lines in its own encoding and leaves the stored normaliser version alone, so the next upgrade would keep them and fingerprint the same script two ways. Run `shardlure scripts --rebuild` as the service account, then restart every `shardlure live` and `web` process on that database. Campaign names and IDs are kept.
-- **Cap Cowrie's downloads on existing installs (v2.10).** Cowrie reads `download_limit_size` only from the `[honeypot]` section of `cowrie.cfg`; earlier ShardLure persona configs put it under `[output_jsonlog]`, where it is ignored, so attackers' downloads were unbounded. A binary upgrade never touches `cowrie.cfg`, so add `download_limit_size = 52428800` under `[honeypot]` (or re-run `scripts/apply-stealth.sh`) and `sudo systemctl restart cowrie`. Fresh installs get it automatically. Separately, ShardLure now pauses new captures when the evidence filesystem drops below `capture.min_free_bytes` (2 GiB by default) and resumes on its own; a pause shows as `shardlure_capture_paused 1` and a Settings warning, never as a failed `/readyz`.
+- **Cap Cowrie's downloads on existing installs (v2.10).** Cowrie reads `download_limit_size` only from the `[honeypot]` section of `cowrie.cfg`; earlier ShardLure persona configs put it under `[output_jsonlog]`, where it is ignored, so attackers' downloads were unbounded. A binary upgrade never touches `cowrie.cfg`, so add `download_limit_size = 52428800` under `[honeypot]` and `sudo systemctl restart cowrie`. Fresh installs get it automatically. Separately, ShardLure now pauses new captures when the evidence filesystem drops below `capture.min_free_bytes` (2 GiB by default) and resumes on its own; a pause shows as `shardlure_capture_paused 1` and a Settings warning, never as a failed `/readyz`.
 - **A token-less dashboard answers only names it knows.** Without `SHARDLURE_DASH_TOKEN`, a request by a `Host` the dashboard does not recognise gets `421` (this blocks DNS rebinding). The accepted names, and what to set if you use another one, are listed under [Step 4](#step-4--check-services-and-open-the-dashboard).
 
 ## Local Development
@@ -533,7 +548,7 @@ sudo ./shardlure run
 | --- | --- |
 | `run`, `setup` | Full VPS bootstrap |
 | `finish` | Resume after partial setup |
-| `plant-bait`, `bait` | Inject bait files into Cowrie's virtual filesystem |
+| `plant-bait`, `bait` | Retired; exits without modifying the running sensor |
 | `start`, `stop`, `status` | Manage services |
 | `uninstall [--purge]` | Reverse the install: restore SSH, remove services + binary. `--purge` also deletes the data dir and `cowrie` user. See [Uninstall](#uninstall). |
 
@@ -630,8 +645,8 @@ geoip:
   # a third party. With this set you can turn the two flags below OFF for
   # zero geo egress. Overridable with SHARDLURE_GEO_MMDB.
   # mmdb: /var/lib/shardlure/GeoLite2-City.mmdb
-  enabled: true          # ip-api.com HTTP tier (fallback only when mmdb is set)
-  insecure_http: true    # plaintext http://ip-api.com — see Security Notes
+  enabled: false         # optional external lookup tier; opt in if wanted
+  insecure_http: false   # disallow plaintext requests
 
 intel:
   bazaar:
@@ -710,6 +725,14 @@ shardlure ingest journal ~/journal-ssh-30d.log --replace
 
 All credentials are intentionally fake. Regenerate bait values per deployment so multiple honeypots are not fingerprinted by identical decoys.
 
+### Decoy receipts and archive alerts
+
+ShardLure can show opt-in Thinkst HTTP, DNS, MCP, and private credit-card
+alert receipts, plus a separate mock inference decoy. Neither receiver serves
+the dashboard, calls a real model, or counts receipts as SSH events. See the
+[decoy setup and limitations](docs/canarytokens.md) and
+[local archive alerts](docs/archive-alerts.md).
+
 ## IP Reputation Enrichment
 
 The intel console's enrichment panel looks up any attacker IP against multiple
@@ -738,7 +761,14 @@ never blocks the others.
 
 `shardlure share bazaar` submits captured payloads to [abuse.ch MalwareBazaar](https://bazaar.abuse.ch/). Each upload is automatically classified (ELF arch, static-vs-dynamic linkage, scripting language, and a short list of well-known family fingerprints — RedTail, Mirai, Komari, Traffmonetizer, XMRig, c3pool) and tagged. abuse.ch's server-side analysis (YARA, ClamAV, telfhash) then bolts on the heavy-duty signatures.
 
-Before anything is sent, every candidate passes a **submission-policy gate** (`internal/intel/bazaar/vet.go`) that enforces MalwareBazaar's rules locally so a benign, junk, or stale file never touches the API (repeat violations get accounts banned). It **hard-rejects**: SSH keys and other benign content, files under 64 bytes, TTY transcripts, and anything older than 10 days (measured from first observation, not import time). The 10-day ceiling cannot be loosened by configuration or CLI flags; `freshness_days` may only tighten it. Executable structure (ELF/PE, architecture, and linkage) is classification metadata, not proof of malware. The gate **accepts as confirmed malware** on either a recognised family/behaviour tag or **provenance** (a non-benign script/binary the attacker *fetched or uploaded in-session* via `curl|sh`/`wget`/`scp` — malicious even with no known family, so novel droppers still get through). This same gate runs for both the CLI and the dashboard button; the dashboard also throttles submissions server-side (~2s apart) so a scripted caller can't spam the API.
+Before sending a sample, the CLI and dashboard share the same local gate.
+The gate reads the selected evidence from the archive, verifies its actual size
+and SHA-256, and classifies and uploads the exact verified bytes. The snapshot
+limit is 32 MiB; configuration may tighten it. A recognized format, a completed
+transfer, or a retained hash is not enough: sharing requires a supported family
+or behavior signal. Cowrie uploads without an independent corroborating
+download or quarantine fetch stay in the archive and are not offered for
+submission. The dashboard also rate-limits submissions server-side.
 
 **Setup**
 
@@ -1003,10 +1033,10 @@ Both keys are required together. `public_origin` must be an `http(s)://host[:por
 
 ## Security Notes
 
-- **Loopback default:** The dashboard binds to `127.0.0.1:8080` by default. Wildcard or public addresses require an explicit `SHARDLURE_DASH_TOKEN` — the server refuses to start with an unauthenticated listener on a non-loopback address.
-- **Cookie auth:** The `?token=` query parameter is bootstrap-only — it sets an `HttpOnly`, `SameSite=Strict` session cookie and redirects to a clean URL. Tokens never persist in browser history, referrer headers, or server access logs.
-- **Security headers:** Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a restrictive `Content-Security-Policy` — `script-src` and `connect-src` are `'self'` only (every script, including the WebGL globe engine, is vendored and embedded in the binary, so no CDN sits in the supply chain of an authenticated page and the dashboard works air-gapped), `frame-ancestors none`, and `font-src`/`style-src` are `'self'` too: the dashboard typography is vendored under `/fonts/` (latin subsets, SIL OFL), so a page load makes no request to any third-party host and renders identically on an air-gapped box.
-- **Open-mode restrictions:** Wordlist previews, TXT downloads and coverage counts require a configured dashboard token even on loopback. The coverage disclosure distinguishes explicitly blank Cowrie passwords, unrecorded passwords and unreadable states; TXT remains a legacy nonempty format and may be ambiguous. Debug endpoints stay loopback-only in tokenless mode; other dashboard telemetry still needs a restricted network.
+- **Loopback default:** The dashboard binds to `127.0.0.1:8080` by default. Wildcard, public, and hostname binds require an explicit `SHARDLURE_DASH_TOKEN` at startup and during operation.
+- **Cookie auth:** Browser sign-in uses a same-origin form and a distinct `HttpOnly`, `SameSite=Strict` session cookie. Browser sessions end when ShardLure restarts or the token changes. Links and browser storage do not carry the operator token. Legacy `?token=` sign-in redirects to a clean URL, but the first request may already be in browser or proxy records; rotate tokens previously shared in URLs.
+- **Security headers:** Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a restrictive `Content-Security-Policy` — `connect-src` is limited to `'self'`; `script-src` allows local and inline scripts (every script, including the WebGL globe engine, is vendored and embedded in the binary, so no CDN sits in the supply chain of an authenticated page and the dashboard works air-gapped), `frame-ancestors none`, and `font-src` uses `'self'` and `style-src` allows local and inline styles: the dashboard typography is vendored under `/fonts/` (latin subsets, SIL OFL), so a page load makes no request to any third-party host and renders identically on an air-gapped box.
+- **Open-mode restrictions:** Wordlist previews, TXT downloads and coverage counts require a configured dashboard token even on loopback. All settings changes, credential rotation, live provider lookups and submissions also require a token. The coverage disclosure distinguishes explicitly blank Cowrie passwords, unrecorded passwords and unreadable states; TXT remains a legacy nonempty format and may be ambiguous. Debug endpoints stay loopback-only in tokenless mode; other dashboard telemetry still needs a restricted network.
 - **Token rotation:** Rotating the dashboard token via Settings automatically updates the session cookie so the operator's session survives.
 - Verify `ssh -p 2222 user@host` in a second terminal **before** closing your original session. "I'll fix it in the morning" SSH stories never end well.
 - Keep the dashboard on Tailscale or another private network. Exposing the dashboard to the internet is what we call self-doxxing.
@@ -1045,10 +1075,6 @@ state_path = /var/lib/shardlure/cowrie/var/lib/cowrie
 [shell]
 filesystem = /var/lib/shardlure/cowrie/src/cowrie/data/fs.pickle
 ```
-
-### `plant-bait` Reports Existing Files
-
-This is harmless on rerun. `do_load` indicates the file content was loaded.
 
 ### `fsctl ls` Does Not Work
 

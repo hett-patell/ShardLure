@@ -269,3 +269,47 @@ func TestCommandDiscoveryRollsBackQueueAndCursor(t *testing.T) {
 		t.Fatalf("retry queued=%d err=%v", n, err)
 	}
 }
+
+func TestPollKeepsCowrieFileCaptureRunningWhenCommandQueueFails(t *testing.T) {
+	st, r := newGatedRunner(t)
+	r.cfg.Capture.QuarantineFetch = true
+	now := time.Now().UTC()
+	const target = "https://example.test/inert"
+	name := writeDownload(t, r, []byte("inert Cowrie observation"))
+	for _, event := range []*models.Event{
+		{TS: now, Source: models.SourceCowrie, Kind: models.KindCommand, Command: "wget " + target},
+		{TS: now, Source: models.SourceCowrie, Kind: models.KindFileDown, Filename: name, SHA256: name},
+	} {
+		if err := st.InsertEvent(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.WithTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`CREATE TRIGGER reject_remote_queue BEFORE INSERT ON artifacts WHEN NEW.origin='quarantine_fetch' BEGIN SELECT RAISE(ABORT,'inert database rejection'); END`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, err := r.Poll(t.Context())
+	if err == nil {
+		t.Fatal("command discovery failure was not reported")
+	}
+	if n := countEvidence(t, filepath.Join(r.fetch.EvidenceDir, "cowrie")); n != 1 {
+		t.Fatalf("archived %d independent Cowrie files, want 1", n)
+	}
+	if strings.Contains(err.Error(), "inert database rejection") {
+		t.Fatalf("reported raw database detail: %v", err)
+	}
+	if jobs, err := st.ClaimFileCaptures(t.Context(), time.Now(), 1, time.Minute); err != nil || len(jobs) != 1 {
+		t.Fatalf("durable Cowrie jobs=%+v err=%v", jobs, err)
+	}
+	if err := st.WithTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec(`DROP TRIGGER reject_remote_queue`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := r.Poll(t.Context()); err != nil || n != 1 {
+		t.Fatalf("command discovery recovery queued=%d err=%v", n, err)
+	}
+}

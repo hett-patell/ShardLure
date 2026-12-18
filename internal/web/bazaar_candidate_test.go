@@ -2,12 +2,10 @@ package web
 
 import (
 	"context"
-	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -51,12 +49,10 @@ func TestBazaarUploadSelectsPayloadBehindNewerTTY(t *testing.T) {
 	}
 	defer st.Close()
 	// Inert script text; the sole submission destination is a local fake.
-	body := []byte("#!/bin/sh\n# inert regression fixture; never executed\n# " + strings.Repeat("padding ", 20) + "\n")
-	p := filepath.Join(dir, "inert.txt")
-	if err := os.WriteFile(p, body, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	sha := fmt.Sprintf("%x", sha256.Sum256(body))
+	body := []byte("#!/bin/sh\n# xmrig inert regression fixture; never executed\n# " + strings.Repeat("padding ", 20) + "\n")
+	evidence := t.TempDir()
+	p, sha := writeBazaarFixture(t, evidence, "quarantine", body)
+
 	now := time.Now()
 	for _, a := range []store.Artifact{
 		{URL: "https://example.com/payload", TS: now.Add(-time.Hour), SHA256: sha, Origin: "quarantine_fetch", Status: "fetched", LocalPath: p, SizeBytes: int64(len(body))},
@@ -67,7 +63,7 @@ func TestBazaarUploadSelectsPayloadBehindNewerTTY(t *testing.T) {
 		}
 	}
 	var calls atomic.Int32
-	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"query_status":"inserted"}`)
@@ -77,7 +73,7 @@ func TestBazaarUploadSelectsPayloadBehindNewerTTY(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(st, keys, "127.0.0.1:0", Options{BazaarAPIKey: "fixture-key", BazaarEndpoint: endpoint.URL})
+	s := New(st, keys, "127.0.0.1:0", Options{EvidenceDir: evidence, BazaarAPIKey: "fixture-key", BazaarEndpoint: endpoint.URL})
 	rec := httptest.NewRecorder()
 	s.handleBazaarUpload(rec, httptest.NewRequest(http.MethodPost, "/api/intel/bazaar/upload?sha="+sha, nil))
 	if rec.Code != http.StatusOK || calls.Load() != 1 {

@@ -114,6 +114,14 @@ func ClassifyFile(f *os.File) (Classification, error) {
 // classifyOpen classifies whatever head it could read and reports a read
 // error separately (io.EOF / io.ErrUnexpectedEOF only mean a short file).
 func classifyOpen(f *os.File) (Classification, error) {
+	var size int64
+	if info, err := f.Stat(); err == nil {
+		size = info.Size()
+	}
+	return classifyReader(f, size)
+}
+
+func classifyReader(f io.ReaderAt, size int64) (Classification, error) {
 	buf := make([]byte, classifyScanBytes)
 	n, readErr := io.ReadFull(io.NewSectionReader(f, 0, classifyScanBytes), buf)
 	if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
@@ -122,14 +130,6 @@ func classifyOpen(f *os.File) (Classification, error) {
 	buf = buf[:n]
 
 	c := Classification{}
-
-	// The declared-size check below needs the real length, not the head we
-	// happened to read. Stat is free here (the file is already open) and a
-	// failure only disables the overrun check, never the classification.
-	var size int64
-	if info, statErr := f.Stat(); statErr == nil {
-		size = info.Size()
-	}
 
 	switch {
 	case bytes.HasPrefix(buf, []byte{0x7f, 'E', 'L', 'F'}):

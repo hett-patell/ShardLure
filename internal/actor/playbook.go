@@ -175,11 +175,11 @@ func ClassifyIntent(hasTunnel, hasPayload, hasProbe, hasDeployCmd bool) string {
 	if hasTunnel && (hasPayload || hasDeployCmd) {
 		return "mixed"
 	}
+	if hasTunnel {
+		return "proxy"
+	}
 	if hasProbe && !hasPayload && !hasDeployCmd {
 		return "probe"
-	}
-	if hasTunnel && !hasPayload && !hasDeployCmd {
-		return "proxy"
 	}
 	if hasPayload || hasDeployCmd {
 		return "deploy"

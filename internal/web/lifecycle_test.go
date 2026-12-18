@@ -13,7 +13,7 @@ func TestTailscaleDoesNotPermitTokenlessWildcard(t *testing.T) {
 	s := New(nil, newAuthTestServer(t, "").keys, "0.0.0.0:0", Options{TailscaleMode: true})
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := s.RunContext(ctx); err == nil || !strings.Contains(err.Error(), "WILDCARD") {
+	if err := s.RunContext(ctx); err == nil || !strings.Contains(err.Error(), "requires SHARDLURE_DASH_TOKEN") {
 		t.Fatalf("wildcard bind accepted: %v", err)
 	}
 }

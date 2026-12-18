@@ -51,6 +51,7 @@ type cowrieLine struct {
 	DstPath     string `json:"destfile"`
 	SHA256      string `json:"shasum"`
 	Fingerprint string `json:"fingerprint"`
+	KeyType     string `json:"type"`
 	// direct-tcpip (proxy/pivot) forwarding target. Cowrie emits these on
 	// cowrie.direct-tcpip.{request,data} — the address the attacker tried to
 	// tunnel THROUGH the honeypot to. DstPort is `any` because cowrie encodes
@@ -145,95 +146,102 @@ func IngestFileAppendContext(ctx context.Context, st *store.Store, path string, 
 		return nil, err
 	}
 
-	// headSig fingerprints the file's first bytes. copytruncate-style rotation
-	// truncates in place and regrows, keeping the inode — so inode+size checks
-	// alone can miss it and skip the new content. A changed head signature
-	// (vs. the persisted one) means the file was replaced, so reset to 0.
-	headSig := headSignature(f)
-
-	// Reset offset if the file was rotated (different inode), truncated, or
-	// replaced in place (same inode, different head — copytruncate).
+	// Snapshot only the first 512 bytes. Match against the exact prefix
+	// length saved with the prior cursor, not the longer prefix now available
+	// after an ordinary append.
+	head := make([]byte, min(fi.Size(), int64(signatureBytes)))
+	if len(head) != 0 {
+		if _, err := f.ReadAt(head, 0); err != nil {
+			return nil, err // changed during Stat/ReadAt; retry, don't advance
+		}
+	}
 	startOffset := prev.Offset
-	rotatedInPlace := prev.Inode == inode && prev.HeadSig != "" && headSig != "" && prev.HeadSig != headSig
-	if (prev.Inode != 0 && prev.Inode != inode) || rotatedInPlace {
+	truncated := fi.Size() < prev.Offset
+	changed := found && prev.Inode == inode && !matchesCheckpointHead(head, prev)
+	if (found && prev.Inode != inode) || truncated || changed {
+		// A shorter same-inode file is also a rotation: the old file's
+		// unread tail may now exist ONLY in a rotated sibling.
 		if err := BackfillRotatedLogsContext(ctx, st, path, adminIPs); err != nil {
 			return nil, err
 		}
-	}
-	if prev.Inode != inode || fi.Size() < startOffset || rotatedInPlace {
 		startOffset = 0
-	}
-	if found && prev.Inode == inode && prev.HeadSig == headSig && prev.Offset == fi.Size() {
-		return &Result{}, nil // unchanged rotation; no parser or SQLite commit needed
+	} else if found && prev.Offset == fi.Size() {
+		return &Result{}, nil
 	}
 	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
 		return nil, err
 	}
 
-	// Incremental tail: hold back an unterminated final line (cowrie may be
-	// mid-write) so we don't consume past it and lose the event.
-	events, skipped, consumed, bindings, err := parseReader(contextReader{ctx, f}, false)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	// Take a finite size snapshot. A line appended after Stat is read by
+	// the next pass, not parsed now with its checkpoint clamped mid-record.
+	reader := bufio.NewReaderSize(io.LimitReader(contextReader{ctx, f}, fi.Size()-startOffset), 256*1024)
+	var previous *store.IngestState
+	if found {
+		previous = &prev
 	}
-	if err != nil {
-		return nil, err
+	res = &Result{}
+	countedActors := map[string]struct{}{}
+	for {
+		events, skipped, consumed, bindings, err := parseReaderPage(reader, false, appendPageRecords, appendPageBytes)
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		if err != nil {
+			return res, err
+		}
+		headSig := checkpointHead(head, startOffset+consumed)
+		if consumed == 0 && previous != nil &&
+			previous.Inode == inode && previous.Offset == startOffset && previous.HeadSig == headSig {
+			return res, nil // incomplete trailing line, kept for the next pass
+		}
+
+		next := store.IngestState{
+			Source: models.SourceCowrie, Path: path,
+			Inode: inode, Offset: startOffset + consumed, HeadSig: headSig,
+		}
+		fresh, err := ingestAppendPage(ctx, st, events, bindings, adminIPs, previous, next)
+		if err != nil {
+			return res, err
+		}
+		res.Events += len(fresh)
+		res.Skipped += skipped
+		for _, event := range fresh {
+			if event.ActorID != "" {
+				countedActors[event.ActorID] = struct{}{}
+			}
+		}
+		res.Actors = len(countedActors)
+		if consumed == 0 || next.Offset == fi.Size() {
+			return res, nil
+		}
+		startOffset, previous = next.Offset, &next
 	}
+}
+
+func ingestAppendPage(ctx context.Context, st *store.Store, events []*models.Event, bindings sideBindings, adminIPs []string, previous *store.IngestState, next store.IngestState) ([]*models.Event, error) {
 	if err := persistBindings(ctx, st, bindings); err != nil {
 		return nil, err
 	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	// Stamp HASSH before dedup/cluster so actor IDs are keyed by fingerprint,
-	// not IP. Persisted first so a session whose kex landed in an earlier tail
-	// can still be recovered from the index below.
+	// Stamp HASSH before clustering. If the kex crosses a page boundary,
+	// reconcile the already committed session evidence exactly as on a
+	// late kex in a separate poll.
 	if err := stampHASSH(st, events, bindings); err != nil {
 		return nil, err
 	}
 	if err := reconcileLateHASSH(st, bindings); err != nil {
 		return nil, err
 	}
-
-	// Advance offset by exactly the bytes the scanner consumed, not by
-	// fi.Size(): cowrie may have appended more bytes between Stat() and
-	// EOF, and we don't want to claim those bytes were scanned.
-	newOffset := startOffset + consumed
-	if newOffset > fi.Size() {
-		newOffset = fi.Size()
-	}
-	newState := store.IngestState{
-		Source:  models.SourceCowrie,
-		Path:    path,
-		Inode:   inode,
-		Offset:  newOffset,
-		HeadSig: headSig,
-	}
-
-	fresh, err := batchDedupCowrie(st, events)
+	fresh, err := batchDedupCowrie(ctx, st, events)
 	if err != nil {
 		return nil, err
 	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
+	if err := syncCowrieActorsContext(ctx, st, fresh, adminIPs, previous, next); err != nil {
+		return nil, err
 	}
-	if len(fresh) == 0 {
-		if err := st.SetIngestState(newState); err != nil {
-			return nil, err
-		}
-		return &Result{Skipped: skipped}, nil
-	}
-	res, err = syncCowrieActorsContext(ctx, st, fresh, adminIPs)
-	if res != nil {
-		res.Skipped = skipped
-	}
-	if err != nil {
-		return res, err
-	}
-	if err := st.SetIngestState(newState); err != nil {
-		return res, err
-	}
-	return res, nil
+	return fresh, nil
 }
 
 // cancelledFileError reports the cancellation, not its side effect. The
@@ -252,43 +260,40 @@ func cancelledFileError(ctx context.Context, err error) error {
 }
 
 // batchDedupCowrie filters events that already exist in the DB. Identity is
-// the (ts, kind, src_ip, session_id, username, command) tuple. Batches by ts
+// a normalized tuple that includes listener and file evidence. Batches by ts
 // via the shared store.IterateEventIdentitiesByTS, which owns the SQLite
 // planner workaround (filter on ts only, re-apply source in Go) that
 // previously lived here as one of two diverging copies.
-func batchDedupCowrie(st *store.Store, candidates []*models.Event) ([]*models.Event, error) {
+func batchDedupCowrie(ctx context.Context, st *store.Store, candidates []*models.Event) ([]*models.Event, error) {
 	if len(candidates) == 0 {
 		return nil, nil
 	}
 	tsSet := make(map[string]struct{}, len(candidates))
-	for _, e := range candidates {
-		tsSet[store.CanonicalEventTime(e.TS)] = struct{}{}
+	ids := make([]store.EventIdentity, len(candidates))
+	want := make(map[store.EventIdentity]bool, len(candidates))
+	for i, e := range candidates {
+		id := store.CowrieEventIdentity(e)
+		ids[i] = id
+		tsSet[id.TS] = struct{}{}
+		want[id] = true
 	}
 	tsList := make([]string, 0, len(tsSet))
 	for t := range tsSet {
 		tsList = append(tsList, t)
 	}
-	existing := make(map[store.EventIdentity]struct{}, len(tsList))
-	if err := st.IterateEventIdentitiesByTS(context.Background(), models.SourceCowrie, tsList, func(id store.EventIdentity) {
-		existing[id] = struct{}{}
+	// Retain only candidate identities. An imported batch can share time
+	// keys with many unrelated stored events, regardless of page size.
+	if err := st.IterateEventIdentitiesByTS(ctx, models.SourceCowrie, tsList, func(id store.EventIdentity) {
+		delete(want, id)
 	}); err != nil {
 		return nil, err
 	}
 	out := make([]*models.Event, 0, len(candidates))
-	for _, e := range candidates {
-		id := store.EventIdentity{
-			TS:        store.CanonicalEventTime(e.TS),
-			Kind:      e.Kind,
-			SrcIP:     e.SrcIP,
-			SessionID: e.SessionID,
-			Username:  e.Username,
-			Command:   e.Command,
+	for i, id := range ids {
+		if want[id] {
+			out = append(out, candidates[i])
+			delete(want, id)
 		}
-		if _, ok := existing[id]; ok {
-			continue
-		}
-		existing[id] = struct{}{}
-		out = append(out, e)
 	}
 	return out, nil
 }
@@ -459,45 +464,24 @@ func (r contextReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// syncCowrieActors re-aggregates only the cowrie actors the fresh batch
-// touched, instead of streaming the entire cowrie event history every tick.
-// For each touched actor ID it streams just that actor's persisted events
-// (served by idx_events_actor), folds in the fresh in-memory events, and
-// upserts the result — leaving every untouched actor exactly as it was. A live
-// ingest tick is now O(events-for-touched-actors) rather than O(all history).
-//
-// Correctness: a cowrie actor's aggregate depends only on its own events, and
-// AssignCowrieActorIDs stamps each fresh event with its actor ID, so the
-// touched-ID set is exactly the actors whose aggregate can change. Admin
-// events get a blank ActorID and are excluded.
-func syncCowrieActors(st *store.Store, fresh []*models.Event, adminIPs []string) (*Result, error) {
-	return syncCowrieActorsContext(context.Background(), st, fresh, adminIPs)
-}
-func syncCowrieActorsContext(ctx context.Context, st *store.Store, fresh []*models.Event, adminIPs []string) (*Result, error) {
+// syncCowrieActorsContext folds new evidence into the persisted roll-ups for
+// only the actors touched by this page.
+func syncCowrieActorsContext(ctx context.Context, st *store.Store, fresh []*models.Event, adminIPs []string, previous *store.IngestState, next store.IngestState) error {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return err
 	}
 	admin := actor.AdminSet(adminIPs)
 	actor.AssignCowrieActorIDs(fresh, admin)
-
 	touched := touchedActorIDs(fresh)
 	if len(touched) == 0 {
-		// Only admin/skipped events in this batch — persist them but touch no
-		// actors. (Events are still recorded for telemetry completeness.)
-		if err := st.AppendEventsAndUpsertActorsAggContext(ctx, fresh, nil); err != nil {
-			return nil, err
-		}
-		return &Result{Events: len(fresh), Actors: 0}, nil
+		// A metadata-only, skipped or admin page still has a position.
+		return st.AppendCowriePage(ctx, fresh, nil, previous, next)
 	}
-
 	actors, err := buildCowrieActorsForIDs(st, fresh, touched, admin)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := st.AppendEventsAndUpsertActorsAggContext(ctx, fresh, actors); err != nil {
-		return nil, err
-	}
-	return &Result{Events: len(fresh), Actors: len(actors)}, nil
+	return st.AppendCowriePage(ctx, fresh, actors, previous, next)
 }
 
 // touchedActorIDs returns the distinct non-empty actor IDs stamped on the
@@ -641,20 +625,39 @@ func (b *sideBindings) addArch(sessionID, arch string) {
 	}
 }
 
-// headSignature fingerprints the first bytes of a file so the append-mode
-// reader can detect copytruncate-style rotation (truncate-in-place + regrow,
-// which keeps the inode). Uses ReadAt so the file's read cursor is untouched.
-// Only a complete fixed-size prefix is stable as the file grows: hashing a
-// short partial prefix would change on every ordinary append and look like an
-// in-place rotation. Returns "" until all 512 bytes are available or on error.
-func headSignature(f *os.File) string {
-	buf := make([]byte, 512)
-	n, err := f.ReadAt(buf, 0)
-	if err != nil || n != len(buf) {
+const signatureBytes = 512
+
+// Keep the legacy digest format for a full prefix. A shorter fingerprint
+// carries its byte count so it stays comparable when the file grows. Only
+// include committed bytes: an unterminated record is not part of the cursor.
+func checkpointHead(head []byte, offset int64) string {
+	n := int(min(int64(len(head)), offset))
+	if n <= 0 {
 		return ""
 	}
-	sum := sha256.Sum256(buf)
-	return hex.EncodeToString(sum[:8]) // 64-bit prefix is plenty for change detection
+	sum := sha256.Sum256(head[:n])
+	digest := hex.EncodeToString(sum[:8])
+	if n == signatureBytes {
+		return digest
+	}
+	return strconv.Itoa(n) + ":" + digest
+}
+
+func matchesCheckpointHead(head []byte, prev store.IngestState) bool {
+	if prev.HeadSig == "" {
+		// Older versions didn't fingerprint short files. Re-read once
+		// rather than silently skipping a replacement at the same size.
+		return prev.Offset == 0
+	}
+	n := signatureBytes
+	if length, _, ok := strings.Cut(prev.HeadSig, ":"); ok {
+		var err error
+		n, err = strconv.Atoi(length)
+		if err != nil || n <= 0 || n >= signatureBytes {
+			return false
+		}
+	}
+	return len(head) >= n && checkpointHead(head, int64(n)) == prev.HeadSig
 }
 
 // maxLineBytes caps a single cowrie JSON line. Cowrie logs attacker-controlled
@@ -677,23 +680,27 @@ type lineChunk struct {
 // io.EOF when the stream ended; chunk.terminated distinguishes a complete line
 // from a partial tail.
 func readLineBounded(br *bufio.Reader, max int) (lineChunk, error) {
-	var buf []byte
-	var length int64
-	oversized := false
+	var c lineChunk
 	for {
-		b, err := br.ReadByte()
-		if err != nil {
-			return lineChunk{data: buf, length: length, terminated: false, oversized: oversized}, err
+		part, err := br.ReadSlice('\n')
+		c.terminated = err == nil
+		if c.terminated {
+			part = part[:len(part)-1]
 		}
-		if b == '\n' {
-			return lineChunk{data: buf, length: length, terminated: true, oversized: oversized}, nil
+		c.length += int64(len(part))
+		switch {
+		case c.length > int64(max):
+			c.data, c.oversized = nil, true
+		case c.data == nil && err != bufio.ErrBufferFull:
+			// Borrow the buffer on the common path. Callers consume the
+			// result before the next read; fragments that must survive a
+			// refill are copied below.
+			c.data = part
+		default:
+			c.data = append(c.data, part...)
 		}
-		length++
-		if int64(len(buf)) < int64(max) {
-			buf = append(buf, b)
-		} else if !oversized {
-			oversized = true
-			buf = nil // drop what we accumulated; we only drain to the newline now
+		if err != bufio.ErrBufferFull {
+			return c, err
 		}
 	}
 }
@@ -708,25 +715,26 @@ func readLineBounded(br *bufio.Reader, max int) (lineChunk, error) {
 //     offset stays before it and it is re-read once cowrie finishes the line.
 //   - true (full-replace of a complete static file): the trailing line is a
 //     legitimate final record and is parsed.
+const appendPageRecords = 1024
+const appendPageBytes = 8 << 20
+
 func parseReader(r io.Reader, processFinalPartial bool) ([]*models.Event, int, int64, sideBindings, error) {
+	return parseReaderPage(bufio.NewReaderSize(r, 256*1024), processFinalPartial, 0, 0)
+}
+
+// A nil limit (zero) keeps full-replace semantics. Live append uses a
+// persistent reader so buffered bytes are not lost across page commits.
+func parseReaderPage(br *bufio.Reader, processFinalPartial bool, recordLimit int, byteLimit int64) ([]*models.Event, int, int64, sideBindings, error) {
 	var out []*models.Event
 	var bindings sideBindings
 	var skipped int
 	var consumed int64
 
-	// We use bufio.Reader (not bufio.Scanner) deliberately. Scanner aborts the
-	// whole parse with ErrTooLong on a single over-long line, and since the
-	// caller advances the persisted offset by `consumed`, a return-without-
-	// progress permanently stalls incremental ingest at that byte (an attacker
-	// can trigger this with one giant SSH command). With a reader we can skip a
-	// poison line yet still advance past it, and we can tell a newline-
-	// terminated line from a partial tail (cowrie mid-write) so we don't count
-	// the partial line in `consumed` and lose it.
-	br := bufio.NewReaderSize(r, 256*1024)
-	for {
+	// Unlike Scanner, the bounded reader drains an oversized line through
+	// its newline. Incomplete lines are left at the persisted logical offset.
+	for records := 0; (recordLimit == 0 || records < recordLimit) && (byteLimit == 0 || consumed < byteLimit); records++ {
 		chunk, err := readLineBounded(br, maxLineBytes)
-		if len(chunk.data) == 0 && chunk.terminated && err == nil {
-			// Empty (blank) line with terminator: count its byte and move on.
+		if chunk.length == 0 && chunk.terminated && err == nil {
 			consumed++
 			continue
 		}
@@ -873,9 +881,10 @@ func toEvent(r cowrieLine, raw string) (*models.Event, bool) {
 	if filename == "" {
 		filename = r.DstPath
 	}
-	sshClient := r.SSHVersion
-	if sshClient == "" {
-		sshClient = r.Fingerprint
+	// The pinned Cowrie public-key checker logs the authentication key, not
+	// a client banner. Only a version announcement supplies the latter.
+	if kind == models.KindFailedPass && r.Fingerprint != "" && r.KeyType != "" {
+		kind = models.KindFailedKey
 	}
 	// dst_ip/dst_port only carry meaning on direct-tcpip (proxy/pivot) events;
 	// gate on the tunnel kind so a stray dst_* on some other cowrie eventid
@@ -896,7 +905,7 @@ func toEvent(r cowrieLine, raw string) (*models.Event, bool) {
 		Password:  clip(r.Password, maxFieldBytes),
 		SessionID: r.Session,
 		HASSH:     r.HASSH,
-		SSHClient: clip(sshClient, maxFieldBytes),
+		SSHClient: clip(r.SSHVersion, maxFieldBytes),
 		Command:   clip(command, maxFieldBytes),
 		SHA256:    strings.TrimSpace(r.SHA256),
 		Filename:  clip(filename, maxFieldBytes),

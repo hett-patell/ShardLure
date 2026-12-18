@@ -31,6 +31,7 @@ func TestCampaignResponsesCarryRegroupHold(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := New(st, keys, "127.0.0.1:0")
+	setOperatorTestToken(t, s)
 	mux := http.NewServeMux()
 	s.registerCampaignRoutes(mux)
 	row := store.CampaignRow{ID: "c-0123456789ab", Members: []store.CampaignMemberRow{{ActorID: "cowrie:a", Reasons: "[]"}}}
@@ -45,7 +46,7 @@ func TestCampaignResponsesCarryRegroupHold(t *testing.T) {
 	}
 	list := func() regroup {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intel/campaigns", nil))
+		mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodGet, "/api/intel/campaigns", nil)))
 		var d struct {
 			Regroup *regroup `json:"regroup"`
 		}

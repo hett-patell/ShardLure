@@ -543,40 +543,23 @@ func (w *Worker) regroup(ctx context.Context, epoch int64) error {
 	if w.retentionDays > 0 {
 		since = time.Now().AddDate(0, 0, -w.retentionDays)
 	}
-	population, err := w.st.CowrieActorPopulation(ctx, since)
+	data, err := w.st.ReadCampaignGroupingInputs(ctx, since)
 	if err != nil {
 		return err
 	}
-	// The stale check in SaveGrouping compares against the largest edit ID fed
-	// into this Group call, so it must come from this same read.
-	edits, err := w.st.CampaignEdits(ctx)
-	if err != nil {
-		return err
-	}
-	in := Input{Edits: make([]Edit, 0, len(edits))}
+	// SaveGrouping fences against edits made after this read snapshot.
+	in := Input{Edits: make([]Edit, 0, len(data.Edits))}
 	var lastEdit int64
-	for _, e := range edits {
+	for _, e := range data.Edits {
 		in.Edits = append(in.Edits, Edit{ID: e.ID, CampaignID: e.CampaignID, Action: e.Action, Arg: e.Arg})
 		lastEdit = max(lastEdit, e.ID)
 	}
-	ev, err := w.st.CampaignEvidenceRows(ctx)
-	if err != nil {
-		return err
-	}
-	scripts, err := w.st.SettledScriptRows(ctx)
-	if err != nil {
-		return err
-	}
-	ids, aliases, err := w.st.CampaignIdentity(ctx)
-	if err != nil {
-		return err
-	}
-	for _, a := range ids {
+	for _, a := range data.Assignments {
 		in.Assignments = append(in.Assignments, Assignment{Kind: a.Kind, Value: a.Value, CampaignID: a.CampaignID, Seq: a.Seq})
 	}
-	in.Aliases = aliases
+	in.Aliases = data.Aliases
 	seen := map[string]bool{}
-	in.Occurrences, in.Unreadable = linkingOccurrences(ev, scripts, population, func(sha string) string {
+	in.Occurrences, in.Unreadable = linkingOccurrences(data.Evidence, data.Scripts, data.Population, func(sha string) string {
 		seen[sha] = true
 		if ctx.Err() != nil { // cancelled: stop reading files (Group returns ctx.Err() before any save)
 			return unreadable
@@ -623,7 +606,7 @@ func (w *Worker) regroup(ctx context.Context, epoch int64) error {
 		return err
 	}
 	w.editsSeen = lastEdit // the saved grouping includes every edit up to here
-	return w.st.RebuildScriptFamilies(ctx, population)
+	return w.st.RebuildScriptFamilies(ctx, data.Population)
 }
 
 // groupingRows maps Group's output onto the store rows. SaveGrouping rejects

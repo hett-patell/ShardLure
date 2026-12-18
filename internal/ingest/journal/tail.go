@@ -37,7 +37,10 @@ var errCursorGone = errors.New("saved journal cursor no longer present")
 
 func resumeJournal(ctx context.Context, st *store.Store, unit string, adminIPs []string, pos store.IngestState, follow bool, heartbeat func()) error {
 	replay := func(start, expected string) (bool, error) {
-		args := []string{"-u", unit, "-o", "json", "--no-pager", "--all", "--quiet",
+		// Keep journalctl's JSON field-size limit enabled. A field omitted as
+		// null still has a receipt time and cursor and cannot prevent the
+		// collector from moving on to later records.
+		args := []string{"-u", unit, "-o", "json", "--no-pager", "--quiet",
 			"--output-fields=MESSAGE,_HOSTNAME,SYSLOG_IDENTIFIER,_COMM,_PID,SYSLOG_PID,_SOURCE_REALTIME_TIMESTAMP", start}
 		if follow {
 			// Without --no-tail, -f defaults to just ten records, including

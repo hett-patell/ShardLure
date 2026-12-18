@@ -14,6 +14,7 @@ import (
 // stays unchanged.
 type FunnelWindow struct {
 	Connected, AuthFailed, LoggedIn, RanCommands, Tunnel, DownloadAttempt int64
+	TransferSignals                                                       int64
 	Captured, NewPayloads                                                 int64
 	SharedBazaar, SharedURLhaus, SharedThreatFox                          int64
 
@@ -44,6 +45,7 @@ func (w FunnelWindow) Stages() []FunnelStage {
 		{"connected", w.Connected}, {"logged_in", w.LoggedIn}, {"ran_commands", w.RanCommands},
 		{"download_attempt", w.DownloadAttempt}, {"captured", w.Captured}, {"new_payloads", w.NewPayloads},
 		{"shared_bazaar", w.SharedBazaar}, {"shared_urlhaus", w.SharedURLhaus}, {"shared_threatfox", w.SharedThreatFox},
+		{"transfer_signal", w.TransferSignals},
 	}
 }
 

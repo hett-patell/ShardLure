@@ -464,7 +464,7 @@ func TestIngestFileAppendDedupsByEventIdentity(t *testing.T) {
 	}
 }
 
-func TestIngestFileAppendKeepsShortFileSignatureStable(t *testing.T) {
+func TestIngestFileAppendTracksShortCommittedPrefix(t *testing.T) {
 	st := openTestStore(t)
 	defer st.Close()
 
@@ -493,8 +493,9 @@ func TestIngestFileAppendKeepsShortFileSignatureStable(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("load second ingest state: found=%v err=%v", ok, err)
 	}
-	if firstState.HeadSig != "" || secondState.HeadSig != "" {
-		t.Fatalf("short-file signatures = (%q, %q), want both empty", firstState.HeadSig, secondState.HeadSig)
+	head := []byte(first + "\n" + second + "\n")
+	if !matchesCheckpointHead(head, firstState) || !matchesCheckpointHead(head, secondState) {
+		t.Fatalf("each checkpoint must match the grown file: %q, %q", firstState.HeadSig, secondState.HeadSig)
 	}
 
 	events, err := st.EventsBySource(models.SourceCowrie)
@@ -855,5 +856,28 @@ func TestLateHASSHReconciliation(t *testing.T) {
 	}
 	if _, ok := actors["cowrie:1.2.3.4"]; ok {
 		t.Errorf("old IP-based actor should have been removed after reconciliation; actors: %+v", actors)
+	}
+}
+
+func TestReplacingCowrieInvalidatesPreviousFileOffsets(t *testing.T) {
+	st := openTestStore(t)
+	defer st.Close()
+	priorLog := writeTempCowrieLog(t, `{"eventid":"cowrie.session.connect","timestamp":"2026-05-21T12:00:00Z","src_ip":"192.0.2.10","session":"prior"}`)
+	replacement := writeTempCowrieLog(t, `{"eventid":"cowrie.session.connect","timestamp":"2026-05-21T12:01:00Z","src_ip":"192.0.2.11","session":"replacement"}`)
+	if _, err := IngestFileAppend(st, priorLog, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := IngestFile(st, replacement, nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, found, err := st.GetIngestState(t.Context(), models.SourceCowrie, priorLog); err != nil || found {
+		t.Errorf("offset from previous Cowrie dataset survived replacement: found %t, %v", found, err)
+	}
+	if _, err := IngestFileAppend(st, priorLog, nil); err != nil {
+		t.Fatal(err)
+	}
+	events, err := st.EventsBySource(models.SourceCowrie)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("unchanged previous log was not importable after replace: %d events, %v", len(events), err)
 	}
 }

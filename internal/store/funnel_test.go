@@ -155,7 +155,7 @@ func TestPayloadFunnelCountsEachStage(t *testing.T) {
 	}
 	// s4 is an upload event with no capture job: the event count and the
 	// untracked (pending) classification are telemetry, separate from stages.
-	want := FunnelCounts{Connected: 4, LoggedIn: 2, RanCommands: 2, DownloadAttempt: 2, Captured: 2, NewPayloads: 1, SharedBazaar: 1, SharedURLhaus: 2, SharedThreatFox: 1,
+	want := FunnelCounts{Connected: 4, LoggedIn: 2, RanCommands: 2, DownloadAttempt: 2, TransferSignals: 2, Captured: 2, NewPayloads: 1, SharedBazaar: 1, SharedURLhaus: 2, SharedThreatFox: 1,
 		UploadEvents: 1, UploadPending: 1, TTYRecordings: 1}
 	if got != want {
 		t.Fatalf("funnel = %+v, want %+v", got, want)
@@ -285,7 +285,7 @@ func TestTransferTelemetryCountsDirectionsAndOutcomes(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := FunnelCounts{
-		AuthFailed: 2, Tunnel: 1, DownloadAttempt: 10,
+		AuthFailed: 2, Tunnel: 1, DownloadAttempt: 10, TransferSignals: 10,
 		UploadEvents: 7, DownloadEvents: 4,
 		UploadArchived: 3, UploadPending: 2, UploadRejected: 2,
 		DownloadArchived: 1, DownloadPending: 2, DownloadRejected: 1,
@@ -356,7 +356,7 @@ VALUES(?,?,?,'abcd','cowrie_tty',?)`, fmt.Sprintf("cowrie-tty:%d", i), captureTi
 		t.Fatal(err)
 	}
 	want := FunnelCounts{
-		DownloadAttempt: 2, DownloadEvents: 4, FailedDownloads: 2, DownloadPending: 4,
+		DownloadAttempt: 5, TransferSignals: 2, DownloadEvents: 4, FailedDownloads: 2, DownloadPending: 4,
 		RedirectEvents: 2, StdinEvents: 1, UnknownFileEvents: int64(len(unknown)), TTYRecordings: 2,
 	}
 	if got != want {

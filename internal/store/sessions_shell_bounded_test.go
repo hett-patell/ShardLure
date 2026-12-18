@@ -42,10 +42,10 @@ func seedShellWindow(t *testing.T, st *Store, since time.Time) {
 		// The session's newest event is not a command: ordering must use it.
 		native(at.Add(time.Duration(90-i)*time.Second), id, "session_closed", "")
 	}
-	// A download carries its URL in command: it counts as a command-bearing event.
+	// A download carries its URL in command, but does not make a shell session.
 	native(since.Add(time.Hour), "dl", "file_download", "http://198.51.100.1/x")
 	// An empty command text is not a command: the candidate predicate and the
-	// aggregate's COALESCE(command,'')<>'' must agree on it.
+	// aggregate must agree on it.
 	native(since.Add(90*time.Minute), "emptycmd", "command", "")
 	// Legacy command session inside the window, written with a far-west offset.
 	legacy(since.Add(30*time.Minute).In(time.FixedZone("w", -14*3600)).Format(time.RFC3339Nano), "legacyshell", "command", "id")
@@ -104,7 +104,7 @@ func TestRecentShellSessionsMatchesWholeWindowGrouping(t *testing.T) {
 	for _, s := range want {
 		ids[s.ID] = true
 	}
-	if len(want) != 42 || !ids["legacyshell"] || !ids["dl"] || ids["oldshell"] || ids["stale"] || ids["emptycmd"] {
+	if len(want) != 41 || !ids["legacyshell"] || ids["dl"] || ids["oldshell"] || ids["stale"] || ids["emptycmd"] {
 		t.Fatalf("fixture population wrong (%d): %v", len(want), ids)
 	}
 }

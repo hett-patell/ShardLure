@@ -188,6 +188,7 @@ func cmdShareBazaar(st *store.Store, cfg config.Config, keys *settings.Keystore,
 	}
 
 	opts := bazaar.Options{
+		EvidenceDir:   cfg.CaptureEvidenceDir(),
 		APIKey:        apiKey,
 		Endpoint:      ep,
 		ExtraTags:     set.Tags,
@@ -263,7 +264,11 @@ func collectShareCandidates(st *store.Store, singleSHA string, since time.Durati
 		if err != nil {
 			return nil, fmt.Errorf("no artifact with sha256=%s: %w", singleSHA, err)
 		}
-		return []bazaar.Candidate{artifactToCandidate(*row)}, nil
+		resolved, unconfirmed, err := st.CorroborateShareArtifact(context.Background(), *row, bazaar.MinSampleBytes)
+		if err != nil {
+			return nil, err
+		}
+		return []bazaar.Candidate{artifactToCandidate(resolved, unconfirmed)}, nil
 	}
 	cutoff := time.Now().Add(-since).UTC()
 	// Selection narrowing comes FROM the bazaar gate, so this query can't be
@@ -291,26 +296,30 @@ func collectShareCandidates(st *store.Store, singleSHA string, since time.Durati
 		if err != nil || best == nil {
 			best = &r
 		}
-		out = append(out, artifactToCandidate(*best))
+		resolved, unconfirmed, err := st.CorroborateShareArtifact(context.Background(), *best, bazaar.MinSampleBytes)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, artifactToCandidate(resolved, unconfirmed))
 	}
 	return out, nil
 }
 
-func artifactToCandidate(a store.Artifact) bazaar.Candidate {
+func artifactToCandidate(a store.Artifact, unconfirmed bool) bazaar.Candidate {
 	// ObservedAt drives MB's 10-day freshness check: use the event ts (when
 	// the attacker actually dropped the sample), falling back to CreatedAt
 	// only when ts is unknown. CreatedAt is capture-registration time, which
 	// for a re-imported archive is "now" and would wrongly look fresh.
 	observed := a.LastSuccessfulFetchAt
 	return bazaar.Candidate{
-		SHA256:     a.SHA256,
-		LocalPath:  a.LocalPath,
-		SizeBytes:  a.SizeBytes,
-		URL:        a.URL,
-		CreatedAt:  a.CreatedAt,
-		Origin:     a.Origin,
-		ObservedAt: observed,
-		Depth:      a.Depth,
+		SHA256:              a.SHA256,
+		UnconfirmedTransfer: unconfirmed,
+		LocalPath:           a.LocalPath,
+		SizeBytes:           a.SizeBytes,
+		CreatedAt:           a.CreatedAt,
+		Origin:              a.Origin,
+		ObservedAt:          observed,
+		Depth:               a.Depth,
 	}
 }
 

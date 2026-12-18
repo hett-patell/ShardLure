@@ -95,8 +95,11 @@ func TestIntelActorUsersAreCached(t *testing.T) {
 		t.Fatalf("a failed refresh replaced the last-good list: hits %d", hits)
 	}
 
-	before := count()
 	s.bg.stop()
+	// The preceding stale read can legally have admitted a retry. Drain it
+	// after closing admission, then measure only work admitted after stop.
+	s.bg.wait()
+	before := count()
 	s.actorUsers.expire(actorUsersTTL)
 	topUser()
 	s.bg.wait()

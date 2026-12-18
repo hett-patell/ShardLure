@@ -68,9 +68,7 @@ PATCHES = (
     # to upstream's parse timeout and per-session CPU accounting.
     "shell-parse-bounds.py",
     # The live daemon uses a separate account with read access via this group.
-    # scripts/install.sh fetches this one file standalone, so it must stay in
-    # PATCHES and apply on the pin (test_release_contracts and
-    # check-cowrie-patches.sh's install_sh_patches enforce both).
+    # Both installers use this ordered manifest for fresh Cowrie checkouts.
     "sftp-capture-permissions.py",
     # Accepted SSH modes and upload outcomes; SCP/SFTP anchors do not overlap
     # the sink-target, shared-filesystem, or capture-permissions edits.

@@ -37,7 +37,8 @@ func captureURL(t *testing.T, s *Server, dir, url string, depth int, body []byte
 			t.Fatalf("queue harvested %s: %d %v", url, n, err)
 		}
 	}
-	path, sha := writeFixture(t, dir, shaName(body), body)
+	s.evidenceDir = dir
+	path, sha := writeBazaarFixture(t, dir, "quarantine", body)
 	if err := s.st.ClaimArtifactCapture(url, now, now.Add(time.Minute), 0); err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +59,7 @@ func benignELF(pad string) []byte {
 
 // I2: a harvested benign ELF is not MalwareBazaar-eligible (provenance no
 // longer accepts at depth > 0), a harvested family-identified ELF still is,
-// and a benign ELF the attacker fetched directly keeps its provenance accept.
+// and direct-fetch provenance does not make a benign ELF eligible.
 // The panel shows Vet's reason.
 func TestHarvestedSamplesAtTheBazaarGate(t *testing.T) {
 	s := newIntelTestServer(t, nil)
@@ -78,14 +79,14 @@ func TestHarvestedSamplesAtTheBazaarGate(t *testing.T) {
 	if c := got[harvestedFamily]; !c.Eligible {
 		t.Errorf("harvested XMRig ELF must stay eligible on its family: reason=%q", c.Reason)
 	}
-	if c := got[typedBenign]; !c.Eligible {
-		t.Errorf("an ELF the attacker fetched keeps the provenance accept: reason=%q", c.Reason)
+	if c := got[typedBenign]; c.Eligible || c.Reason != bazaar.ReasonUnconfirmedMalware {
+		t.Errorf("direct fetch alone must not establish malware: reason=%q", c.Reason)
 	}
-	if out.Stats.Pending != 2 {
-		t.Errorf("pending=%d want 2", out.Stats.Pending)
+	if out.Stats.Pending != 1 {
+		t.Errorf("pending=%d want 1", out.Stats.Pending)
 	}
 	// The upload builder judges the same depth.
-	cand, err := s.bazaarShareCandidate(harvestedBenign)
+	cand, err := s.bazaarShareCandidate(context.Background(), harvestedBenign)
 	if err != nil || cand.Depth != 1 {
 		t.Fatalf("upload candidate: %+v %v", cand, err)
 	}

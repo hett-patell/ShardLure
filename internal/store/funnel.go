@@ -22,8 +22,11 @@ import (
 // have no shared denominator.
 type FunnelCounts struct {
 	Connected, AuthFailed, LoggedIn, RanCommands, Tunnel, DownloadAttempt int64
-	Captured, NewPayloads                                                 int64
-	SharedBazaar, SharedURLhaus, SharedThreatFox                          int64
+	// TransferSignals excludes local and unclassified file events. Keep
+	// DownloadAttempt on its historic definition for dashboard integrations.
+	TransferSignals                              int64
+	Captured, NewPayloads                        int64
+	SharedBazaar, SharedURLhaus, SharedThreatFox int64
 
 	// UploadEvents/DownloadEvents count Cowrie network file events (not
 	// sessions). FailedDownloads is the subset explicitly reported as failed
@@ -73,12 +76,12 @@ const fileActivityKindSQL = `CASE
   ELSE 'unknown'
 END`
 
-// A transfer signal is a classified file transfer in either direction
-// (including failed attempts), or a command naming a remote address.
-// Command text isn't proof a transfer ran. The match approximates
-// capture.ExtractURLs in SQL, but is deliberately broader (it includes FTP
-// and TFTP even though capture cannot fetch them).
-const funnelDownloadPredicate = `kind='transfer' OR (kind='command' AND (instr(command,'http://')>0 OR instr(command,'https://')>0 OR instr(command,'ftp://')>0 OR instr(command,'tftp ')>0 OR instr(command,'tftp'||char(9))>0 OR instr(lower(command),'/dev/tcp/')>0))`
+// A command reference is not proof a transfer ran. Match the historical
+// command predicate, including FTP and TFTP, without changing the old metric.
+const funnelCommandReference = `kind='command' AND (instr(command,'http://')>0 OR instr(command,'https://')>0 OR instr(command,'ftp://')>0 OR instr(command,'tftp ')>0 OR instr(command,'tftp'||char(9))>0 OR instr(lower(command),'/dev/tcp/')>0)`
+
+const funnelLegacyDownloadPredicate = `kind IN ('file_download','file_upload') OR (` + funnelCommandReference + `)`
+const funnelTransferPredicate = `activity IN ('upload','download','download_failed') OR (` + funnelCommandReference + `)`
 
 // funnelAuthKinds are the failed-authentication event kinds Cowrie records
 // before (or instead of) an accepted login. AuthFailed counts sessions with at
@@ -155,12 +158,11 @@ func (s *Store) PayloadFunnel(ctx context.Context, since time.Time, pol SharePol
 	args = append(args, sessionArgs...)
 	args = append(args, captureTime(since))
 	query := `WITH files AS MATERIALIZED (
-  SELECT e.id,e.session_id,` + fileActivityKindSQL + ` AS activity FROM (` + files + `) e
+  SELECT e.id,e.session_id,e.kind,` + fileActivityKindSQL + ` AS activity FROM (` + files + `) e
 ), sessions AS (
-  SELECT session_id,kind,command FROM (` + window + `)
+  SELECT session_id,kind,command,NULL AS activity FROM (` + window + `)
   UNION ALL
-  SELECT session_id,'transfer',NULL FROM files
-  WHERE session_id<>'' AND activity IN ('upload','download','download_failed')
+  SELECT session_id,kind,NULL,activity FROM files WHERE session_id<>''
 ), stages AS (
   SELECT
     COUNT(DISTINCT CASE WHEN kind='connect' THEN session_id END),
@@ -168,7 +170,8 @@ func (s *Store) PayloadFunnel(ctx context.Context, since time.Time, pol SharePol
     COUNT(DISTINCT CASE WHEN kind='accepted' THEN session_id END),
     COUNT(DISTINCT CASE WHEN kind='command' THEN session_id END),
     COUNT(DISTINCT CASE WHEN kind='tunnel' THEN session_id END),
-    COUNT(DISTINCT CASE WHEN ` + funnelDownloadPredicate + ` THEN session_id END)
+    COUNT(DISTINCT CASE WHEN ` + funnelLegacyDownloadPredicate + ` THEN session_id END),
+    COUNT(DISTINCT CASE WHEN ` + funnelTransferPredicate + ` THEN session_id END)
   FROM sessions
 ), telemetry AS (
   SELECT
@@ -193,7 +196,7 @@ SELECT stages.*,telemetry.*,
    WHERE created_at>=? AND origin='cowrie_tty' AND status='fetched')
 FROM stages CROSS JOIN telemetry`
 	if err := tx.QueryRowContext(ctx, query, args...).Scan(
-		&out.Connected, &out.AuthFailed, &out.LoggedIn, &out.RanCommands, &out.Tunnel, &out.DownloadAttempt,
+		&out.Connected, &out.AuthFailed, &out.LoggedIn, &out.RanCommands, &out.Tunnel, &out.DownloadAttempt, &out.TransferSignals,
 		&out.UploadEvents, &out.DownloadEvents, &out.FailedDownloads,
 		&out.RedirectEvents, &out.StdinEvents, &out.UnknownFileEvents,
 		&out.UploadArchived, &out.UploadPending, &out.UploadRejected,

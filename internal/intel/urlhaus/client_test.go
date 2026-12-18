@@ -11,7 +11,7 @@ import (
 )
 
 func TestSubmitRejectsMalformedSuccessResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("provider-secret-not-json"))
 	}))
 	defer srv.Close()
@@ -29,7 +29,7 @@ func TestSubmitRejectsMalformedSuccessResponse(t *testing.T) {
 }
 
 func TestSubmitAcceptsPlaintextOKResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 		_, _ = w.Write([]byte("ok"))
 	}))
@@ -42,7 +42,7 @@ func TestSubmitAcceptsPlaintextOKResponse(t *testing.T) {
 }
 
 func TestSubmitAcceptsPlaintextAlreadyQueuedResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 		_, _ = w.Write([]byte("already_queued: https://example.test/a"))
 	}))
@@ -55,7 +55,7 @@ func TestSubmitAcceptsPlaintextAlreadyQueuedResponse(t *testing.T) {
 }
 
 func TestSubmitRejectsMismatchedPlaintextAlreadyQueuedResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("already_queued: https://other.test/a"))
 	}))
 	defer srv.Close()
@@ -67,7 +67,7 @@ func TestSubmitRejectsMismatchedPlaintextAlreadyQueuedResponse(t *testing.T) {
 }
 
 func TestSubmitRejectsPlaintextNoData(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=UTF-8")
 		_, _ = w.Write([]byte("no_data"))
 	}))
@@ -83,7 +83,7 @@ func TestSubmitRejectsPlaintextNoData(t *testing.T) {
 }
 
 func TestSubmitRejectsNonOKStatusWithoutProviderText(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("{\"query_status\":\"future_provider_status\",\"message\":\"token-secret\"}"))
 	}))
 	defer srv.Close()
@@ -101,7 +101,7 @@ func TestSubmitRejectsNonOKStatusWithoutProviderText(t *testing.T) {
 }
 
 func TestSubmitDoesNotAcceptBatchWithRejectedEntries(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("{\"query_status\":\"ok\",\"rejected\":[{\"url\":\"https://example.test/a\",\"reason\":\"provider-secret\"}]}"))
 	}))
 	defer srv.Close()
@@ -159,7 +159,7 @@ func TestSubmitResponseSizeBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := valid + strings.Repeat(" ", tc.size-len(valid))
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte(body))
 			}))
 			defer srv.Close()

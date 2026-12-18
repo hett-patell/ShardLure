@@ -16,11 +16,7 @@ import (
 //   - no samples older than 10 days
 //   - no file infectors
 //
-// The design intent (operator's steer): attackers constantly ship NOVEL
-// scripts and binaries, so a known-family signature list alone would miss the
-// most valuable captures. Vet therefore confirms maliciousness from FAMILY /
-// BEHAVIOUR and PROVENANCE. Executable structure remains useful classification
-// metadata, but is not proof of malware by itself.
+// Executable structure and delivery provenance are not proof of malware.
 
 const (
 	// MinSampleBytes floors sample size. Below this it's control-plane noise
@@ -45,10 +41,7 @@ var malwareTags = map[string]bool{
 	"scanner": true, "proxyware": true, "ransomware": true, "rootkit": true,
 }
 
-// fetchedOrigins are provenances that mean "the attacker pulled this into the
-// honeypot during a session" (curl|sh, wget, sftp/scp upload). A
-// script/binary-shaped file arriving this way is confirmed-malicious by
-// provenance even when we recognise no family — this is the novel-threat path.
+// fetchedOrigins selects archives that can have confirmed transfer evidence.
 var fetchedOrigins = map[string]bool{
 	"quarantine_fetch":     true,
 	"cowrie_download":      true,
@@ -87,17 +80,12 @@ var benignKinds = map[string]bool{
 	"SSH key": true,
 }
 
-// ReasonHarvestedNoSignal is Vet's refusal of a harvested (depth > 0) sample
-// that only provenance would have accepted.
-const ReasonHarvestedNoSignal = "harvested second-stage sample without a family or behaviour signal"
-
-// ReasonIncompleteSample is Vet's refusal of a capture that provably ends
-// before the structure its own ELF headers declare (see Classification.Truncated).
-// A fragment is not a new sample: MalwareBazaar keys on sha256, so each cut of
-// the same miner is accepted as a distinct "inserted" entry, and a partial
-// upload shadows the complete one. No family/behaviour/provenance signal may
-// override this — the bytes are missing, whatever we think they are.
-const ReasonIncompleteSample = "incomplete sample: file ends before its declared ELF structure"
+const (
+	ReasonHarvestedNoSignal   = "harvested second-stage sample without a family or behaviour signal"
+	ReasonIncompleteSample    = "incomplete sample: file ends before its declared ELF structure"
+	ReasonUnconfirmedTransfer = "transfer completion unconfirmed; retain locally until independently downloaded"
+	ReasonUnconfirmedMalware  = "unconfirmed: no family or behaviour malware signal"
+)
 
 // VetOptions holds optional policy overrides for Vet.
 type VetOptions struct {
@@ -129,6 +117,12 @@ func Vet(c Candidate, cls Classification, now time.Time, opts ...VetOptions) (bo
 	if cls.Truncated {
 		return false, ReasonIncompleteSample
 	}
+	if cls.HeaderMalformed {
+		return false, "malformed file structure; completeness could not be verified"
+	}
+	if c.UnconfirmedTransfer {
+		return false, ReasonUnconfirmedTransfer
+	}
 	if benignKinds[cls.FileKind] {
 		return false, "benign content (" + cls.FileKind + ")"
 	}
@@ -140,33 +134,34 @@ func Vet(c Candidate, cls Classification, now time.Time, opts ...VetOptions) (bo
 		return false, fmt.Sprintf("stale: older than %d-day freshness policy", freshDays)
 	}
 
-	// --- confirmed-malware signals (accept if ANY) --------------------
-	// 1. Family / behaviour: Classify recognised a known family or malware
-	//    behaviour class.
-	if cls.Family != "" {
-		return true, ""
+	if c.ObservedAt.After(now.Add(time.Hour)) {
+		return false, "capture time is in the future (clock skew?)"
 	}
-	for _, t := range cls.Tags {
-		if malwareTags[t] {
-			return true, ""
-		}
-	}
-	// 2. Behavioural (novel-threat path): a non-benign file the attacker
-	//    FETCHED/UPLOADED during a session. Covers brand-new obfuscated
-	//    droppers with no recognisable family — malicious by provenance.
-	//    Only for depth 0: a harvested second stage (a URL ShardLure found
-	//    written in a captured script, which may be a fallback to a
-	//    legitimate tool, a comment or an echo) was not fetched by the
-	//    attacker, so provenance proves nothing about it. It needs a
-	//    family or behaviour signal (checked above) or it stays out.
-	if fetchedOrigins[c.Origin] && cls.FileKind != "" && cls.FileKind != "unknown" {
-		if c.Depth != 0 {
-			return false, ReasonHarvestedNoSignal
+	if cls.HasMalwareSignal() {
+		if !fetchedOrigins[c.Origin] {
+			return false, "unsupported evidence origin"
 		}
 		return true, ""
 	}
+	if c.Depth > 0 && fetchedOrigins[c.Origin] && cls.FileKind != "" && cls.FileKind != "unknown" {
+		return false, ReasonHarvestedNoSignal
+	}
+	return false, ReasonUnconfirmedMalware
+}
 
-	// Everything else: we can't confirm it's malware. Skip rather than risk
-	// shipping a benign/suspicious file.
-	return false, "unconfirmed: no family, behaviour, or provenance malware signal"
+// HasMalwareSignal distinguishes positive classifier evidence from a known
+// format alone; factors such as file provenance still belong to the caller.
+func (cls Classification) HasMalwareSignal() bool {
+	if cls.Truncated || cls.HeaderMalformed || benignKinds[cls.FileKind] {
+		return false
+	}
+	if cls.Family != "" {
+		return true
+	}
+	for _, tag := range cls.Tags {
+		if malwareTags[tag] {
+			return true
+		}
+	}
+	return false
 }

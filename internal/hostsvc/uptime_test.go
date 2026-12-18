@@ -84,3 +84,15 @@ func TestUptimeRejectsNegative(t *testing.T) {
 		t.Fatalf("fixture wrong: expected negative, got %v", d)
 	}
 }
+
+func TestInactiveUnitDoesNotReportOldActiveTimestamp(t *testing.T) {
+	fixture := "ActiveEnterTimestamp=Wed 2026-07-22 05:48:43 UTC\nActiveState="
+	for _, state := range []string{"inactive", "failed", "activating", "deactivating", ""} {
+		if got, ok := parseUnitStartedAt(fixture + state + "\n"); ok || !got.IsZero() {
+			t.Errorf("%q unit should have no uptime: %s", state, got)
+		}
+	}
+	if _, ok := parseUnitStartedAt(fixture + "active\n"); !ok {
+		t.Error("active unit lost its timestamp")
+	}
+}

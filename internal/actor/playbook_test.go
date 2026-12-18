@@ -122,7 +122,7 @@ func TestClassifyIntentTruthTable(t *testing.T) {
 		{name: "payload probe and deploy command", hasPayload: true, hasProbe: true, deploy: true, want: "deploy"},
 		{name: "tunnel", hasTunnel: true, want: "proxy"},
 		{name: "tunnel and deploy command", hasTunnel: true, deploy: true, want: "mixed"},
-		{name: "tunnel and probe", hasTunnel: true, hasProbe: true, want: "probe"},
+		{name: "tunnel and probe", hasTunnel: true, hasProbe: true, want: "proxy"},
 		{name: "tunnel probe and deploy command", hasTunnel: true, hasProbe: true, deploy: true, want: "mixed"},
 		{name: "tunnel and payload", hasTunnel: true, hasPayload: true, want: "mixed"},
 		{name: "tunnel payload and deploy command", hasTunnel: true, hasPayload: true, deploy: true, want: "mixed"},

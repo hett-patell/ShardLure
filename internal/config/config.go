@@ -49,6 +49,21 @@ type Config struct {
 		Unit string `yaml:"unit"`
 	} `yaml:"cowrie"`
 
+	// A single opt-in defensive tripwire. Labels are local display text;
+	// the provider token ID and separate receipt secret never enter YAML.
+	Canary struct {
+		Enabled bool   `yaml:"enabled"`
+		Kind    string `yaml:"kind"` // omitted is the original HTTP token
+		Sensor  string `yaml:"sensor"`
+		Decoy   string `yaml:"decoy"`
+	} `yaml:"canary"`
+
+	DecoyAI struct {
+		Enabled bool   `yaml:"enabled"`
+		Sensor  string `yaml:"sensor"`
+		Decoy   string `yaml:"decoy"`
+	} `yaml:"decoy_ai"`
+
 	Capture struct {
 		Enabled         bool   `yaml:"enabled"`
 		EvidenceDir     string `yaml:"evidence_dir"`

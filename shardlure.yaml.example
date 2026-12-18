@@ -31,6 +31,18 @@ cowrie:
   # Set to "" to disable that readout; ShardLure never controls this unit.
   unit: cowrie
 
+# Optional defensive HTTP Canarytokens pilot. The dashboard must have its
+# own token configured. See docs/canarytokens.md before starting the receiver.
+# canary:
+#   enabled: true
+#   kind: http # http, dns, mcp or credit_card (private test decoy only)
+#   sensor: SSH Lab
+#   decoy: Operations Runbook
+# decoy_ai:
+#   enabled: true
+#   sensor: SSH Lab
+#   decoy: Inference Sandbox
+
 # Days to keep events, enrichment cache entries, artifacts, and TTY transcripts.
 # Set to 0 to disable periodic purging (not recommended); the default is 90.
 retention_days: 90
@@ -59,8 +71,8 @@ capture:
 geoip:
   # Required for globe arcs / country stats (resolves attacker IPs).
   # These two flags control the ip-api.com HTTP tier only.
-  enabled: true
-  insecure_http: true
+  enabled: false  # explicit opt-in to external GeoIP
+  insecure_http: false  # do not allow plaintext lookups
   #
   # mmdb: path to a MaxMind GeoLite2/GeoIP2 City database. STRONGLY
   # recommended. It is tier 1 — tried before any HTTP lookup — and it:

@@ -17,6 +17,7 @@ import (
 // ledger would keep a removal that can never mean anything.
 func TestCampaignRemoveActorRequiresMembership(t *testing.T) {
 	s, st := hasshTestServer(t)
+	setOperatorTestToken(t, s)
 	mux := http.NewServeMux()
 	s.registerCampaignRoutes(mux)
 	const k, p, x = "c-00000000000a", "c-00000000000b", "c-00000000000c"
@@ -83,6 +84,7 @@ func TestCampaignRemoveActorRequiresMembership(t *testing.T) {
 // not hold it.
 func TestCampaignRemoveActorIgnoresAutomaticAliases(t *testing.T) {
 	s, st := hasshTestServer(t)
+	setOperatorTestToken(t, s)
 	mux := http.NewServeMux()
 	s.registerCampaignRoutes(mux)
 	const a, b = "c-00000000000d", "c-00000000000e" // a is bridge-aliased into b, no merge edit

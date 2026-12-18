@@ -176,7 +176,7 @@ func (c *Client) Submit(ctx context.Context, apiKey string, s Submission) (resul
 	req.Header.Set("Accept", "application/json")
 
 	observability.StartHTTP(ctx)
-	resp, err := c.hc.Do(req)
+	resp, err := intelutil.DoProviderRequest(c.hc, req)
 	observability.HTTPResult(ctx, resp, err)
 	if err != nil {
 		return nil, intelutil.SafeRequestError("threatfox", "post", err)

@@ -27,7 +27,7 @@
 <!-- Typography is self-hosted (internal/web/fonts, see its README): no egress,
      no third-party host in the CSP, identical rendering on an air-gapped box. -->
 <link rel="stylesheet" href="/fonts/fonts.css?v=3">
-<link rel="stylesheet" href="/themes.css?v=43" />
+<link rel="stylesheet" href="/themes.css?v=44" />
 <style>
   /* Pre-theme fallback: Obsidian's values, so the page stays legible if
      themes.css ever fails to load. themes.css's [data-theme] blocks win. */
@@ -272,7 +272,7 @@
     .topbar .tools { margin-left: auto; }
     .watch {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-areas: "stage" "feed" "spark" "sources" "threat" "ports" "health";
+      grid-template-areas: "stage" "feed" "spark" "sources" "health" "threat" "ports";
       gap: 12px;
       padding: 12px 12px 40px;
     }
@@ -383,9 +383,13 @@
 
   <section class="panel session-ports" aria-labelledby="ports-title">
     <div class="panel-head"><h2 id="ports-title">Sessions per port</h2><span class="meta" id="ports-window">Last 24h</span></div>
-    <dl id="port-list"></dl>
-    <p class="sensor-footer" id="ports-note">Loading sessions…</p>
+    <div class="ports-scroll telemetry-scroll" role="region" aria-label="Listener session counts" tabindex="0"><dl id="port-list"></dl></div>
+    <p class="sensor-footer telemetry-state" id="ports-note" role="status" aria-atomic="true" data-state="loading">Loading session counts…</p>
+    <p class="sensor-footer port-summary" id="ports-summary" hidden></p>
+    <time id="ports-as-of" class="telemetry-sample" hidden></time>
   </section>
+  <!-- archive-signals -->
+  <!-- operator-receipts -->
 </main>
 <!-- geoip-attribution -->
 
@@ -450,58 +454,8 @@ try {
   }
 } catch (e) {}
 
-// Forward the dashboard auth token (?token=… in the page URL) on every /api/
-// fetch when SHARDLURE_DASH_TOKEN is set server-side. Without this the globe
-// loads but /api/dashboard and /api/capture 401. No token => no-op.
-const DASH_TOKEN = (function () {
-  try {
-    var t = new URLSearchParams(location.search).get('token');
-    if (t) { sessionStorage.setItem('shardlure_token', t); return t; }
-    return sessionStorage.getItem('shardlure_token') || '';
-  } catch (_) { return ''; }
-})();
-(function () {
-  if (!DASH_TOKEN) return;
-  var _fetch = window.fetch.bind(window);
-  window.fetch = function (input, init) {
-    try {
-      var url = (typeof input === 'string') ? input : (input && input.url) || '';
-      if (url.indexOf('/api/') === 0) {
-        init = init || {};
-        var h = new Headers(init.headers || {});
-        if (!h.has('Authorization')) h.set('Authorization', 'Bearer ' + DASH_TOKEN);
-        init.headers = h;
-      }
-    } catch (_) {}
-    return _fetch(input, init);
-  };
-})();
-// Inserts ?token=… into a same-origin URL, before any #fragment, without
-// duplicating an existing token param.
-function withToken(url) {
-  if (!DASH_TOKEN) return url;
-  var hash = '', u = String(url);
-  var hi = u.indexOf('#');
-  if (hi >= 0) { hash = u.slice(hi); u = u.slice(0, hi); }
-  if (/[?&]token=/.test(u)) return u + hash;
-  return u + (u.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(DASH_TOKEN) + hash;
-}
-// Rewrite internal page links (the header "/" and "/intel" nav) so a fresh
-// navigation carries the token — otherwise clicking "Intel" lands on an
-// unauthenticated page. Runs on DOM ready and re-applies if links are added.
-function patchNavLinks() {
-  if (!DASH_TOKEN) return;
-  document.querySelectorAll('a[href^="/"]').forEach(function (a) {
-    var href = a.getAttribute('href');
-    // Only same-origin page routes (skip /api downloads — those use fetch/their
-    // own withToken, and skip anything already carrying a token).
-    if (!href || href.indexOf('/api/') === 0 || /[?&]token=/.test(href)) return;
-    a.setAttribute('href', withToken(href));
-  });
-}
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', patchNavLinks);
-} else { patchNavLinks(); }
+// Remove any old bearer value left by dashboard versions before cookie sign-in.
+try { sessionStorage.removeItem('shardlure_token'); } catch (_) {}
 
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = function(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return ESC_MAP[c]; }); };

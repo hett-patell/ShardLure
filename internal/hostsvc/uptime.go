@@ -10,7 +10,10 @@ import (
 	"time"
 )
 
-// StartedAt returns when the given systemd unit entered the active state.
+// WaitDelay also bounds inherited stdout after systemctl is killed.
+const systemctlWaitDelay = 250 * time.Millisecond
+
+// StartedAt returns when a currently active systemd unit entered that state.
 //
 // Returns ok=false (no error) when the unit is inactive, unknown, or when the
 // host has no systemd at all — callers treat that as "unknown", not a failure,
@@ -26,12 +29,32 @@ func StartedAt(ctx context.Context, unit string) (t time.Time, ok bool) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 
-	out, err := exec.CommandContext(ctx,
-		"systemctl", "show", unit, "-p", "ActiveEnterTimestamp", "--value").Output()
+	cmd := exec.CommandContext(ctx, "systemctl", "show",
+		"--property=ActiveState", "--property=ActiveEnterTimestamp", "--", unit)
+	cmd.WaitDelay = systemctlWaitDelay
+	cmd.Env = append(cmd.Environ(), "TZ=UTC")
+	out, err := cmd.Output()
 	if err != nil {
 		return time.Time{}, false
 	}
-	return parseActiveEnter(string(out))
+	return parseUnitStartedAt(string(out))
+}
+
+func parseUnitStartedAt(output string) (time.Time, bool) {
+	var state, timestamp string
+	for line := range strings.Lines(output) {
+		k, v, _ := strings.Cut(strings.TrimSpace(line), "=")
+		switch k {
+		case "ActiveState":
+			state = v
+		case "ActiveEnterTimestamp":
+			timestamp = v
+		}
+	}
+	if state != "active" {
+		return time.Time{}, false
+	}
+	return parseActiveEnter(timestamp)
 }
 
 // parseActiveEnter parses systemd's ActiveEnterTimestamp value, e.g.

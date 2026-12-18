@@ -232,16 +232,17 @@ func (s *Server) handleIntelSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionDetailResponse struct {
-	ID         string             `json:"id"`
-	IP         string             `json:"ip"`
-	User       string             `json:"user,omitempty"`
-	Arch       string             `json:"arch,omitempty"`
-	DurMillis  int64              `json:"durMs,omitempty"`
-	DurExact   bool               `json:"durExact,omitempty"`
-	Start      string             `json:"start"`
-	End        string             `json:"end"`
-	Lines      []sessionEventRow  `json:"lines"`
-	Transcript *sessionTranscript `json:"transcript,omitempty"`
+	ID                      string             `json:"id"`
+	IP                      string             `json:"ip"`
+	User                    string             `json:"user,omitempty"`
+	Arch                    string             `json:"arch,omitempty"`
+	DurMillis               int64              `json:"durMs,omitempty"`
+	DurExact                bool               `json:"durExact,omitempty"`
+	Start                   string             `json:"start"`
+	End                     string             `json:"end"`
+	Lines                   []sessionEventRow  `json:"lines"`
+	Transcript              *sessionTranscript `json:"transcript,omitempty"`
+	FileActivityUnavailable bool               `json:"fileActivityUnavailable,omitempty"`
 }
 
 // sessionTranscript is the decoded cowrie ttylog for the session, if
@@ -327,11 +328,8 @@ func (s *Server) handleIntelSession(w http.ResponseWriter, r *http.Request) {
 			resp.DurMillis = d
 		}
 	}
-	files, err := s.st.FileObservations(r.Context(), events)
-	if err != nil {
-		httpError(w, "session file observations", err, http.StatusInternalServerError)
-		return
-	}
+	files, unavailable := s.fileObservationsForView(r.Context(), events)
+	resp.FileActivityUnavailable = unavailable
 	t0 := events[0].TS
 	for _, e := range events {
 		row := sessionEventRow{
@@ -1379,7 +1377,7 @@ func (s *Server) handleBazaarUpload(w http.ResponseWriter, r *http.Request) {
 	// Same builder the panel's eligibility uses (bazaar_gate.go), so the row
 	// the panel judged is the row submitted here. Share below still re-runs
 	// Vet: the panel is advisory, this is the gate.
-	cand, err := s.bazaarShareCandidate(sha)
+	cand, err := s.bazaarShareCandidate(r.Context(), sha)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]string{"status": "error", "error": "artifact not found"})
@@ -1389,6 +1387,7 @@ func (s *Server) handleBazaarUpload(w http.ResponseWriter, r *http.Request) {
 	var result *bazaar.Result
 	var skipReason string
 	opts := bazaar.Options{
+		EvidenceDir:   s.evidenceDir,
 		APIKey:        bzKey,
 		Endpoint:      s.bazaarEndpointLive(),
 		ExtraTags:     s.bazaarTagsLive(),
@@ -1920,11 +1919,7 @@ func (s *Server) handleIntelTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	files, err := s.st.FileObservations(r.Context(), events)
-	if err != nil {
-		httpError(w, "timeline file observations", err, http.StatusInternalServerError)
-		return
-	}
+	files, unavailable := s.fileObservationsForView(r.Context(), events)
 
 	type timelineEvent struct {
 		TS              string `json:"ts"`
@@ -1957,12 +1952,31 @@ func (s *Server) handleIntelTimeline(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 	resp := struct {
-		GeneratedAt string          `json:"generatedAt"`
-		Events      []timelineEvent `json:"events"`
+		GeneratedAt             string          `json:"generatedAt"`
+		Events                  []timelineEvent `json:"events"`
+		FileActivityUnavailable bool            `json:"fileActivityUnavailable,omitempty"`
 	}{
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		Events:      rows,
+		GeneratedAt:             time.Now().UTC().Format(time.RFC3339),
+		Events:                  rows,
+		FileActivityUnavailable: unavailable,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// File labels are optional decorations; a read failure must not suppress the
+// session or timeline rows that were already read successfully.
+func (s *Server) fileObservationsForView(ctx context.Context, events []*models.Event) (map[int64]store.FileObservation, bool) {
+	read := s.st.FileObservations
+	if s.testFileObservations != nil {
+		read = s.testFileObservations
+	}
+	rows, err := read(ctx, events)
+	if err != nil {
+		if ctx.Err() == nil {
+			logOperationError("file activity annotations", err)
+		}
+		return nil, true
+	}
+	return rows, false
 }

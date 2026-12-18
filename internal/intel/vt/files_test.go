@@ -108,7 +108,7 @@ func TestParseFileReportRichFields(t *testing.T) {
 }
 
 func TestLookupNotFoundIsNotAnError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
@@ -135,7 +135,7 @@ func TestLookupErrorMapping(t *testing.T) {
 		{http.StatusTooManyRequests, ErrRateLimited},
 	}
 	for _, c := range cases {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(c.code)
 		}))
 		_, err := NewClient(srv.URL).Lookup(context.Background(), "k", goodSHA)
@@ -158,7 +158,7 @@ func TestLookupValidatesInputs(t *testing.T) {
 
 func TestLookupSendsAPIKeyHeaderAndHashPath(t *testing.T) {
 	var gotKey, gotPath string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotKey = r.Header.Get("x-apikey")
 		gotPath = r.URL.Path
 		_, _ = w.Write([]byte(`{"data":{"attributes":{"last_analysis_stats":{"malicious":5}}}}`))
@@ -224,7 +224,7 @@ func (k mapKeys) Get(key string) string { return k[key] }
 
 func TestResolverCachesAndAvoidsSecondCall(t *testing.T) {
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		_, _ = w.Write([]byte(`{"data":{"attributes":{"last_analysis_stats":{"malicious":9,"undetected":50}}}}`))
 	}))
@@ -264,7 +264,7 @@ func TestResolverFallsBackToStaleOnError(t *testing.T) {
 	raw, _ := json.Marshal(stale)
 	_ = cache.PutPayloadIntel(goodSHA, Source, string(raw))
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	defer srv.Close()
@@ -281,7 +281,7 @@ func TestResolverFallsBackToStaleOnError(t *testing.T) {
 
 func TestResolverRateLimitNotCached(t *testing.T) {
 	cache := newMemCache()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	defer srv.Close()
@@ -309,7 +309,7 @@ func TestResolverRequiresKey(t *testing.T) {
 func TestResolverCollapsesConcurrentLookups(t *testing.T) {
 	var mu sync.Mutex
 	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		calls++
 		mu.Unlock()
@@ -339,7 +339,7 @@ func TestResolverCollapsesConcurrentLookups(t *testing.T) {
 }
 
 func TestResolverCachedNeverHitsNetwork(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("Cached() must never make a request")
 	}))
 	defer srv.Close()
@@ -414,7 +414,7 @@ func TestResolverSelfHealsStaleCacheFormat(t *testing.T) {
 
 	// A live lookup rewrites it in the current layout.
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		calls++
 		_, _ = w.Write([]byte(`{"data":{"attributes":{"last_analysis_stats":{"malicious":9,"undetected":50},` +
 			`"popular_threat_classification":{"suggested_threat_label":"trojan.x/y"}}}}`))
@@ -456,7 +456,7 @@ func TestResolverServesCurrentVersionFromCache(t *testing.T) {
 	if err := cache.PutPayloadIntel(goodSHA, Source, string(raw)); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("current-version row must not trigger a fetch")
 	}))
 	defer srv.Close()
@@ -481,7 +481,7 @@ func TestResolverDoesNotFallBackToVersionMismatchedRow(t *testing.T) {
 	if err := cache.PutPayloadIntel(goodSHA, Source, legacy); err != nil {
 		t.Fatalf("seed: %v", err)
 	}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	defer srv.Close()

@@ -37,7 +37,7 @@ func TestCredentialWordlistsRequireConfiguredToken(t *testing.T) {
 		}
 	}
 	const token = "fixture-token"
-	mux := (&Server{st: st, keys: keys}).routes()
+	mux := (&Server{st: st, keys: keys, addr: "127.0.0.1:0"}).routes()
 	get := func(format, bearer string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, "/api/intel/wordlist?kind=combos&window=24h&format="+format, nil)
 		if bearer != "" {

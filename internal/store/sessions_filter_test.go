@@ -170,3 +170,34 @@ func TestSessionMinCommandsThreshold(t *testing.T) {
 		}
 	}
 }
+
+func TestTransferURLDoesNotMakeSessionReplayable(t *testing.T) {
+	st := newTestStore(t, "file-only-session.db")
+	now := time.Now().UTC()
+	if err := st.InsertEvent(&models.Event{TS: now, Source: models.SourceCowrie, Kind: models.KindFileDown,
+		SessionID: "transfer-only", SrcIP: "192.0.2.10", Command: "https://example.invalid/manual.pdf"}); err != nil {
+		t.Fatal(err)
+	}
+
+	since := now.Add(-time.Hour)
+	all, err := st.ListSessions(since, 10)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("list = %+v, %v; want one session", all, err)
+	}
+	if all[0].CmdCount != 0 {
+		t.Errorf("transfer-only command count = %d, want 0", all[0].CmdCount)
+	}
+	opts := SessionListOptions{MinCommands: 1}
+	page, total, err := st.ListSessionsWithTotal(since, 10, opts)
+	if err != nil || len(page) != 0 || total != 0 {
+		t.Errorf("replayable = %+v, %d, %v; want empty", page, total, err)
+	}
+	n, err := st.CountSessionsSince(since, opts)
+	if n != 0 || err != nil {
+		t.Errorf("replay count = %d, %v; want 0", n, err)
+	}
+	shells, err := st.RecentShellSessions(since, 10)
+	if len(shells) != 0 || err != nil {
+		t.Errorf("recent shell sessions = %+v, %v; want empty", shells, err)
+	}
+}

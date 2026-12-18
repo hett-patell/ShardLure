@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/networkshard/shardlure/pkg/models"
@@ -77,26 +78,13 @@ func (s *Store) PayloadActivity(ctx context.Context, since, until time.Time, sco
 	if limit < 1 || limit > 101 {
 		limit = 101
 	}
-	var filter string
-	switch scope {
-	case "transfers":
-		filter = "activity IN ('upload','download','download_failed','quarantine','harvest','refetch')"
-	case "uploads":
-		filter = "activity='upload'"
-	case "downloads":
-		filter = "activity IN ('download','download_failed')"
-	case "quarantine":
-		filter = "activity IN ('quarantine','harvest','refetch')"
-	case "outcomes":
-		// Wire observations have no stable event ID. Show them separately,
-		// never attach one to a file by proximity or count a file twice.
+	if scope == "outcomes" {
+		// Protocol outcomes have no stable file event ID.
 		return s.uploadOutcomes(ctx, since, until, limit)
-	case "local":
-		filter = "activity IN ('redirect','stdin')"
-	case "all":
-		filter = "1"
-	default:
-		return nil, ErrActivityScope
+	}
+	query, args, err := payloadActivityQuery(since, until, scope, limit)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.ensureFileCaptureTable(); err != nil {
 		return nil, err
@@ -104,39 +92,6 @@ func (s *Store) PayloadActivity(ctx context.Context, since, until time.Time, sco
 	if err := s.ensureArtifactsTable(); err != nil {
 		return nil, err
 	}
-	// Use the kind/time index, not the source/session index. Only carry IDs
-	// and the ordering key through the merge; look up job results on the page.
-	window, args := globalEventTimeBranches("id", &since, "+source='cowrie' AND kind IN ('file_upload','file_download')", nil)
-	query := `WITH file_ids AS (` + window + `), signals AS (
-  SELECT f.exact_ts AS at, f.id, 0 AS fetch, ` + fileActivityKindSQL + ` AS activity
-  FROM file_ids f JOIN events e ON e.id=f.id
-  UNION ALL
-  SELECT shardlure_time_key(COALESCE(NULLIF(last_fetch_attempt_at,''),created_at)), id, 1,
-    CASE WHEN fetch_epoch>0 THEN 'refetch' WHEN depth>0 THEN 'harvest' ELSE 'quarantine' END
-  FROM artifacts WHERE origin='quarantine_fetch'
-), page AS MATERIALIZED (
-  SELECT at,id,fetch,activity FROM signals
-  WHERE at>=? AND at<? AND ` + filter + ` ORDER BY at DESC,fetch,id DESC LIMIT ?
-)
-SELECT p.at,p.activity,COALESCE(e.session_id,a.session_id,''),COALESCE(e.src_ip,a.src_ip,''),
-  CASE WHEN p.fetch THEN a.status WHEN j.id IS NOT NULL THEN j.state
-    WHEN d.event_id IS NOT NULL THEN 'rejected' ELSE 'untracked' END,
-  COALESCE(NULLIF(j.reason,''),d.reason,''),
-  CASE WHEN p.fetch THEN a.attempt_count ELSE COALESCE(j.attempts,0) END,
-  CASE WHEN p.fetch AND a.status='fetched' THEN COALESCE(a.sha256,'') WHEN j.state='archived' THEN j.result_sha256 ELSE '' END,
-  CASE WHEN p.fetch THEN COALESCE(a.size_bytes,0) ELSE COALESCE(j.result_size,0) END,
-  ` + sftpCloseReasonSQL + `,
-  CASE WHEN json_valid(e.raw) THEN json_type(e.raw,'$.duplicate') IS 'true' ELSE 0 END OR
-    EXISTS(SELECT 1 FROM artifacts old WHERE old.sha256=a.sha256 AND old.id<a.id
-      AND old.status='fetched' AND old.origin IN ('cowrie_file_download','quarantine_fetch') AND old.sha256<>'')
-FROM page p
-LEFT JOIN events e ON p.fetch=0 AND e.id=p.id
-LEFT JOIN capture_file_jobs j ON j.event_id=e.id
-LEFT JOIN capture_discovery_errors d ON d.event_id=e.id
-LEFT JOIN artifacts a ON a.id=CASE WHEN p.fetch THEN p.id ELSE
-  (SELECT id FROM artifacts WHERE url='cowrie-event:'||p.id AND fetch_epoch=0) END
-ORDER BY p.at DESC,p.fetch,p.id DESC`
-	args = append(args, formatFixedUTC(since), formatFixedUTC(until), limit)
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -187,4 +142,87 @@ ORDER BY ts DESC, session_id DESC, value DESC, outcome DESC, declared_bytes DESC
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// Raw lexical order is not exact time order for legacy timezone offsets or
+// variable-width fractional seconds. Partition by explicit Z suffix, so the
+// usual UTC rows need at most one extra boundary second. Offset-bearing rows
+// get a conservative 24-hour margin (all accepted RFC3339 offsets are smaller).
+// Both retain the exact UTC comparison and tie ordering below. The index
+// expression intentionally uses only built-in SQLite functions.
+const quarantineActivityTimestamp = `COALESCE(NULLIF(last_fetch_attempt_at,''),created_at)`
+
+const quarantineActivityUTC = `substr(` + quarantineActivityTimestamp + `,-1)='Z'`
+
+func activityRangePrefix(t time.Time) string {
+	switch {
+	case t.Year() < 0:
+		return ""
+	case t.Year() > 9999:
+		return ":" // sorts after all four-digit years
+	default:
+		return t.Format("2006-01-02T15:04:05")
+	}
+}
+
+func payloadActivityQuery(since, until time.Time, scope string, limit int) (string, []any, error) {
+	var filter string
+	switch scope {
+	case "transfers":
+		filter = "activity IN ('upload','download','download_failed','quarantine','harvest','refetch')"
+	case "uploads":
+		filter = "activity='upload'"
+	case "downloads":
+		filter = "activity IN ('download','download_failed')"
+	case "quarantine":
+		filter = "activity IN ('quarantine','harvest','refetch')"
+	case "local":
+		filter = "activity IN ('redirect','stdin')"
+	case "all":
+		filter = "1"
+	default:
+		return "", nil, ErrActivityScope
+	}
+	// Prune unrelated source histories before the page merge.
+	var signals []string
+	var args []any
+	if scope != "quarantine" {
+		window, params := globalEventTimeBranches("id", &since, "+source='cowrie' AND kind IN ('file_upload','file_download')", nil)
+		args = append(args, params...)
+		signals = append(signals, `SELECT f.exact_ts, f.id, 0, `+fileActivityKindSQL+`
+FROM (`+window+`) f JOIN events e ON e.id=f.id`)
+	}
+	if scope == "all" || scope == "quarantine" || scope == "transfers" {
+		const fetches = `SELECT shardlure_time_key(` + quarantineActivityTimestamp + `), id, 1,
+    CASE WHEN fetch_epoch>0 THEN 'refetch' WHEN depth>0 THEN 'harvest' ELSE 'quarantine' END
+  FROM artifacts INDEXED BY idx_artifacts_activity_time WHERE origin='quarantine_fetch'
+    AND (` + quarantineActivityUTC + `)=? AND ` + quarantineActivityTimestamp + `>=? AND ` + quarantineActivityTimestamp + `<?`
+		signals = append(signals, fetches, fetches)
+		args = append(args, 1, activityRangePrefix(since.UTC()), activityRangePrefix(until.UTC().Add(time.Second)),
+			0, activityRangePrefix(since.UTC().Add(-24*time.Hour)), activityRangePrefix(until.UTC().Add(24*time.Hour)))
+	}
+	query := `WITH signals(at,id,fetch,activity) AS (` + strings.Join(signals, " UNION ALL ") + `), page AS MATERIALIZED (
+  SELECT at,id,fetch,activity FROM signals
+  WHERE at>=? AND at<? AND ` + filter + ` ORDER BY at DESC,fetch,id DESC LIMIT ?
+)
+SELECT p.at,p.activity,COALESCE(e.session_id,a.session_id,''),COALESCE(e.src_ip,a.src_ip,''),
+  CASE WHEN p.fetch THEN a.status WHEN j.id IS NOT NULL THEN j.state
+    WHEN d.event_id IS NOT NULL THEN 'rejected' ELSE 'untracked' END,
+  COALESCE(NULLIF(j.reason,''),d.reason,''),
+  CASE WHEN p.fetch THEN a.attempt_count ELSE COALESCE(j.attempts,0) END,
+  CASE WHEN p.fetch AND a.status='fetched' THEN COALESCE(a.sha256,'') WHEN j.state='archived' THEN j.result_sha256 ELSE '' END,
+  CASE WHEN p.fetch THEN COALESCE(a.size_bytes,0) ELSE COALESCE(j.result_size,0) END,
+  ` + sftpCloseReasonSQL + `,
+  CASE WHEN json_valid(e.raw) THEN json_type(e.raw,'$.duplicate') IS 'true' ELSE 0 END OR
+    EXISTS(SELECT 1 FROM artifacts old WHERE old.sha256=a.sha256 AND old.id<a.id
+      AND old.status='fetched' AND old.origin IN ('cowrie_file_download','quarantine_fetch') AND old.sha256<>'')
+FROM page p
+LEFT JOIN events e ON p.fetch=0 AND e.id=p.id
+LEFT JOIN capture_file_jobs j ON j.event_id=e.id
+LEFT JOIN capture_discovery_errors d ON d.event_id=e.id
+LEFT JOIN artifacts a ON a.id=CASE WHEN p.fetch THEN p.id ELSE
+  (SELECT id FROM artifacts WHERE url='cowrie-event:'||p.id AND fetch_epoch=0) END
+ORDER BY p.at DESC,p.fetch,p.id DESC`
+	args = append(args, formatFixedUTC(since), formatFixedUTC(until), limit)
+	return query, args, nil
 }

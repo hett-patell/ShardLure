@@ -368,3 +368,53 @@ func TestCaptureRetentionSourceDecisionSharesDiscoveryGuard(t *testing.T) {
 		t.Fatalf("terminal source still pinned=%v called=%v err=%v", deleted, called, err)
 	}
 }
+
+func TestCaptureRetentionRetriesEvidenceUnlinkAcrossReopen(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "retention-retry.db")
+	root := t.TempDir()
+	dir := filepath.Join(root, "evidence")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "blob")
+	for _, name := range []string{path, path + ".txt"} {
+		if err := os.WriteFile(name, []byte("expire this test-only evidence"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetCaptureRetentionPolicy(CaptureRetentionPolicy{EvidenceRoot: root})
+	if err := s.UpsertArtifact(Artifact{TS: time.Now().Add(-72 * time.Hour), URL: "inert:retry", LocalPath: path}); err != nil {
+		t.Fatal(err)
+	}
+	// Safefile refuses unlinking in a directory writable by another group.
+	if err := os.Chmod(dir, 0770); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.MaintenancePurge(1); err == nil {
+		t.Fatal("unlink should fail until directory permissions are repaired")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	s.SetCaptureRetentionPolicy(CaptureRetentionPolicy{EvidenceRoot: root})
+	if err := s.MaintenancePurge(1); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{path, path + ".txt"} {
+		if _, err := os.Stat(name); !os.IsNotExist(err) {
+			t.Errorf("expired file still exists after reopen: %v", err)
+		}
+	}
+}

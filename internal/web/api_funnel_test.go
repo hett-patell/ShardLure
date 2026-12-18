@@ -179,3 +179,12 @@ func TestTransferTelemetryFunnelAPI(t *testing.T) {
 		t.Fatalf("telemetry day=%+v week=%+v, want day=%+v week=%+v", got.Day, got.Week, wantDay, wantWeek)
 	}
 }
+
+func TestSplitFunnelStagesPreservesLegacyContract(t *testing.T) {
+	day := append(funnelTestDay.Stages(), observability.FunnelStage{Name: "transfer_signal", N: 127})
+	week := append(funnelTestWeek.Stages(), observability.FunnelStage{Name: "transfer_signal", N: 727})
+	stages, signal := splitFunnelStages(day, week)
+	if !reflect.DeepEqual(stages, wantFunnelStages()) || signal == nil || signal.Day != 127 || signal.Week != 727 {
+		t.Fatalf("legacy stages or additive signal changed: %+v, %+v", stages, signal)
+	}
+}

@@ -413,7 +413,7 @@ def setup_authbind(honeypot_port: int) -> None:
     installer_safety.ensure_authbind(honeypot_port, COWRIE_USER)
 
 
-def install_cowrie(honeypot_port: int) -> None:
+def install_cowrie(honeypot_port: int, *, interface: str = "0.0.0.0") -> None:
     require_cowrie_python()
     try:
         pin = read_cowrie_pin(COWRIE_PIN_FILE)
@@ -530,13 +530,13 @@ def install_cowrie(honeypot_port: int) -> None:
     # single source of truth for the config shape — apply_stealth_persona below
     # re-runs it against the stealth template, so we don't hand-assemble a
     # duplicate block here.
-    cfg.write_text(patch_cowrie_cfg(cfg.read_text(), honeypot_port))
-    apply_stealth_persona(honeypot_port)
+    cfg.write_text(patch_cowrie_cfg(cfg.read_text(), honeypot_port, interface=interface))
+    apply_stealth_persona(honeypot_port, interface=interface)
     installer_safety.prepare_cowrie_tree(DATA_DIR, COWRIE_USER)
     setup_authbind(honeypot_port)
 
 
-def apply_stealth_persona(honeypot_port: int) -> None:
+def apply_stealth_persona(honeypot_port: int, *, interface: str = "0.0.0.0") -> None:
     persona = ROOT / "install" / "persona"
     if (persona / "honeyfs").is_dir():
         log(f"applying stealth persona from {persona}")
@@ -546,10 +546,6 @@ def apply_stealth_persona(honeypot_port: int) -> None:
         shutil.copytree(persona / "honeyfs", honeyfs_dst)
     stealth_cfg = persona / "cowrie-stealth.cfg"
     cfg = COWRIE_HOME / "etc/cowrie.cfg"
-    # After an upgrade, removing the drop-in must still restore the original
-    # primary interface, especially when the installation was loopback-only.
-    listeners = cowrie_ports.read(SYSTEMD_DIR)
-    interface = listeners.host if listeners else "0.0.0.0"
     template = stealth_cfg if stealth_cfg.is_file() else cfg
     cfg.write_text(patch_cowrie_cfg(template.read_text(), honeypot_port, interface=interface))
     userdb = persona / "userdb.txt"
@@ -1145,11 +1141,7 @@ def cowrie_fs_pickles(cowrie_home: Path) -> list[Path]:
 
 def cmd_persona_fs(cowrie_home: Path) -> int:
     """`shardlure.py persona-fs [COWRIE_HOME]`: apply the persona's pickle
-    edits to an installed Cowrie. apply-stealth.sh (the re-apply path for an
-    existing box) calls it after syncing honeyfs: without it such a box got
-    the new command/type resolver, which answers from the fake PATH alone,
-    over a stock pickle with no sudo/crontab/ping nodes, and kept /home/phil
-    (Task 7 review I-1). Idempotent; Cowrie must be restarted to load it.
+    edits to an installed Cowrie. Idempotent; Cowrie must be restarted to load it.
 
     Run by root over a tree the Cowrie account owns, it re-runs itself as
     that account from the root-owned PERSONA_REGEN_LIB copy (as
@@ -1180,7 +1172,6 @@ def cmd_persona_fs(cowrie_home: Path) -> int:
 # line for every option set and won over Cowrie's own uname for any path that
 # resolves to /bin/uname, e.g. `/bin/./uname -s -v -n -r -m` (130 sessions in
 # 30 days); Cowrie's uname reads the persona cfg and answers each option.
-# apply-stealth.sh retires the same list (test_shardlure pins the two).
 RETIRED_TXTCMDS = ("bin/uname",)
 
 
@@ -1222,7 +1213,7 @@ def deploy_time_persona(cowrie_home: Path | None = None) -> None:
 
     Root runs it only over a tree root owns (a fresh install, before
     prepare_cowrie_tree hands it over). Over a tree the Cowrie account owns
-    (a re-run, apply-stealth.sh) it runs as that account, from the root-owned
+    it runs as that account, from the root-owned
     PERSONA_REGEN_LIB copy, exactly as cowrie.service runs it before every
     start (Task 8 review m-3): the generator opens paths inside that tree, and
     as root it wrote persona text through any symlink the account planted
@@ -1268,13 +1259,13 @@ def deploy_time_persona(cowrie_home: Path | None = None) -> None:
 # else can change (installer_safety.install_root_files), and the account
 # cannot tamper with the code it runs before every start either.
 # SHARDLURE_PERSONA_LIB overrides the location (rehearsals under /srv); both
-# installers and apply-stealth.sh read the same variable and default.
+# installers use the same variable and default.
 # The prefix `-` keeps a failed regeneration from keeping Cowrie down: a
 # honeypot that does not answer loses every capture, while a stale persona
 # is the residual tell the box ran with before this. `timeout` keeps both
 # steps inside systemd's 90 s start budget, so a hung step cannot turn into
 # a start-timeout restart loop. A missing copy (a box whose persona was never
-# deployed, e.g. install.sh without apply-stealth.sh) is a silent no-op.
+# deployed, e.g. a minimal install.sh deployment) is a silent no-op.
 PERSONA_REGEN_LIB = Path(os.environ.get("SHARDLURE_PERSONA_LIB") or "/usr/local/lib/shardlure/persona")
 # Where the copy lived before; removed (never written) on every deploy.
 LEGACY_PERSONA_REGEN_DIR = "shardlure-persona"
@@ -1649,12 +1640,10 @@ def write_config(admin_ips: list[str], admin_port: int, honeypot_port: int, dash
         "cowrie:",
         f"  home: {json.dumps(str(COWRIE_HOME), ensure_ascii=False)}",
         f"  json_log: {json.dumps(str(COWRIE_LOG), ensure_ascii=False)}",
-        # config.Default() leaves geoip disabled; without this section a box
-        # installed via this script had the globe/country stats silently off
-        # while install.sh boxes had them on.
+        # External GeoIP lookups are opt-in. A local MMDB can be configured independently.
         "geoip:",
-        "  enabled: true",
-        "  insecure_http: true",
+        "  enabled: false",
+        "  insecure_http: false",
     ])
     installer_safety.atomic_create(CONFIG_FILE, ("\n".join(lines) + "\n").encode())
 
@@ -1958,7 +1947,8 @@ def install_services(honeypot_port: int, dash_port: int) -> None:
     try:
         run(["systemctl", "restart", "cowrie.service"]).check_returncode()
         run(["systemctl", "restart", "shardlure-live.service"]).check_returncode()
-        run(["systemctl", "is-active", "--quiet", "cowrie.service", "shardlure-live.service"]).check_returncode()
+        for unit in units:
+            run(["systemctl", "is-active", "--quiet", unit]).check_returncode()
     except BaseException:
         run(["systemctl", "stop", "shardlure-live.service", "cowrie.service"]).check_returncode()
         raise
@@ -2093,14 +2083,18 @@ def _configured_ports(text: str, defaults: tuple[int, int, int] | None = None) -
     return ports[keys[0]], ports[keys[1]], ports[keys[2]]
 
 
+def _cowrie_base_listeners(primary: int, owners: set[int]) -> cowrie_ports.Listeners:
+    if os.path.lexists(COWRIE_HOME / "cowrie.cfg"):
+        raise ValueError("custom flat Cowrie config takes precedence; review listeners manually")
+    cfg = installer_safety.read_regular(COWRIE_HOME / "etc/cowrie.cfg", 1 << 20, owners=owners)
+    return cowrie_ports.primary(cfg.decode(), primary)
+
+
 def _cowrie_port_change(args) -> None:
     owners = installer_safety._cowrie_data_owners(DATA_DIR, pwd.getpwnam(COWRIE_USER))
     primary, admin, dash = _configured_ports(
         installer_safety.read_regular(CONFIG_FILE, 4 << 20, owners=owners).decode())
-    if os.path.lexists(COWRIE_HOME / "cowrie.cfg"):
-        raise ValueError("custom flat Cowrie config takes precedence; review listeners manually")
-    cfg = installer_safety.read_regular(COWRIE_HOME / "etc/cowrie.cfg", 1 << 20, owners=owners)
-    base = cowrie_ports.primary(cfg.decode(), primary)
+    base = _cowrie_base_listeners(primary, owners)
     previous = cowrie_ports.read(SYSTEMD_DIR)
     current = previous or base
     if current.host != base.host or current.ports[0] != primary or {admin, dash}.intersection(current.ports):
@@ -2108,11 +2102,25 @@ def _cowrie_port_change(args) -> None:
     state = _cowrie_unit_state("LoadState", "ActiveState", "SubState", "MainPID", "FragmentPath",
                                "WorkingDirectory", "User", "NeedDaemonReload", "Environment", "EnvironmentFiles")
     pid = int(state.get("MainPID", "0"))
-    if (state.get("LoadState") != "loaded" or state.get("NeedDaemonReload") != "no" or
+    if (state.get("LoadState") != "loaded" or
             state.get("FragmentPath") != str(SYSTEMD_DIR / "cowrie.service") or
-            state.get("WorkingDirectory") != str(COWRIE_HOME) or state.get("User") != COWRIE_USER or
-            state.get("ActiveState") != "active" or state.get("SubState") != "running" or pid <= 0):
-        raise ValueError("expected the active Cowrie unit for this installation with no pending daemon reload")
+            state.get("WorkingDirectory") != str(COWRIE_HOME) or state.get("User") != COWRIE_USER):
+        raise ValueError("expected the Cowrie unit for this installation")
+    # If a change or later boot leaves Cowrie unable to run, the operator
+    # must still be able to remove our exact drop-in without starting it.
+    if args.reset and pid == 0 and state.get("ActiveState") in ("failed", "inactive"):
+        if previous is None:
+            log("no extra Cowrie listeners to reset")
+            return
+        log(f"offline reset would restore {base.describe()} without starting Cowrie")
+        if not args.apply:
+            return
+        _change_cowrie_dropin(previous, None, _reload_cowrie_units, _reload_cowrie_units)
+        log("reset managed listeners; Cowrie was not started")
+        return
+    if (state.get("NeedDaemonReload") != "no" or state.get("ActiveState") != "active"
+            or state.get("SubState") != "running" or pid <= 0):
+        raise ValueError("expected running Cowrie with no pending reload; stop it before an offline reset")
     if (state.get("EnvironmentFiles") or
             state.get("Environment", "").count(cowrie_ports.ENDPOINTS + "=") != int(previous is not None)):
         raise ValueError("custom Cowrie environment; review listener overrides manually")
@@ -2135,28 +2143,50 @@ def _cowrie_port_change(args) -> None:
         log("preview only; add --apply to restart Cowrie with these listeners")
         return
 
+    _require_idle_cowrie(pid)
+
+    def activate(listeners):
+        _reload_cowrie_units()
+        _start_cowrie_and_wait(primary, listeners, restart=True)
+
+    _change_cowrie_dropin(previous, desired, lambda: activate(target), lambda: activate(current))
+    log(f"verified Cowrie SSH on {target.describe()}; manage network access separately")
+
+
+def _require_idle_cowrie(pid: int) -> None:
+    """Best-effort snapshot; do not knowingly interrupt a live SSH/SFTP session."""
     connections = run(["ss", "-H", "-tnp", "state", "established"],
                       capture_output=True, text=True, timeout=5)
     connections.check_returncode()
     if re.search(rf"\bpid={pid},", connections.stdout):
         raise ValueError("Cowrie still has active TCP connections; retry during an idle window")
 
-    def activate(listeners):
-        run(["systemctl", "daemon-reload"], timeout=30).check_returncode()
-        _start_cowrie_and_wait(primary, listeners, restart=True)
 
-    cowrie_ports.publish(SYSTEMD_DIR, previous, desired)
+def _reload_cowrie_units() -> None:
+    run(["systemctl", "daemon-reload"], timeout=30).check_returncode()
+
+
+def _change_cowrie_dropin(previous, desired, activate, rollback_activate) -> None:
+    published = False
     try:
-        activate(target)
+        cowrie_ports.publish(SYSTEMD_DIR, previous, desired)
+        published = True
+        activate()
     except BaseException as error:
         try:
-            cowrie_ports.publish(SYSTEMD_DIR, desired, previous)
-            activate(current)
+            on_disk = cowrie_ports.read(SYSTEMD_DIR)
+            if on_disk == desired:
+                # A publication may change the inode before its final sync fails.
+                cowrie_ports.publish(SYSTEMD_DIR, desired, previous)
+                rollback_activate()
+            elif on_disk != previous or published:
+                raise ValueError("listener settings changed, refusing to overwrite them")
         except Exception as rollback:
             raise RuntimeError(f"listener change failed ({error}); rollback failed ({rollback}); "
                                "inspect cowrie.service and its drop-ins") from rollback
+        if on_disk != desired:
+            raise
         raise RuntimeError(f"listener change failed ({error}); previous listeners restored and verified") from error
-    log(f"verified Cowrie SSH on {target.describe()}; manage network access separately")
 
 
 def cmd_cowrie_ports(argv: list[str]) -> None:
@@ -2320,7 +2350,7 @@ def cmd_cowrie_upgrade() -> None:
         log(f"Cowrie at {COWRIE_HOME} is already the tested commit {pin}; nothing to move")
         return
     try:
-        pwd.getpwnam(COWRIE_USER)
+        account = pwd.getpwnam(COWRIE_USER)
     except KeyError:
         die(f"Cowrie account {COWRIE_USER} does not exist. Nothing was changed")
     honeypot, admin, dash = load_ports_from_config()
@@ -2329,18 +2359,37 @@ def cmd_cowrie_upgrade() -> None:
         die(f"{aside} already exists, probably from an earlier move; delete or rename it first. Nothing was changed")
     unit = SYSTEMD_DIR / "cowrie.service"
     try:
-        state = _cowrie_unit_state("LoadState", "ActiveState", "SubState", "FragmentPath", "NeedDaemonReload")
-        if state.get("LoadState") != "loaded" or state.get("NeedDaemonReload") != "no":
-            raise ValueError("cowrie.service is not loaded or needs systemctl daemon-reload")
+        state = _cowrie_unit_state("LoadState", "ActiveState", "SubState", "FragmentPath", "NeedDaemonReload",
+                                   "Environment", "EnvironmentFiles", "User", "WorkingDirectory", "MainPID")
+        if (state.get("LoadState") != "loaded" or state.get("NeedDaemonReload") != "no" or
+                state.get("User") != COWRIE_USER or state.get("WorkingDirectory") != str(COWRIE_HOME)):
+            raise ValueError("expected the loaded Cowrie unit for this installation with no pending daemon reload")
         migration = _legacy_cowrie_unit(unit) if state.get("FragmentPath") == str(unit) else None
-        listeners = cowrie_ports.read(SYSTEMD_DIR)
-        if listeners and (listeners.ports[0] != honeypot or {admin, dash}.intersection(listeners.ports)):
+        owners = installer_safety._cowrie_data_owners(DATA_DIR, account)
+        base = _cowrie_base_listeners(honeypot, owners)
+        managed = cowrie_ports.read(SYSTEMD_DIR)
+        listeners = managed or base
+        if (listeners.host != base.host or listeners.ports[0] != honeypot
+                or {admin, dash}.intersection(listeners.ports)):
             raise ValueError("managed Cowrie listeners disagree with the configured ports")
+        environment = state.get("Environment", "")
+        if managed:
+            environment = re.sub(rf"\b{cowrie_ports.ENDPOINTS}=", "", environment, count=1)
+        if state.get("EnvironmentFiles") or re.search(r"\bCOWRIE_(?:SSH|TELNET)_", environment):
+            raise ValueError("custom Cowrie listener environment; upgrade manually")
         retrying = state.get("SubState") == "auto-restart"
         was_running = not retrying and state.get("ActiveState") in ("active", "activating", "reloading")
         should_start = was_running or bool(migration and (retrying or state.get("ActiveState") == "failed"))
         if should_start and not shutil.which("ss"):
             raise ValueError("ss (iproute2) is required to verify Cowrie starts")
+        if was_running:
+            pid = state.get("MainPID", "")
+            if state.get("SubState") != "running" or not pid.isdecimal() or int(pid) <= 0:
+                raise ValueError("Cowrie is changing state; retry once its running listeners can be verified")
+            owned, _ = cowrie_ports.sockets(run, int(pid))
+            if not cowrie_ports.matches(listeners, owned):
+                raise ValueError("Cowrie's running listeners disagree with its configuration; review before upgrading")
+            _require_idle_cowrie(int(pid))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         die(f"Cowrie move preflight refused: {exc}. Nothing was changed")
     # The new install also publishes the per-start helpers outside its tree.
@@ -2358,7 +2407,7 @@ def cmd_cowrie_upgrade() -> None:
     try:
         os.rename(COWRIE_HOME, aside)
         tree_moved = True
-        install_cowrie(honeypot)
+        install_cowrie(honeypot, interface=listeners.host)
         installer_safety.carry_cowrie_state(aside, COWRIE_HOME, COWRIE_USER, moved)
         installer_safety.prepare_cowrie_tree(DATA_DIR, COWRIE_USER)
         if migration:
@@ -2620,32 +2669,23 @@ def main() -> None:
         signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
         sys.exit(cmd_persona_fs(Path(sys.argv[2]) if len(sys.argv) == 3 else COWRIE_HOME))
     elif cmd == "time-persona":
-        # apply-stealth.sh's entry to deploy_time_persona: the same
-        # run-as-the-tree's-owner rule as the installer.
+        # Regenerate time-sensitive files under the same ownership rule as the installer.
         if len(sys.argv) > 3 or (len(sys.argv) == 3 and sys.argv[2].startswith("-")):
             die("usage: sudo python3 scripts/shardlure.py time-persona [COWRIE_HOME]")
         deploy_time_persona(Path(sys.argv[2]) if len(sys.argv) == 3 else COWRIE_HOME)
     elif cmd == "persona-regen-install":
-        # apply-stealth.sh's way to (re)install PERSONA_REGEN_LIB with the
-        # same checks as the installer; COWRIE_HOME locates the legacy copy.
+        # Refresh root-owned startup helpers; COWRIE_HOME locates the legacy copy.
         if len(sys.argv) > 3 or (len(sys.argv) == 3 and sys.argv[2].startswith("-")):
             die("usage: sudo python3 scripts/shardlure.py persona-regen-install [COWRIE_HOME]")
         deploy_persona_regen(Path(sys.argv[2]) if len(sys.argv) == 3 else COWRIE_HOME)
         log(f"persona regeneration scripts installed in {PERSONA_REGEN_LIB}")
     elif cmd in ("plant-bait", "bait"):
-        need_root()
-        plant_bait_files()
-        # The bait copy runs as root; hand the tree back to the Cowrie account
-        # (as install does), or the per-start regeneration, which runs as that
-        # account, can no longer rewrite the honeyfs files root just wrote.
-        installer_safety.prepare_cowrie_tree(DATA_DIR, COWRIE_USER)
-        run(["systemctl", "restart", "cowrie.service"]).check_returncode()
-        log("bait planted — test: ssh root@<public-ip> then cat /opt/app/.env")
+        die("in-place bait reapplication is disabled; use the documented upgrade workflow for a new pinned version. No changes made.")
     elif cmd in ("uninstall", "remove"):
         cmd_uninstall()
     else:
         die("usage: sudo python3 scripts/shardlure.py "
-            "{run|finish|cowrie-upgrade|cowrie-ports|start|stop|status|plant-bait|persona-fs [COWRIE_HOME]|"
+            "{run|finish|cowrie-upgrade|cowrie-ports|start|stop|status|persona-fs [COWRIE_HOME]|"
             "persona-regen-install [COWRIE_HOME]|time-persona [COWRIE_HOME]|uninstall [--purge]}")
 
 

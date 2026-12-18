@@ -327,3 +327,67 @@ func TestRestoreRoundTripKeepsCampaignTables(t *testing.T) {
 		t.Fatalf("recorder cursor after restore: epoch %d offset %d %v; want 7 and 123 untouched", epoch, offset, err)
 	}
 }
+
+func TestRestoreReadsEachSharedEvidenceFileOnceAfterRemap(t *testing.T) {
+	f := newFixture(t) // Two distinct artifact rows reference the same blob.
+	bundle := filepath.Join(t.TempDir(), "backup")
+	if _, err := Create(t.Context(), CreateOptions{ConfigPath: f.Config, Output: bundle}); err != nil {
+		t.Fatal(err)
+	}
+	ops := nativeOperations()
+	open := ops.openFile
+	openCount := 0
+	mapped := "evidence/quarantine/" + fixtureHash()
+	ops.openFile = func(root *safefile.Root, name string) (*os.File, error) {
+		if name == mapped {
+			openCount++
+		}
+		return open(root, name)
+	}
+	dest := filepath.Join(t.TempDir(), "restored")
+	if _, err := restoreWithOperations(t.Context(), RestoreOptions{Input: bundle, To: dest}, ops); err != nil {
+		t.Fatal(err)
+	}
+	if openCount != 1 {
+		t.Fatalf("staged verification opened shared evidence %d times, want 1", openCount)
+	}
+}
+
+func TestRestoreRebasesEvidenceRetentionIntentWithoutCopyingExpiredBytes(t *testing.T) {
+	f := newFixture(t)
+	name := filepath.Join("quarantine", "expired-evidence")
+	path := filepath.Join(f.Evidence, name)
+	if err := os.WriteFile(path, []byte("expired test-only evidence"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Store.WithTx(func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO evidence_retention(path) VALUES(?)", path)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	bundle := filepath.Join(t.TempDir(), "backup")
+	if m, err := Create(t.Context(), CreateOptions{ConfigPath: f.Config, Output: bundle}); err != nil || m.TableCounts["evidence_retention"] != 1 {
+		t.Fatalf("backup omitted the pending cleanup intent (%v)", err)
+	}
+	dest := filepath.Join(t.TempDir(), "restored")
+	if _, err := Restore(t.Context(), RestoreOptions{Input: bundle, To: dest}); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dest, "shardlure.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	expected := filepath.Join(dest, "evidence", name)
+	var got string
+	if err := db.QueryRow("SELECT path FROM evidence_retention").Scan(&got); err != nil || got != expected {
+		t.Fatalf("pending cleanup now references %q, want %q: %v", got, expected, err)
+	}
+	if _, err := os.Stat(expected); !os.IsNotExist(err) {
+		t.Errorf("recovery copied an expired file: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("backup or restore modified its original source: %v", err)
+	}
+}

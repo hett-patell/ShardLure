@@ -278,16 +278,19 @@ type CaptureSummary struct {
 }
 
 func (s *Store) CaptureSummary() (CaptureSummary, error) {
+	return s.CaptureSummaryContext(context.Background())
+}
+
+// CaptureSummaryContext lets a caller cancel the history-wide aggregate.
+func (s *Store) CaptureSummaryContext(ctx context.Context) (CaptureSummary, error) {
 	var out CaptureSummary
 	if err := s.ensureArtifactsTable(); err != nil {
 		return out, err
 	}
 	// Counts stay per-row (they describe capture ATTEMPTS, which is what the
 	// tracked/fetched/failed tiles mean); only the byte total is per-file. The
-	// subquery is a full scan of a table that holds ~1e3 rows and is already
-	// scanned by the surrounding aggregate, so this costs nothing measurable —
-	// and CaptureSummary is behind the dashboard TTL cache regardless.
-	row := s.db.QueryRow(`
+	// activity poll caches this aggregate separately from its fresh result rows.
+	row := s.db.QueryRowContext(ctx, `
 SELECT
   COUNT(1),
   COALESCE(SUM(CASE WHEN status='fetched' THEN 1 ELSE 0 END), 0),

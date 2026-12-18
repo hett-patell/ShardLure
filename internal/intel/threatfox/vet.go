@@ -131,6 +131,10 @@ func Vet(c Candidate, now time.Time, opts ...VetOptions) (ok bool, malware strin
 	if u.User != nil {
 		return false, "", nil, "URL contains credentials"
 	}
+	// Review locally rather than disclose or rewrite a potentially secret indicator.
+	if c.URL != strings.TrimSpace(c.URL) || strings.ContainsAny(c.URL, "?#%") {
+		return false, "", nil, "URL contains a query, fragment, or escape"
+	}
 	if p := u.Port(); p != "" {
 		n, perr := strconv.Atoi(p)
 		if perr != nil || n < 1 || n > 65535 {

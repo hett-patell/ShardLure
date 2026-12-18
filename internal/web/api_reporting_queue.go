@@ -210,7 +210,7 @@ func (s *Server) queueArtifactCandidates(ctx context.Context, q *reportingQueueB
 		switch p.ID {
 		case store.ReportingQueueURLhaus:
 			if visible {
-				c := projectURLhausCandidate(store.URLhausCandidateRow(r), q.classify(r.LocalPath).kind)
+				c := projectURLhausCandidate(store.URLhausCandidateRow(r), q.classify(r.LocalPath))
 				ok, reason := urlhaus.Vet(c, q.now, urlhaus.VetOptions{ActiveDays: activeDays})
 				q.offer(key, p.ID, reportingQueueVetted(ok, reason, "Confirmed artifact fetch", c.FetchedAt))
 			}

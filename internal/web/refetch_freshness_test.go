@@ -15,7 +15,8 @@ func TestRefetchedOldSampleIsNotBazaarPending(t *testing.T) {
 	dir := t.TempDir()
 	now := time.Now().UTC()
 	body := append(minimalFamilyELF(), 'o')
-	path, sha := writeFixture(t, dir, "old-xmr", body)
+	s.evidenceDir = dir
+	path, sha := writeBazaarFixture(t, dir, "quarantine", body)
 	u := "http://203.0.113.60/bins/xmr"
 	if err := s.st.RecordArtifact(store.Artifact{
 		URL: u, TS: now.Add(-16 * 24 * time.Hour), SHA256: sha, LocalPath: path,

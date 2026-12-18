@@ -107,8 +107,7 @@ type actorCampaignJSON struct {
 }
 
 func (s *Server) handleIntelPage(w http.ResponseWriter, r *http.Request) {
-	// Page route: accept ?token= so a browser navigation can load the HTML,
-	// whose JS then uses the header for /api calls. See requirePageAuth.
+	// The browser uses the HttpOnly sign-in cookie for both HTML and API calls.
 	if !s.requirePageAuth(w, r) {
 		return
 	}

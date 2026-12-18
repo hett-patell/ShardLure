@@ -69,7 +69,7 @@ func (s *Server) urlhausCandidates(activeDays int) ([]urlhaus.Candidate, []urlha
 	view := make([]urlhausCandidateRow, 0, len(rows))
 	for _, r := range rows {
 		cls := classifyReportingArtifact(r.LocalPath)
-		c := projectURLhausCandidate(r, cls.kind)
+		c := projectURLhausCandidate(r, cls)
 		ok, reason := urlhaus.Vet(c, now, urlhaus.VetOptions{ActiveDays: activeDays})
 		vr := urlhausCandidateRow{
 			URL:       c.URL,
@@ -90,7 +90,10 @@ func (s *Server) urlhausCandidates(activeDays int) ([]urlhaus.Candidate, []urlha
 	return cands, view, nil
 }
 
-type reportingArtifactClassification struct{ kind, family string }
+type reportingArtifactClassification struct {
+	kind, family  string
+	malwareSignal bool
+}
 
 // classifyReportingArtifact reads the same outbound-safe classification used
 // by both provider widgets and the combined queue.
@@ -99,19 +102,20 @@ func classifyReportingArtifact(path string) reportingArtifactClassification {
 		return reportingArtifactClassification{}
 	}
 	cls, _ := bazaar.Classify(path)
-	return reportingArtifactClassification{kind: cls.FileKind, family: cls.Family}
+	return reportingArtifactClassification{kind: cls.FileKind, family: cls.Family, malwareSignal: cls.HasMalwareSignal()}
 }
 
-func projectURLhausCandidate(r store.URLhausCandidateRow, kind string) urlhaus.Candidate {
+func projectURLhausCandidate(r store.URLhausCandidateRow, cls reportingArtifactClassification) urlhaus.Candidate {
 	return urlhaus.Candidate{
-		URL:       r.URL,
-		SHA256:    r.SHA256,
-		SizeBytes: r.SizeBytes,
-		Origin:    r.Origin,
-		Status:    r.Status,
-		FetchedAt: r.FetchedAt,
-		FileKind:  kind,
-		Depth:     r.Depth,
+		URL:           r.URL,
+		SHA256:        r.SHA256,
+		SizeBytes:     r.SizeBytes,
+		Origin:        r.Origin,
+		Status:        r.Status,
+		FetchedAt:     r.FetchedAt,
+		FileKind:      cls.kind,
+		MalwareSignal: cls.malwareSignal,
+		Depth:         r.Depth,
 	}
 }
 

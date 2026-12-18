@@ -205,7 +205,7 @@ func (c *Client) Lookup(ctx context.Context, apiKey, sha string) (result *Verdic
 	req.Header.Set("Accept", "application/json")
 
 	observability.StartHTTP(ctx)
-	resp, err := c.hc.Do(req)
+	resp, err := intelutil.DoProviderRequest(c.hc, req)
 	observability.HTTPResult(ctx, resp, err)
 	if err != nil {
 		return nil, intelutil.SafeRequestError("vt", "get", err)

@@ -69,7 +69,7 @@ func (r *recordingRecorder) RecordAbuseIPDBReport(ip, status string, score int, 
 // fresh ones, with a limit of 2.
 func TestReportLimitBoundsReportsNotCandidates(t *testing.T) {
 	var posts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		posts.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":{"abuseConfidenceScore":100}}`))
@@ -131,7 +131,7 @@ func TestReportLimitBoundsReportsNotCandidates(t *testing.T) {
 // the same N candidates the real run would send. A dry run that showed more
 // than the real run would report is a preview of a different operation.
 func TestReportLimitCountsDryRunPreviews(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("dry-run hit the network")
 	}))
 	defer srv.Close()
@@ -163,7 +163,7 @@ func TestReportLimitCountsDryRunPreviews(t *testing.T) {
 // behaviour, which is what --limit=0 documents.
 func TestReportZeroLimitIsUnbounded(t *testing.T) {
 	var posts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		posts.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":{"abuseConfidenceScore":100}}`))
@@ -198,7 +198,7 @@ func TestReportZeroLimitIsUnbounded(t *testing.T) {
 // dormant or admin IP at the top of the list silently consumed a slot.
 func TestReportLimitNotSpentOnVetRejections(t *testing.T) {
 	var posts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		posts.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"data":{"abuseConfidenceScore":100}}`))
@@ -249,7 +249,7 @@ func TestReportLimitNotSpentOnVetRejections(t *testing.T) {
 // candidates, an upstream that fails every POST, budget 2: exactly 2 POSTs.
 func TestReportBudgetCountsAttemptsNotAcceptances(t *testing.T) {
 	var posts atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		posts.Add(1)
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`upstream on fire`))

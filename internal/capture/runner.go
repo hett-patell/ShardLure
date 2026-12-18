@@ -109,10 +109,17 @@ func (r *Runner) run(ctx context.Context, full bool) (int, error) {
 	}
 
 	n := 0
+	var commandErr error
 	if r.cfg.Capture.QuarantineFetch {
 		c, err := r.fetchFromCommands(ctx)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return n, ctxErr
+		}
 		if err != nil {
-			return n, err
+			// URL discovery has its own transaction and checkpoint. A
+			// failed optional queue must not starve files Cowrie already
+			// observed, but the collector still reports the failure.
+			commandErr = safeCaptureError(err, "capture command discovery failed")
 		}
 		n += c
 		// Second-stage harvesting reads fetched scripts as text and only
@@ -133,7 +140,7 @@ func (r *Runner) run(ctx context.Context, full bool) (int, error) {
 	// Discovery only writes database rows, so it keeps running while paused;
 	// the directory syncs copy bytes into evidence and wait for space.
 	if _, err := r.st.DiscoverFileCaptures(ctx, 2000); err != nil {
-		return n, err
+		return n, errors.Join(commandErr, err)
 	}
 	// Bounded catch-up for uploads the downloads-only cursor passed; a no-op
 	// read once it reaches its ceiling. A failure must not stop the TTY sync
@@ -143,14 +150,14 @@ func (r *Runner) run(ctx context.Context, full bool) (int, error) {
 		return n, ctxErr
 	}
 	if !r.space.Allow() {
-		return n, backfillErr
+		return n, errors.Join(commandErr, backfillErr)
 	}
 	downloads, dlErr := r.syncCowrieSources(ctx, false, full)
 	if ctx.Err() != nil || !r.space.Allow() {
-		return n + downloads, errors.Join(backfillErr, dlErr, ctx.Err())
+		return n + downloads, errors.Join(commandErr, backfillErr, dlErr, ctx.Err())
 	}
 	tty, ttyErr := r.syncCowrieSources(ctx, true, full)
-	return n + downloads + tty, errors.Join(backfillErr, dlErr, ttyErr)
+	return n + downloads + tty, errors.Join(commandErr, backfillErr, dlErr, ttyErr)
 }
 
 // backfillUploads runs one bounded upload-backfill step and keeps the

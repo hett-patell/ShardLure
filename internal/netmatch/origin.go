@@ -94,6 +94,12 @@ func NewOriginPolicy(public string, proxies []string) (OriginPolicy, error) {
 	}
 	return p, nil
 }
+
+// HasTrustedProxies reports whether proxy access was configured. A deployment
+// using one must retain a dashboard credential even when its private bind
+// would permit direct tokenless viewing.
+func (p OriginPolicy) HasTrustedProxies() bool { return len(p.trusted) != 0 }
+
 func (p OriginPolicy) IsTrustedPeer(remote string) bool {
 	host, _, err := net.SplitHostPort(remote)
 	if err != nil {

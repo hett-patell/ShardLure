@@ -124,7 +124,46 @@ func (s *Store) AppendEventsAndUpsertActorsAgg(fresh []*models.Event, actors []*
 	return s.AppendEventsAndUpsertActorsAggContext(context.Background(), fresh, actors)
 }
 func (s *Store) AppendEventsAndUpsertActorsAggContext(ctx context.Context, fresh []*models.Event, actors []*models.AggregatedActor) error {
+	return s.appendEventsAndUpsertActorsAggContext(ctx, fresh, actors, nil)
+}
+
+// AppendCowriePage commits events, actor aggregates and one file position
+// atomically. A second reader of the same file cannot commit from a stale
+// position, including across processes or after an explicit source replace.
+func (s *Store) AppendCowriePage(ctx context.Context, fresh []*models.Event, actors []*models.AggregatedActor, previous *IngestState, next IngestState) error {
+	return s.appendEventsAndUpsertActorsAggContext(ctx, fresh, actors, func(tx *sql.Tx) error {
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		var result sql.Result
+		var err error
+		if previous == nil {
+			result, err = tx.ExecContext(ctx, `INSERT INTO ingest_state (source,path,inode,offset,head_sig,updated_at)
+VALUES (?,?,?,?,?,?) ON CONFLICT(source,path) DO NOTHING`,
+				models.SourceCowrie, next.Path, int64(next.Inode), next.Offset, next.HeadSig, now)
+		} else {
+			result, err = tx.ExecContext(ctx, `UPDATE ingest_state SET inode=?,offset=?,head_sig=?,updated_at=?
+WHERE source=? AND path=? AND inode=? AND offset=? AND COALESCE(head_sig,'')=?`,
+				int64(next.Inode), next.Offset, next.HeadSig, now, models.SourceCowrie, next.Path,
+				int64(previous.Inode), previous.Offset, previous.HeadSig)
+		}
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil {
+			return err
+		} else if n != 1 {
+			return errors.New("Cowrie file position changed during ingest")
+		}
+		return nil
+	})
+}
+
+func (s *Store) appendEventsAndUpsertActorsAggContext(ctx context.Context, fresh []*models.Event, actors []*models.AggregatedActor, checkpoint func(*sql.Tx) error) error {
 	err := s.WithTxContext(ctx, func(tx *sql.Tx) error {
+		if checkpoint != nil {
+			if err := checkpoint(tx); err != nil {
+				return err
+			}
+		}
 		for _, e := range fresh {
 			if err := insertEvent(tx, e); err != nil {
 				return err
@@ -204,10 +243,10 @@ func clearSourceTx(tx *sql.Tx, source models.Source) error {
 			return err
 		}
 	}
-	if source == models.SourceJournal {
-		if _, err := tx.Exec("DELETE FROM ingest_state WHERE source=?", source); err != nil {
-			return err
-		}
+	// A replacement removes prior event rows, so their input positions
+	// no longer certify that a file or journal entry was imported.
+	if _, err := tx.Exec("DELETE FROM ingest_state WHERE source=?", source); err != nil {
+		return err
 	}
 	_, err := tx.Exec("DELETE FROM events WHERE source=?", source)
 	return err

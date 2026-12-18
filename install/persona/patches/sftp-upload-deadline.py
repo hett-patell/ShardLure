@@ -14,7 +14,7 @@ OLD = '''\
         self._log.info("Timeout reached in HoneyPotSSHTransport")
         self.transport.loseConnection()
 '''
-NEW = '''\
+LEGACY = '''\
     _sftp_uploads: int = 0
     _sftp_upload_deadline: float = 0.0
     _sftp_upload_last_progress: float | None = None
@@ -54,6 +54,41 @@ NEW = '''\
         self._log.info("Timeout reached in HoneyPotSSHTransport")
         self.transport.loseConnection()
 '''
+NEW = LEGACY.replace(
+    "    sftp_close_reason: str",
+    "    _sftp_upload_has_opened: bool = False\n"
+    "    _sftp_upload_initial_until: float | None = None\n"
+    "    sftp_close_reason: str",
+).replace(
+    "        if not self._sftp_uploads:\n"
+    "            self.setTimeout(max(0, self._sftp_upload_deadline - time.monotonic()))",
+    """        if not self._sftp_uploads:
+            now = time.monotonic()
+            until = self._sftp_upload_deadline
+            self._sftp_upload_initial_until = None
+            if self._logged_in and not self._sftp_upload_has_opened and now >= until:
+                # A still-active shell may first open an upload after the
+                # login deadline. Give it one short wait for its first write,
+                # without moving the login-anchored hard cap.
+                hard = until + 2 * self.interactive_timeout
+                until = self._sftp_upload_initial_until = min(
+                    hard, now + min(30, self.interactive_timeout)
+                )
+            self._sftp_upload_has_opened = True
+            self.setTimeout(max(0, until - now))""",
+    1,
+).replace(
+    "        # Only successful nonempty writes buy grace. Record the deadline",
+    "        # Only successful nonempty writes renew grace. Record the deadline",
+).replace(
+    '        else:\n            self.sftp_close_reason = "session_timeout"',
+    '''        elif self._sftp_uploads and self._sftp_upload_initial_until == (
+            self._sftp_upload_deadline + 2 * self.interactive_timeout
+        ):
+            self.sftp_close_reason = "hard_timeout"
+        else:
+            self.sftp_close_reason = "session_timeout"''',
+)
 OLD_LOST = '''\
         self.setTimeout(None)
         transport.SSHServerTransport.connectionLost(self, reason)
@@ -184,22 +219,22 @@ NEW_EVENT = '''\
 
 # Each column is a complete compatible tree. Never accept a mixture of
 # individually recognised blocks from different stages of the upgrade.
-STOCK, OBSERVED, CURRENT = range(3)
+STOCK, OBSERVED, PREVIOUS, CURRENT = range(4)
 TARGETS = {
     "src/cowrie/ssh/transport.py": (
-        (OLD, OLD, NEW),
-        (OLD_AUTH, OLD_AUTH, NEW_AUTH),
-        (OLD_RESET, OLD_RESET, NEW_RESET),
-        (OLD_LOST, OLD_LOST, NEW_LOST),
+        (OLD, OLD, LEGACY, NEW),
+        (OLD_AUTH, OLD_AUTH, NEW_AUTH, NEW_AUTH),
+        (OLD_RESET, OLD_RESET, NEW_RESET, NEW_RESET),
+        (OLD_LOST, OLD_LOST, NEW_LOST, NEW_LOST),
     ),
     "src/cowrie/shell/filetransfer.py": (
-        (PRISTINE_UPLOAD, OLD_UPLOAD, NEW_UPLOAD),
-        (OLD_HANDLE, OLD_HANDLE, NEW_HANDLE),
-        (PRISTINE_CLOSE, OLD_CLOSE, NEW_CLOSE),
+        (PRISTINE_UPLOAD, OLD_UPLOAD, NEW_UPLOAD, NEW_UPLOAD),
+        (OLD_HANDLE, OLD_HANDLE, NEW_HANDLE, NEW_HANDLE),
+        (PRISTINE_CLOSE, OLD_CLOSE, NEW_CLOSE, NEW_CLOSE),
     ),
     "src/cowrie/shell/fs.py": (
-        (OLD_FS_CLOSE, OLD_FS_CLOSE, NEW_FS_CLOSE),
-        (OLD_EVENT, OLD_EVENT, NEW_EVENT),
+        (OLD_FS_CLOSE, OLD_FS_CLOSE, NEW_FS_CLOSE, NEW_FS_CLOSE),
+        (OLD_EVENT, OLD_EVENT, NEW_EVENT, NEW_EVENT),
     ),
 }
 
@@ -211,7 +246,7 @@ def main() -> int:
         return 2
     root = Path(args[0])
     sources = {name: (root / name).read_text(encoding="utf-8") for name in TARGETS}
-    compatible = {STOCK, OBSERVED, CURRENT}
+    compatible = {STOCK, OBSERVED, PREVIOUS, CURRENT}
     for name, blocks in TARGETS.items():
         for variants in blocks:
             counts = {block: sources[name].count(block) for block in set(variants)}
@@ -230,11 +265,13 @@ def main() -> int:
     if STOCK in compatible:
         print("  [FAIL] SFTP upload deadline: apply collection-observations first", file=sys.stderr)
         return 1
+    stage = next(iter(compatible))
     for name, blocks in TARGETS.items():
         text = sources[name]
         for variants in blocks:
-            text = text.replace(variants[OBSERVED], variants[CURRENT], 1)
-        (root / name).write_text(text, encoding="utf-8")
+            text = text.replace(variants[stage], variants[CURRENT], 1)
+        if text != sources[name]:
+            (root / name).write_text(text, encoding="utf-8")
     print("  [ok] SFTP upload deadline: progress and file_upload close reason patched")
     return 0
 

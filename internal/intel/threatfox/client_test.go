@@ -11,7 +11,7 @@ import (
 )
 
 func TestSubmitRejectsMalformedSuccessResponse(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("provider-secret-not-json"))
 	}))
 	defer srv.Close()
@@ -29,7 +29,7 @@ func TestSubmitRejectsMalformedSuccessResponse(t *testing.T) {
 }
 
 func TestSubmitRejectsOKWithoutValidOutcome(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("{\"query_status\":\"ok\",\"data\":{}}"))
 	}))
 	defer srv.Close()
@@ -56,7 +56,7 @@ func TestSubmitRejectsMalformedOutcomeEntries(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte("{\"query_status\":\"ok\",\"data\":" + tc.data + "}"))
 			}))
 			defer srv.Close()
@@ -73,7 +73,7 @@ func TestSubmitRejectsMalformedOutcomeEntries(t *testing.T) {
 }
 
 func TestSubmitSanitizesUnknownStatusAndBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("{\"query_status\":\"future_provider_status\",\"message\":\"token-secret\"}"))
 	}))
 	defer srv.Close()
@@ -131,7 +131,7 @@ func TestSubmitResponseSizeBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := valid + strings.Repeat(" ", tc.size-len(valid))
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte(body))
 			}))
 			defer srv.Close()

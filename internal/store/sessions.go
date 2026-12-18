@@ -117,6 +117,8 @@ func (s *Store) sessionSummaryPageContext(ctx context.Context, since time.Time, 
 	return out, total, rows.Err()
 }
 
+const replayableCommandPredicate = "kind='command' AND command IS NOT NULL AND command != ''"
+
 // shellCandidates lists the sessions with at least one command-bearing event
 // in the window, from those rows alone. Commands are ~1% of events and ~99.5%
 // of sessions are bare connects, so this is what keeps a "sessions with
@@ -144,9 +146,8 @@ func (s *Store) sessionSummaryPageContext(ctx context.Context, since time.Time, 
 // was grouped.
 func shellCandidates(since time.Time) (string, []any) {
 	key := formatFixedUTC(since)
-	const pred = "command IS NOT NULL AND command != ''"
-	return `SELECT session_id FROM events INDEXED BY idx_events_cmd_ts WHERE ` + pred + ` AND ts_unix_ns IS NOT NULL AND ts>=? AND +source='cowrie' AND session_id<>''
-UNION SELECT session_id FROM events INDEXED BY idx_events_legacy_ts WHERE ts_unix_ns IS NULL AND ` + legacyEventTimeSQL + `>=? AND source='cowrie' AND session_id<>'' AND ` + pred,
+	return `SELECT session_id FROM events INDEXED BY idx_events_cmd_ts WHERE ` + replayableCommandPredicate + ` AND ts_unix_ns IS NOT NULL AND ts>=? AND +source='cowrie' AND session_id<>''
+UNION SELECT session_id FROM events INDEXED BY idx_events_legacy_ts WHERE ts_unix_ns IS NULL AND ` + legacyEventTimeSQL + `>=? AND source='cowrie' AND session_id<>'' AND ` + replayableCommandPredicate,
 		[]any{key, key}
 }
 
@@ -171,14 +172,14 @@ func sessionSummaryQuery(since time.Time, minCommands, limit int) (string, []any
 	}
 	query += `SELECT session_id, MAX(src_ip), COALESCE(MAX(CASE WHEN username<>'' THEN username END),''),
   COALESCE(MAX(hassh),''), COALESCE(MAX(ssh_client),''), COALESCE(MAX(actor_id),''),
-  MIN(exact_ts), MAX(exact_ts), COUNT(*), SUM(CASE WHEN COALESCE(command,'')<>'' THEN 1 ELSE 0 END),
+  MIN(exact_ts), MAX(exact_ts), COUNT(*), SUM(CASE WHEN ` + replayableCommandPredicate + ` THEN 1 ELSE 0 END),
   COUNT(*) OVER ()
 FROM w GROUP BY session_id`
 	// HAVING, not WHERE: "has commands" is a property of the whole session.
 	// Filtering rows would drop its login/connect events and corrupt every
 	// other aggregate (event count, start time, username).
 	if minCommands > 0 {
-		query += ` HAVING SUM(CASE WHEN COALESCE(command,'')<>'' THEN 1 ELSE 0 END) >= ?`
+		query += ` HAVING SUM(CASE WHEN ` + replayableCommandPredicate + ` THEN 1 ELSE 0 END) >= ?`
 		args = append(args, minCommands)
 	}
 	query += ` ORDER BY MAX(exact_ts) DESC, session_id ASC`
@@ -195,7 +196,7 @@ func (s *Store) countSessionsSince(since time.Time, minCommands int) (int, error
 	window, args := sessionWindow(since)
 	query := `WITH w AS (` + window + `) SELECT COUNT(*) FROM (SELECT session_id FROM w GROUP BY session_id`
 	if minCommands > 0 {
-		query += ` HAVING SUM(CASE WHEN COALESCE(command,'')<>'' THEN 1 ELSE 0 END) >= ?`
+		query += ` HAVING SUM(CASE WHEN ` + replayableCommandPredicate + ` THEN 1 ELSE 0 END) >= ?`
 		args = append(args, minCommands)
 	}
 	query += `)`
@@ -220,7 +221,7 @@ func (s *Store) stampFirstCommands(ctx context.Context, since time.Time, sums []
 	}
 	// Pinned legacy branch for the same reason as sessionWindow.
 	window, args := globalEventTimeBranches("id,session_id,command", &since,
-		"source='cowrie' AND kind='command' AND COALESCE(command,'')<>'' AND session_id IN ("+strings.Join(placeholders, ",")+")", ids)
+		"source='cowrie' AND "+replayableCommandPredicate+" AND session_id IN ("+strings.Join(placeholders, ",")+")", ids)
 	rows, err := s.db.QueryContext(ctx, `WITH w AS (`+window+`)
 SELECT session_id, command FROM (
   SELECT session_id, command, ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY exact_ts ASC, id ASC) AS rn FROM w
