@@ -2,6 +2,7 @@ package web
 
 import (
 	"embed"
+	"html/template"
 	"io"
 	"net/http"
 	"strings"
@@ -29,6 +30,11 @@ var indexHTML string
 
 //go:embed intel.html
 var intelHTML string
+
+//go:embed sign-in.html
+var signInFS embed.FS
+
+var signInPage = template.Must(template.ParseFS(signInFS, "sign-in.html"))
 
 //go:embed themes.css
 var themesCSS []byte

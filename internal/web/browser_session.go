@@ -111,7 +111,7 @@ func (s *Server) requirePageAuth(w http.ResponseWriter, r *http.Request) bool {
 	if expected.token == "" || matchDashboardToken(dashboardHeaderToken(r), expected.token) || expected.hasSession(r) {
 		return true
 	}
-	writeDashboardSignIn(w, r)
+	s.writeDashboardSignIn(w, r)
 	return false
 }
 
@@ -142,14 +142,14 @@ func (s *Server) signInDashboard(w http.ResponseWriter, r *http.Request, expecte
 		return
 	}
 	if !matchDashboardToken(r.PostForm.Get("token"), expected.token) {
-		writeDashboardSignIn(w, r)
+		s.writeDashboardSignIn(w, r)
 		return
 	}
 	expected.writeSession(w, secure)
 	http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
 }
 
-func writeDashboardSignIn(w http.ResponseWriter, r *http.Request) {
+func (s *Server) writeDashboardSignIn(w http.ResponseWriter, r *http.Request) {
 	action := "/"
 	if r.URL.Path == "/intel" {
 		action = "/intel"
@@ -160,5 +160,10 @@ func writeDashboardSignIn(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "same-origin")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusUnauthorized)
-	_, _ = io.WriteString(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Sign in · ShardLure</title><main><h1>Sign in to ShardLure</h1><form method="post" action="`+action+`"><label>Dashboard token <input name="token" type="password" autocomplete="current-password" required></label> <button type="submit">Sign in</button></form></main></html>`)
+	// Only a fixed local form target and a normalized palette reach the public
+	// template. Do not pass the request, settings snapshot, or dashboard data.
+	_ = signInPage.Execute(w, struct{ Action, Theme string }{
+		Action: action,
+		Theme:  effectiveTheme(s.keys.Get(settings.KeyUITheme), s.keys.Get(settings.KeyUIMode)),
+	})
 }
