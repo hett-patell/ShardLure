@@ -129,6 +129,8 @@ type Server struct {
 	bazaarMu     sync.Mutex
 	lastBazaarAt time.Time
 	bazaarGate   chan struct{}
+	// Only one on-demand seven-day read snapshot at a time, across all dates.
+	weeklyYieldMu sync.Mutex
 
 	// abuseReportMu + lastAbuseReportAt throttle AbuseIPDB /report POSTs
 	// process-wide, the same defense as bazaar: the per-actor button is
@@ -1081,6 +1083,7 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/intel/payloads/vt/cached", s.guardRead(s.handleIntelPayloadsVTCached))
 	mux.HandleFunc("/api/intel/urlhaus", s.guardRead(s.handleIntelURLhaus))
 	mux.HandleFunc("/api/intel/funnel", s.guardRead(s.handleIntelFunnel))
+	mux.HandleFunc("/api/intel/research/seven-day-yield", s.guard(s.guardRead(s.handleWeeklyYield)))
 	mux.HandleFunc("/api/intel/research/coverage", s.guardRead(s.handleResearchCoverage))
 	mux.HandleFunc("/api/intel/research/outcomes", s.guardRead(s.handleResearchOutcomes))
 	mux.HandleFunc("/api/intel/research/archive", s.guardRead(s.handleResearchArchive))

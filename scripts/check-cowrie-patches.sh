@@ -293,9 +293,10 @@ if any(content.count(bounds[name]) != count for name, count in expected.items())
 collection = string_constants(root / "install/persona/patches/collection-observations.py")
 replace_once(collection_path, collection["OLD"], collection["NEW"], "collection partial")
 
-# The transport half has no SFTP progress hook yet.
+# Patch just the transport's loss handler. This literal pair is enough to
+# construct a mixed state; the full NEW block is computed, not an AST literal.
 deadline = string_constants(root / "install/persona/patches/sftp-upload-deadline.py")
-replace_once(deadline_path, deadline["OLD"], deadline["NEW"], "SFTP deadline partial")
+replace_once(deadline_path, deadline["OLD_LOST"], deadline["NEW_LOST"], "SFTP deadline partial")
 PY
 
 # Every entry point must reject extra or misplaced arguments rather than
@@ -717,4 +718,4 @@ if [[ "$drifted_after" != "$drifted_before" ]]; then
   exit 1
 fi
 
-echo "[cowrie-patches] pin, $partial_checks partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, collection observations, SFTP upload deadline and close reason, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"
+echo "[cowrie-patches] pin, $partial_checks partial-state rejections, idempotence, capture, scp-target, collection observations, SFTP upload deadline and close reason, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"

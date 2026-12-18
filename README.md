@@ -86,6 +86,8 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 
 ### Intel → Research
 
+- **Seven-day intel yield:** Run a read-only UTC report for access by listener, collector coverage, upload/archive outcomes, first-retained hashes, and local provider receipts. It keeps missing evidence separate from zero. [Report guide and CLI](docs/intel-yield.md).
+
 - **Collection coverage:** `live` records five-minute coverage buckets for 21 days. Cowrie coverage means ShardLure could read the configured log; journal coverage reflects the follower. Neither proves the listener was reachable. A known collection failure is a gap; an unobserved interval is unknown. Historical imports do not fill coverage gaps.
 - **SSH session outcomes:** Separate no observed authentication from login attempts that did not succeed. See explicit exec, shell and SFTP requests after login and open a session to compare upload outcomes with its archive jobs. A missing request or outcome is unknown; an SFTP close does not prove the whole file arrived. These extra observations require the collection instrumentation included in the full Cowrie persona patch workflow.
 - **Upload completeness and archive integrity:** Compare explicit SCP and SFTP outcomes by UTC day, upload archive-job states (including discovery errors and missing jobs), and ELF truncation in a bounded sample of recent Cowrie archives. The sample splits distinct hashes by exact retained upload/download event links, or unknown; it is not a transfer success rate. SFTP close, missing observations, unreadable files and unsupported formats are not proof of completeness. No file runs and no service is contacted.
@@ -132,7 +134,7 @@ installed.
 | v1.x | not pinned (Cowrie's `main` at install time) | — |
 | v2.0.0 – v2.10.1 | v3.0.8 | `65ded95b2d2b6555be8e4eb95315036a4db361f9` |
 | v2.11.0 – v2.13.0 | v3.1.1 | `c17c9b73d6af0972334ea1e90b20d974cb24eeca` |
-| v3.0.0 – v3.2.0 | v3.1.8 | `183a3b1bc361bb941e1d54874922399baac42af0` |
+| v3.0.0 – v3.3.0 | v3.1.8 | `183a3b1bc361bb941e1d54874922399baac42af0` |
 | Unreleased | v3.1.12 | `484021d30e339b248421a1d68073534256a218c6` |
 
 Cowrie v3.1.12 handles negated shell conditions (`if ! ...`), pipeline

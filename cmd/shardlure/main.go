@@ -70,6 +70,13 @@ func main() {
 	if err != nil {
 		fatal(err)
 	}
+	// Reporting must not run the normal writable boot path or load provider keys.
+	if args[0] == "intel-yield" {
+		if err := runIntelYield(ctx, cfg.DBPath(), args[1:], time.Now(), os.Stdout); err != nil {
+			fatal(err)
+		}
+		return
+	}
 	if args[0] == "canary-webhook" {
 		if err := runCanaryWebhook(ctx, cfg, args[1:], os.Getenv, os.Stdout); err != nil {
 			fatal(err)
@@ -773,6 +780,7 @@ Usage:
   shardlure scripts --rebuild
   shardlure reclassify cowrie [--dry-run]
   shardlure dashboard
+  shardlure intel-yield [--end-exclusive YYYY-MM-DD]  (read-only JSON; seven complete UTC days)
   shardlure web [:8080] [--tailscale]
   shardlure live [:8080] [--cowrie=/path/cowrie.json] [--interval=5s] [--no-journal] [--tailscale]
 	  shardlure canary-webhook [127.0.0.1:19092]  (opt-in canary receipt listener)

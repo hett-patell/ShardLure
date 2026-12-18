@@ -1704,6 +1704,19 @@
     <p class="view-intro">Inspect what this sensor actually observed and where it has no evidence. Research views do not change campaigns, block traffic or submit reports. Windowed studies use at most seven days.</p>
     <section class="intel-section" aria-labelledby="research-measurement">
       <h2 id="research-measurement">Measurement</h2>
+      <details class="panel research-detail" id="research-weekly-yield">
+        <summary>Seven-day intel yield</summary>
+        <p class="research-note">See how Cowrie connections became retained evidence and what the local provider ledgers recorded. This operator-only report uses seven complete UTC days, independent of the dashboard time filter. It does not open files, contact providers or submit evidence.</p>
+        <form class="research-form" id="weekly-yield-form">
+          <label for="weekly-yield-end">End date, excluded (UTC)
+            <input type="date" id="weekly-yield-end" aria-describedby="weekly-yield-hint">
+          </label>
+          <button class="cm-btn" type="submit">Run report</button>
+        </form>
+        <p class="research-note" id="weekly-yield-hint">Leave blank for the last seven complete days. To include December 11–17, choose December 18.</p>
+        <p role="status" aria-atomic="true"></p>
+        <div class="research-result"></div>
+      </details>
       <details class="panel research-detail" data-research-view="coverage">
         <summary>Collection coverage and configuration</summary>
         <p class="research-note">Quiet collection, confirmed collection failures and unobserved time are different.</p>

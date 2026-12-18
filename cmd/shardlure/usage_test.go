@@ -22,6 +22,7 @@ func TestUsageDocumentsEveryDispatchedCommand(t *testing.T) {
 		"actor show",
 		"reclassify",
 		"dashboard",
+		"intel-yield",
 		"web",
 		"live",
 		"run",

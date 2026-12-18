@@ -75,23 +75,8 @@ type ResearchUploadCount struct {
 // ResearchUploadDiagnostics groups the exact half-open window by UTC day.
 // Zero observations produce no row; this is not a collection coverage claim.
 func (s *Store) ResearchUploadDiagnostics(ctx context.Context, since, until time.Time) ([]ResearchUploadCount, error) {
-	uploads, args := globalEventTimeBranches("id", &since, "+source='cowrie' AND +kind='file_upload'", nil)
-	args = append(args, formatFixedUTC(until), formatFixedUTC(since), formatFixedUTC(until))
-	rows, err := s.db.QueryContext(ctx, `WITH uploads AS (`+uploads+`)
-SELECT substr(exact_ts,1,10) AS day, '' AS protocol,
-  COALESCE(j.state,CASE WHEN d.event_id IS NULL THEN 'no job' ELSE 'discovery rejected' END) AS state,
-  COALESCE(j.reason,d.reason,'') AS reason, COUNT(*)
-FROM uploads u
-LEFT JOIN capture_file_jobs j ON j.event_id=u.id
-LEFT JOIN capture_discovery_errors d ON d.event_id=u.id
-WHERE exact_ts<?
-GROUP BY 1,3,4
-UNION ALL
-SELECT substr(ts,1,10), value, `+researchTransferDisplayOutcome+`, '', COUNT(*)
-FROM research_sensor_evidence
-WHERE ts>=? AND ts<? AND kind='transfer'
-GROUP BY substr(ts,1,10),value,`+researchTransferDisplayOutcome+`
-ORDER BY 1 DESC,2,3,4`, args...)
+	query, args := researchUploadDiagnosticsQuery(since, until)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -105,6 +90,30 @@ ORDER BY 1 DESC,2,3,4`, args...)
 		out = append(out, count)
 	}
 	return out, rows.Err()
+}
+
+func researchUploadDiagnosticsQuery(since, until time.Time) (string, []any) {
+	// A report week can contain tens of thousands of ordinary login events but
+	// only a handful of uploads. Keep kind indexable so the native branch
+	// seeks (file_upload, time range); the legacy branch still uses its
+	// partial index and exact timestamp parser.
+	uploads, args := globalEventTimeBranches("id", &since, "+source='cowrie' AND kind='file_upload'", nil)
+	args = append(args, formatFixedUTC(until), formatFixedUTC(since), formatFixedUTC(until))
+	return `WITH uploads AS (` + uploads + `)
+SELECT substr(exact_ts,1,10) AS day, '' AS protocol,
+  COALESCE(j.state,CASE WHEN d.event_id IS NULL THEN 'no job' ELSE 'discovery rejected' END) AS state,
+  COALESCE(j.reason,d.reason,'') AS reason, COUNT(*)
+FROM uploads u
+LEFT JOIN capture_file_jobs j ON j.event_id=u.id
+LEFT JOIN capture_discovery_errors d ON d.event_id=u.id
+WHERE exact_ts<?
+GROUP BY 1,3,4
+UNION ALL
+SELECT substr(ts,1,10), value, ` + researchTransferDisplayOutcome + `, '', COUNT(*)
+FROM research_sensor_evidence
+WHERE ts>=? AND ts<? AND kind='transfer'
+GROUP BY substr(ts,1,10),value,` + researchTransferDisplayOutcome + `
+ORDER BY 1 DESC,2,3,4`, args
 }
 
 // ResearchHourYield contains aggregate evidence counts, never identifiers.
