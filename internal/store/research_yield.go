@@ -15,7 +15,9 @@ type ArchiveSample struct {
 	Direction PayloadTransferDirection // exact retained event links, not protocol attribution
 }
 
-const researchArchivePredicate = `origin='cowrie_file_download' AND status='fetched'
+// The file-inspection sample is event-origin history, not the first-retained
+// yield metric below. Its linked directions are intentionally event-scoped.
+const researchSampleArchivePredicate = `origin='cowrie_file_download' AND status='fetched'
 AND local_path<>'' AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'`
 
 // ResearchArchiveSamples returns newest distinct Cowrie archive hashes by
@@ -26,7 +28,7 @@ func (s *Store) ResearchArchiveSamples(ctx context.Context, since, until time.Ti
 	rows, err := s.db.QueryContext(ctx, `WITH eligible AS MATERIALIZED (
   SELECT id,sha256,size_bytes,created_at,url
   FROM artifacts INDEXED BY idx_artifacts_created
-  WHERE created_at>=? AND created_at<? AND `+researchArchivePredicate+`
+  WHERE created_at>=? AND created_at<? AND `+researchSampleArchivePredicate+`
 ), recent AS (
   SELECT sha256,size_bytes,created_at,id,
     ROW_NUMBER() OVER (PARTITION BY sha256 ORDER BY created_at DESC,id DESC) AS rank
@@ -132,13 +134,8 @@ func (s *Store) ResearchHourYieldBetween(ctx context.Context, since, until time.
 	if !until.After(since) || until.Sub(since) > ResearchCoverageMaxWindow {
 		return nil, ErrResearchCoverageWindow
 	}
-	archive := `SELECT substr(first_archive,1,13) AS hour,COUNT(*) AS new_archive,0 AS bazaar,0 AS urlhaus,0 AS threatfox FROM (
-  SELECT sha256, MIN(created_at) AS first_archive
-  FROM artifacts WHERE created_at>=?1 AND created_at<?2 AND ` + researchArchivePredicate + `
-  GROUP BY sha256
-) a WHERE NOT EXISTS (
- SELECT 1 FROM artifacts WHERE sha256=a.sha256 AND created_at<?1 AND ` + researchArchivePredicate + `
-) GROUP BY hour`
+	archive := `SELECT substr(first_at,1,13) AS hour,COUNT(*) AS new_archive,0 AS bazaar,0 AS urlhaus,0 AS threatfox
+ FROM (` + firstRetainedCowrieArchivesSQL + `) GROUP BY hour`
 	ledger := func(id submissionLedger, verdict, fields string) string {
 		d := submissionLedgers[id]
 		return `SELECT substr(mark,1,13),` + fields + ` FROM (
@@ -151,7 +148,7 @@ func (s *Store) ResearchHourYieldBetween(ctx context.Context, since, until time.
 		` UNION ALL `+ledger(bazaarLedger, `response_status='inserted'`, `0,COUNT(*),0,0`)+
 		` UNION ALL `+ledger(urlhausLedger, `status IN ('ok','submitted')`, `0,0,COUNT(*),0`)+
 		` UNION ALL `+ledger(threatfoxLedger, `status IN ('ok','submitted')`, `0,0,0,COUNT(*)`)+
-		`) GROUP BY hour ORDER BY hour`, captureTime(since), captureTime(until))
+		`) GROUP BY hour ORDER BY hour`, firstRetainedArchiveArgs(since, until)...)
 	if err != nil {
 		return nil, err
 	}

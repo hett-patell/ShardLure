@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 if __package__:
@@ -36,6 +37,7 @@ COWRIE_LOG = COWRIE_HOME / "var/log/cowrie/cowrie.json"
 COWRIE_USER = os.environ.get("COWRIE_USER", "cowrie")
 COWRIE_REPOSITORY = "https://github.com/cowrie/cowrie.git"
 COWRIE_PIN_FILE = ROOT / "install" / "cowrie.commit"
+COWRIE_PATCH_DIGESTS = ROOT / "install" / "cowrie-patched.json"
 BIN_DIR = Path("/usr/local/bin")
 SYSTEMD_DIR = Path("/etc/systemd/system")
 
@@ -2343,16 +2345,20 @@ def cmd_cowrie_upgrade() -> None:
         pin = read_cowrie_pin(COWRIE_PIN_FILE)
     except (OSError, ValueError) as exc:
         die(f"cannot load tested Cowrie commit: {exc}")
-    if not (COWRIE_HOME / ".git").is_dir():
-        die(f"no Cowrie checkout at {COWRIE_HOME}; `run` installs one. Nothing was changed")
-    current = cowrie_checkout_head(COWRIE_HOME)
-    if current == pin:
-        log(f"Cowrie at {COWRIE_HOME} is already the tested commit {pin}; nothing to move")
-        return
     try:
         account = pwd.getpwnam(COWRIE_USER)
-    except KeyError:
-        die(f"Cowrie account {COWRIE_USER} does not exist. Nothing was changed")
+        owners = installer_safety._cowrie_data_owners(DATA_DIR, account)
+        with installer_safety.directory(COWRIE_HOME / ".git", owners=owners):
+            current = cowrie_checkout_head(COWRIE_HOME)
+        if not re.fullmatch(r"[0-9a-f]{40}", current):
+            raise ValueError("invalid Cowrie checkout HEAD")
+        if current == pin:
+            installer_safety.verify_cowrie_runtime(COWRIE_HOME, owners)
+            installer_safety.verify_cowrie_patches(COWRIE_HOME, pin, COWRIE_PATCH_DIGESTS, owners)
+            log(f"Cowrie at {COWRIE_HOME} matches the tested pin and patched sources; runtime files present. No changes made")
+            return
+    except (OSError, ValueError, KeyError) as exc:
+        die(f"cannot verify Cowrie checkout/runtime: {exc}. Inspect the installation against the release; nothing was changed")
     honeypot, admin, dash = load_ports_from_config()
     aside = COWRIE_HOME.with_name(f"{COWRIE_HOME.name}.{current[:12]}")
     if aside.exists() or aside.is_symlink():
@@ -2365,7 +2371,6 @@ def cmd_cowrie_upgrade() -> None:
                 state.get("User") != COWRIE_USER or state.get("WorkingDirectory") != str(COWRIE_HOME)):
             raise ValueError("expected the loaded Cowrie unit for this installation with no pending daemon reload")
         migration = _legacy_cowrie_unit(unit) if state.get("FragmentPath") == str(unit) else None
-        owners = installer_safety._cowrie_data_owners(DATA_DIR, account)
         base = _cowrie_base_listeners(honeypot, owners)
         managed = cowrie_ports.read(SYSTEMD_DIR)
         listeners = managed or base
@@ -2396,19 +2401,50 @@ def cmd_cowrie_upgrade() -> None:
     # Save them before stopping so a rollback starts with the old helpers.
     try:
         persona_before = _cowrie_persona_files()
+        with installer_safety.directory(COWRIE_HOME, owners=owners) as fd:
+            original = os.fstat(fd)
     except (OSError, ValueError) as exc:
         die(f"cannot save Cowrie startup helpers: {exc}. Nothing was changed")
 
+    # Pre-publish a root-private, fsynced fallback OUTSIDE the service-owned
+    # tree. Even a full disk or a crash while recording per-file exceptions
+    # cannot leave an unexplained failed tree with cutover-only evidence.
+    token = uuid.uuid4().hex
+    failed = COWRIE_HOME.with_name(f"{COWRIE_HOME.name}.failed-{pin[:12]}-{time.strftime('%Y%m%d%H%M%S')}-{token[:12]}")
+    receipt = DATA_DIR.with_name(f"{DATA_DIR.name}.cowrie-recovery-{token}.json")
+    record = {
+        "format": 1, "status": "cutover prepared; outcome not yet recorded",
+        "previous_pin": current, "requested_pin": pin, "live_tree": str(COWRIE_HOME),
+        "previous_tree": str(aside), "previous_identity": {"device": original.st_dev, "inode": original.st_ino},
+        "failed_tree": str(failed),
+        "directories": installer_safety.COWRIE_STATE_DIRS,
+        "instructions": "Keep the named trees and your pre-upgrade backup. Confirm which checkout is active and that "
+                        "the failed Cowrie is stopped. Inspect the listed output directories and any .shardlure-hold-* "
+                        "directories in the failed tree offline, without following links or executing captures. "
+                        "Compare conflicting regular files by hash and their ingest checkpoints against the restored "
+                        "sensor. Files already moved keep their original inodes. Stage only verified missing bytes "
+                        "under separate names offline; do not overwrite live files or replay/import the whole tree.",
+    }
+    try:
+        installer_safety.atomic_create(receipt, json.dumps(record, indent=2).encode())
+        receipt_info = receipt.lstat()
+    except (OSError, ValueError) as exc:
+        die(f"cannot create durable Cowrie recovery record ({exc}); nothing was stopped")
     if run(["systemctl", "stop", "cowrie.service"]).returncode != 0:
-        die("cannot stop cowrie.service; the checkout was not changed")
+        die(f"cannot stop cowrie.service; the checkout was not changed. Recovery record: {receipt}")
     log(f"moving Cowrie {current[:12]} to {pin[:12]}; the old tree is kept at {aside}")
     tree_moved = unit_attempted = start_attempted = False
-    moved: list[tuple[str, str]] = []
+    replacement = None
+    moved = []
     try:
-        os.rename(COWRIE_HOME, aside)
+        installer_safety.relocate_cowrie_tree(COWRIE_HOME, aside, owners, expected=original)
         tree_moved = True
         install_cowrie(honeypot, interface=listeners.host)
-        installer_safety.carry_cowrie_state(aside, COWRIE_HOME, COWRIE_USER, moved)
+        with installer_safety.directory(COWRIE_HOME, owners=owners) as fd:
+            replacement = os.fstat(fd)
+        record["replacement_identity"] = {"device": replacement.st_dev, "inode": replacement.st_ino}
+        installer_safety.carry_cowrie_state(
+            aside, COWRIE_HOME, COWRIE_USER, moved, identities=(original, replacement))
         installer_safety.prepare_cowrie_tree(DATA_DIR, COWRIE_USER)
         if migration:
             old_unit, new_unit, mode = migration
@@ -2425,9 +2461,14 @@ def cmd_cowrie_upgrade() -> None:
         try:
             if start_attempted:
                 run(["systemctl", "stop", "cowrie.service"]).check_returncode()
-            if tree_moved:
-                _restore_cowrie_tree(aside, pin, moved)
+            # A completed rename can be followed by an fsync/verification
+            # failure before the caller observes success. Check the inode.
+            if tree_moved or installer_safety.is_cowrie_tree(aside, original, owners):
+                record["review"] = _restore_cowrie_tree(aside, failed, moved, owners, original, replacement,
+                                                      started=start_attempted)
                 _restore_cowrie_persona(persona_before)
+            elif not installer_safety.is_cowrie_tree(COWRIE_HOME, original, owners):
+                raise ValueError("cannot locate the original checkout; refusing to start an unknown tree")
             if unit_attempted:
                 on_disk = installer_safety.read_regular(unit)
                 if on_disk == new_unit:
@@ -2438,11 +2479,23 @@ def cmd_cowrie_upgrade() -> None:
             if was_running:
                 _start_cowrie_and_wait(honeypot, listeners)
         except Exception as rollback:
-            die(f"Cowrie move failed ({exc}); rollback could not finish ({rollback}); inspect {COWRIE_HOME} and {aside}")
-        log("previous Cowrie installation restored")
+            die(f"Cowrie move failed ({exc}); rollback could not finish ({rollback}); see {receipt}")
+        record["status"] = "previous Cowrie restored; inspect retained evidence"
+        try:
+            installer_safety.atomic_create(receipt, json.dumps(record, indent=2).encode(), replace=receipt_info)
+        except (OSError, ValueError) as report_error:
+            log(f"could not finalize the recovery record ({report_error}); the pre-cutover instructions are at {receipt}")
+        count = record.get("review", {}).get("count", 0)
+        log(f"previous Cowrie installation restored; {count} recovery notes. See {receipt}")
         if isinstance(exc, (OSError, ValueError, RuntimeError, subprocess.SubprocessError)):
-            die(f"Cowrie move failed ({exc}); the previous Cowrie is back in place")
+            die(f"Cowrie move failed ({exc}); the previous Cowrie is back in place. Recovery record: {receipt}")
         raise
+    # No recovery action remains after a verified cutover. Never unlink a
+    # replaced receipt or touch paths read from its contents.
+    with installer_safety.directory(receipt.parent) as parent:
+        if installer_safety.same_object(receipt_info, os.stat(receipt.name, dir_fd=parent, follow_symlinks=False)):
+            os.unlink(receipt.name, dir_fd=parent)
+            os.fsync(parent)
     log(f"Cowrie {pin[:12]} installed with the persona and patches; its logs, downloads, TTY logs, "
         "userdb.txt, sensor uuid and host keys came from the old tree")
     log(f"keep {aside} until the new Cowrie is verified; edits to its etc/cowrie.cfg were not carried over")
@@ -2471,14 +2524,31 @@ def _restore_cowrie_persona(previous: dict[str, bytes]) -> None:
             os.fsync(fd)
 
 
-def _restore_cowrie_tree(aside: Path, pin: str, moved: list[tuple[str, str]]) -> None:
+def _restore_cowrie_tree(aside, failed, moved, owners, original, replacement, *, started):
     log(f"Cowrie move failed; restoring the previous tree from {aside}")
-    installer_safety.return_cowrie_state(aside, COWRIE_HOME, COWRIE_USER, moved)
-    if COWRIE_HOME.exists() or COWRIE_HOME.is_symlink():
-        failed = COWRIE_HOME.with_name(f"{COWRIE_HOME.name}.failed-{pin[:12]}-{time.strftime('%Y%m%d%H%M%S')}")
-        os.rename(COWRIE_HOME, failed)
-        log(f"the incomplete {pin[:12]} tree is kept at {failed}")
-    os.rename(aside, COWRIE_HOME)
+    review = {"count": 0, "entries": []}
+    if not installer_safety.is_cowrie_tree(aside, original, owners):
+        raise ValueError("unrecognized previous Cowrie tree; refusing to publish it")
+    # Detach first: only the original replacement directory may be scanned.
+    # An unexpected entry (including a link) is parked as an opaque object,
+    # never followed; a vanished/replaced tree is not a clean reconciliation.
+    parked = installer_safety.park_cowrie_replacement(COWRIE_HOME, failed, owners, replacement)
+    if parked != "absent":
+        log(f"the replacement entry is kept at {failed}")
+    if moved or started:
+        if parked != "identified":
+            review = {"count": 1, "entries": [{"reason": "replacement directory missing or changed; locate its "
+                                                         "recorded device/inode offline or consult the pre-upgrade backup"}]}
+        else:
+            try:
+                review = installer_safety.return_cowrie_state(
+                    aside, failed, COWRIE_USER, moved, identities=(original, replacement), started=started)
+            except (OSError, ValueError, KeyError) as exc:
+                detail = exc.strerror if isinstance(exc, OSError) else str(exc)
+                review = {"count": 1, "entries": [{"reason": f"automatic reconciliation incomplete ({detail}); "
+                                                             "review all output directories on the recorded tree"}]}
+    installer_safety.relocate_cowrie_tree(aside, COWRIE_HOME, owners, expected=original)
+    return review
 
 
 def restore_sshd() -> set[int]:

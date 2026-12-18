@@ -53,30 +53,64 @@ func (s *Store) RecordListenerHealth(ctx context.Context, samples []ListenerHeal
 	if len(samples) == 0 {
 		return nil
 	}
-	if len(samples) > 9 {
+	return s.RecordClosedListenerHealth(ctx, [][]ListenerHealthSample{samples}, false)
+}
+
+// At ten-second cadence a 5-minute bracket normally has about 30 groups.
+// Bound both write work and pending memory even on clock anomalies or a
+// burst of sampler ticks.
+const (
+	ListenerHealthMaxGroups = 64
+	ListenerHealthMaxPorts  = 9 // managed primary plus up to eight optional endpoints
+)
+
+// RecordClosedListenerHealth commits a whole bracket in one transaction. A
+// failed later group must roll back the earlier ones, including any sample
+// within the closing-edge grace that otherwise might already certify a port.
+// uncertain invalidates known rows without inventing a time or configured port
+// for a probe whose evidence was unavailable or straddled the UTC boundary.
+func (s *Store) RecordClosedListenerHealth(ctx context.Context, groups [][]ListenerHealthSample, uncertain bool) error {
+	if len(groups) == 0 {
+		return nil
+	}
+	if len(groups) > ListenerHealthMaxGroups {
 		return errListenerHealthSample
 	}
-	tick := samples[0].At.UTC().Unix()
-	var ports [9]int
-	for i, x := range samples {
-		if x.At.UTC().Unix() != tick || tick <= 0 || x.Port < 1 || x.Port > 65535 ||
-			x.State < ListenerBindUnknown || x.State > ListenerBindVerified ||
-			!listenerHealthFenceValid(x.Recorder) || !listenerHealthFenceValid(x.Generation) ||
-			x.State == ListenerBindVerified && x.Generation == "unavailable" ||
-			slices.Contains(ports[:i], x.Port) {
+	var bucket int64
+	for index, samples := range groups {
+		if len(samples) == 0 || len(samples) > ListenerHealthMaxPorts {
 			return errListenerHealthSample
 		}
-		ports[i] = x.Port
+		tick := samples[0].At.UTC().Unix()
+		if index == 0 {
+			bucket = researchCoverageBucketStart(samples[0].At)
+		}
+		if tick <= 0 || researchCoverageBucketStart(samples[0].At) != bucket {
+			return errListenerHealthSample
+		}
+		var ports [ListenerHealthMaxPorts]int
+		for i, x := range samples {
+			if x.At.UTC().Unix() != tick || x.Port < 1 || x.Port > 65535 ||
+				x.State < ListenerBindUnknown || x.State > ListenerBindVerified ||
+				!listenerHealthFenceValid(x.Recorder) || !listenerHealthFenceValid(x.Generation) ||
+				x.State == ListenerBindVerified && x.Generation == "unavailable" ||
+				slices.Contains(ports[:i], x.Port) {
+				return errListenerHealthSample
+			}
+			ports[i] = x.Port
+		}
 	}
-	s.onceListenerHealth.Do(func() { _, s.errListenerHealth = s.execWrite(listenerHealthDDL) })
-	if s.errListenerHealth != nil {
-		return s.errListenerHealth
+	if err := s.ensureCoverageTable(ctx, &s.listenerHealthReady, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, listenerHealthDDL)
+		return err
+	}); err != nil {
+		return err
 	}
-	const upsert = `INSERT INTO listener_health(bucket,port,state,epoch,recorder,generation,samples,first_at,last_at,max_gap)
- VALUES(?,?,?,?,?,?,1,?,?,0)
+	const upsert = `INSERT INTO listener_health(bucket,port,state,epoch,recorder,generation,samples,first_at,last_at,max_gap,mixed)
+ VALUES(?,?,?,?,?,?,1,?,?,0,?)
  ON CONFLICT(bucket,port) DO UPDATE SET
  samples=listener_health.samples+CASE WHEN excluded.last_at>listener_health.last_at THEN 1 ELSE 0 END,
- mixed=MAX(listener_health.mixed, excluded.state<>listener_health.state OR excluded.epoch<>listener_health.epoch
+ mixed=MAX(listener_health.mixed, excluded.mixed, excluded.state<>listener_health.state OR excluded.epoch<>listener_health.epoch
   OR excluded.recorder<>listener_health.recorder OR excluded.generation<>listener_health.generation
   OR excluded.last_at<listener_health.last_at),
  max_gap=MAX(listener_health.max_gap,excluded.last_at-listener_health.last_at),
@@ -87,14 +121,13 @@ func (s *Store) RecordListenerHealth(ctx context.Context, samples []ListenerHeal
 			return err
 		}
 		defer stmt.Close()
-		for _, x := range samples {
-			epoch, ok := NormalizeResearchTag(x.Epoch)
-			if !ok {
-				epoch = ""
-			}
-			bucket := tick - tick%ResearchCoverageBucketSeconds
-			if _, err := stmt.ExecContext(ctx, bucket, x.Port, x.State, epoch, x.Recorder, x.Generation, tick, tick); err != nil {
-				return err
+		for _, samples := range groups {
+			tick := samples[0].At.UTC().Unix()
+			for _, x := range samples {
+				epoch, _ := NormalizeResearchTag(x.Epoch)
+				if _, err := stmt.ExecContext(ctx, bucket, x.Port, x.State, epoch, x.Recorder, x.Generation, tick, tick, uncertain); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

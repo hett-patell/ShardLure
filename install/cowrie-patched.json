@@ -1,0 +1,27 @@
+{
+  "pin": "484021d30e339b248421a1d68073534256a218c6",
+  "files": {
+    "src/cowrie/commands/awk.py": "a52a6fcba79ea49f4c4ff3c28f70eb027b26d37f64de74c945d7f33af96b39bd",
+    "src/cowrie/commands/base.py": "0ea73ad47e4097e9e5c1702acc138437db2a3b76706f7b2f9867f531df1eb2c3",
+    "src/cowrie/commands/busybox.py": "b23c146471608aacf0a2969da7c22709153ee0af3c9db8fbd9cd52a2db0ee82a",
+    "src/cowrie/commands/command.py": "5619345f315a681b89d11a9aa7813e34f6b0e0e26e5d7eac4005179117323d86",
+    "src/cowrie/commands/crontab.py": "bc0033c7bbb5ec1e8d6bd9fbbb2389b397bbb0a800efa0c32f031bf3ff8db767",
+    "src/cowrie/commands/free.py": "ffe626574c88882961020e8791a5c1d2a7bddf63cd6e4e78bd49a76335a4ef4e",
+    "src/cowrie/commands/grep.py": "86eb363c092d46a7d05a4c979a776e5b3d438d8c969a25f52f17f94ec1326afd",
+    "src/cowrie/commands/last.py": "3ab3c44ef5d0dd988600aec91031f04d20ae3153cea839d7e16cc391bbc93ba8",
+    "src/cowrie/commands/ls.py": "5e5e421da3a3bff68a1415485fbfbc070672a91c4e42df8a4d90f57774e7bc78",
+    "src/cowrie/commands/lspci.py": "11c4ea8573f12d9b50fbb1308e65bc0251773111c8700457e271beb8deb8487b",
+    "src/cowrie/commands/python.py": "348dcb1bc7395353546ee3b083b620b61fb477d76abaf168a291e927f38793ba",
+    "src/cowrie/commands/scp.py": "3c7d9ff78030cef4d2630966affcbc3b79ced643b35a27aad93c52492997d0a7",
+    "src/cowrie/commands/uname.py": "981b9e7c6e1c799b1c51033a099e7d3468d74a9b7f295933c4b2a2fbe356c5bc",
+    "src/cowrie/commands/uptime.py": "6b037a1e44a5fcf1f5bf6053901a0f2ef962a3e79e83f81ce474107b9779e778",
+    "src/cowrie/commands/which.py": "1864dbc734ffc1a25fe4c95d4c4b93b346bfeedbb399c90fd3225a85d7ac5ff1",
+    "src/cowrie/shell/bashparse.py": "04a836ca175db3374ac0e3710a3ca557ea8753237d7c27292eaaa9980553158c",
+    "src/cowrie/shell/filetransfer.py": "14541e24acb888af426bc5cb691ad82d958fc67a9a3ff1783c01d093254ab0ad",
+    "src/cowrie/shell/fs.py": "254037cef2e67e8f870c3ff6736d39af93963874dfcac8cba51e2752161b8da8",
+    "src/cowrie/shell/protocol.py": "94c669f890775e58631cbe825aea9d0c16cb622420f080dd98e60f17117da7b0",
+    "src/cowrie/shell/script.py": "11e4bee54177865db246446a80287923b75cff1e02e1b1a24d014bbfc63bd680",
+    "src/cowrie/ssh/session.py": "bd9d74ca43c9e0c6bcb5551e7e8615116c1707420911b1e79ed911acbb4799d6",
+    "src/cowrie/ssh/transport.py": "52db972b04775179cb9980c93a310b7541affe87a5035aa5640a7dd323332baf"
+  }
+}

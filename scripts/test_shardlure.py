@@ -9,6 +9,7 @@ import os
 import pwd
 import re
 import grp
+import hashlib
 import shlex
 import shutil
 import signal
@@ -289,7 +290,7 @@ class CowrieUpgradeTests(unittest.TestCase):
         return home
 
     def _upgrade(self, data: Path, head: str, install, handoff=None, *, unit=None,
-                 initial="active", failure=None, environment="") -> list:
+                 initial="active", failure=None, environment="", replacement=None) -> list:
         self.calls = []
         starts = 0
         reads = 0
@@ -300,6 +301,8 @@ class CowrieUpgradeTests(unittest.TestCase):
             rc, out = 0, ""
             if args[:2] == ["systemctl", "start"]:
                 starts += 1
+                if starts == 1 and replacement:
+                    replacement()
                 reads = 0
                 rc = int(starts == 1 and failure == "start")
             elif args[:2] == ["systemctl", "show"]:
@@ -330,6 +333,7 @@ class CowrieUpgradeTests(unittest.TestCase):
 
         with (mock.patch.object(shardlure, "DATA_DIR", data),
               mock.patch.object(shardlure, "COWRIE_HOME", data / "cowrie"),
+              mock.patch.object(shardlure, "COWRIE_PATCH_DIGESTS", data.parent / "expected.json", create=True),
               mock.patch.object(shardlure, "SYSTEMD_DIR", unit.parent if unit else data.parent / "units"),
               mock.patch.object(shardlure, "PERSONA_REGEN_LIB", data.parent / "persona"),
               mock.patch.object(shardlure.shutil, "which", return_value="/usr/bin/ss"),
@@ -573,14 +577,286 @@ class CowrieUpgradeTests(unittest.TestCase):
             self.assertEqual((home / "etc/cowrie.cfg").read_text(), self.BASE_CONFIG)
             self.assertEqual([c[1] for c in self.calls], ["show"])
 
-    def test_cowrie_at_the_pin_is_left_alone(self) -> None:
+    def _same_pin_fixture(self, root):
+        data = root / "data"
+        home = self._host(data)
+        (home / "venv/bin").mkdir(parents=True)
+        (home / "venv/bin/python").symlink_to(sys.executable)
+        (home / "venv/bin/twistd").write_text("inert launcher fixture")
+        (home / "venv/bin/twistd").chmod(0o750)
+        (home / "src/cowrie").mkdir(parents=True)
+        (home / "src/cowrie/_version.py").write_text("# generated fixture")
+        files = {}
+        for rel in ("src/cowrie/first.py", "src/cowrie/second.py"):
+            (home / rel).write_bytes(b"# patched fixture")
+            files[rel] = hashlib.sha256(b"# patched fixture").hexdigest()
+        (root / "expected.json").write_text(json.dumps({"pin": EXPECTED_PIN, "files": files}))
+        return data, home
+
+    def test_cowrie_at_the_pin_is_left_alone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data, home = self._same_pin_fixture(Path(tmp))
+            before = {p: p.lstat() for p in home.rglob("*")}
+            calls = self._upgrade(data, EXPECTED_PIN, lambda *a, **kw: self.fail("installed over the pin"))
+            self.assertEqual(calls, [])  # no service or runtime process
+            self.assertEqual(sorted(p.name for p in data.iterdir()), ["cowrie"])
+            self.assertEqual(before.keys(), set(home.rglob("*")))
+            for path, info in before.items():
+                self.assertEqual((info.st_ino, info.st_mtime_ns), (path.lstat().st_ino, path.lstat().st_mtime_ns))
+
+    def test_same_pin_rejects_incomplete_runtime_or_patch_set_without_changes(self):
+        for case in ("pristine", "partial", "missing-runtime", "manifest-pin", "linked-target"):
+            with self.subTest(case), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                data, home = self._same_pin_fixture(root)
+                first, second = (home / "src/cowrie" / name for name in ("first.py", "second.py"))
+                if case == "pristine":
+                    first.write_bytes(b"pristine")
+                    second.write_bytes(b"pristine")
+                elif case == "partial":
+                    second.write_bytes(b"pristine")
+                elif case == "missing-runtime":
+                    (home / "venv/bin/twistd").unlink()
+                elif case == "linked-target":
+                    second.unlink()
+                    second.symlink_to(first)
+                else:
+                    manifest = root / "expected.json"
+                    manifest.write_text(manifest.read_text().replace(EXPECTED_PIN, self.OLD))
+                before = {p: p.lstat() for p in home.rglob("*")}
+                with self.assertRaises(SystemExit):
+                    self._upgrade(data, EXPECTED_PIN, lambda *a, **kw: self.fail("changed the install"))
+                self.assertEqual(self.calls, [])
+                self.assertEqual(before.keys(), set(home.rglob("*")))
+                for path, info in before.items():
+                    self.assertEqual((path.lstat().st_ino, path.lstat().st_mtime_ns), (info.st_ino, info.st_mtime_ns))
+
+    def test_rollback_keeps_rotated_log_and_new_download_and_tty_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             data = Path(tmp) / "data"
             home = self._host(data)
-            calls = self._upgrade(data, EXPECTED_PIN, lambda port, **kwargs: self.fail("installed over the pin"))
-            self.assertEqual(calls, [])
-            self.assertEqual(sorted(p.name for p in data.iterdir()), ["cowrie"])
+            active = home / "var/log/cowrie/cowrie.json"
+            rotated = active.with_name("cowrie.json.2026-12-18")
+            download = home / "var/lib/cowrie/downloads" / ("a" * 64)
+            tty = home / "var/lib/cowrie/tty/new-session"
+            original = active.stat().st_ino
+            created = {}
+            def writes():
+                active.rename(rotated)
+                for path, text in ((active, "new log"), (download, "inert download"), (tty, "inert tty")):
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_text(text)
+                    created[path] = path.stat().st_ino
+
+            with self.assertRaises(SystemExit):
+                self._upgrade(data, self.OLD, lambda *a, **kw: self._fresh_tree(home),
+                              failure="start", replacement=writes)
+            self.assertEqual([c[1] for c in self.calls if c[0] == "systemctl" and c[1] != "show"],
+                             ["stop", "start", "stop", "start"])
+            self.assertEqual(rotated.stat().st_ino, original)
+            self.assertEqual(rotated.read_text(), "{}\n")
+            for path, inode in created.items():
+                self.assertEqual(path.stat().st_ino, inode)
+                self.assertEqual(path.stat().st_nlink, 1)
             self.assertEqual((home / "etc/cowrie.cfg").read_text(), self.BASE_CONFIG)
+            failed, = data.glob("cowrie.failed-*")
+            self.assertFalse(any((failed / p.relative_to(home)).exists() for p in (*created, rotated)))
+
+    def test_rollback_records_collisions_and_unexpected_entries_but_restores_sensor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            home = self._host(data)
+            aside = data / f"cowrie.{self.OLD[:12]}"
+            rel = Path("var/lib/cowrie/tty")
+            outside = root / "unrelated"
+            outside.write_bytes(b"untouched")
+            def writes():
+                (aside / rel / "collision").write_bytes(b"keep original")
+                (home / rel / "collision").write_bytes(b"keep failed")
+                (home / rel / "ok").write_bytes(b"also return")
+                (home / rel / "linked").symlink_to(outside)
+                os.link(outside, home / rel / "aliased")
+                os.mkfifo(home / rel / "special")
+                (home / "etc/userdb.txt").write_text("replacement-only identity")
+
+            with self.assertRaises(SystemExit):
+                self._upgrade(data, self.OLD, lambda *a, **kw: self._fresh_tree(home),
+                              failure="start", replacement=writes)
+            self.assertEqual([c[1] for c in self.calls if c[0] == "systemctl" and c[1] != "show"],
+                             ["stop", "start", "stop", "start"])
+            failed, = data.glob("cowrie.failed-*")
+            self.assertEqual((home / rel / "collision").read_bytes(), b"keep original")
+            self.assertEqual((failed / rel / "collision").read_bytes(), b"keep failed")
+            self.assertEqual((home / rel / "ok").read_bytes(), b"also return")
+            self.assertFalse((home / rel / "linked").is_symlink())
+            self.assertTrue((failed / rel / "linked").is_symlink())
+            for name in ("aliased", "special"):
+                self.assertFalse((home / rel / name).exists())
+                self.assertTrue((failed / rel / name).exists())
+            self.assertEqual((home / "etc/userdb.txt").read_text(), "operator\n")
+            self.assertEqual(outside.read_bytes(), b"untouched")
+            receipt, = root.glob("*.cowrie-recovery-*.json")
+            self.assertEqual(receipt.stat().st_mode & 0o777, 0o600)
+            rec = json.loads(receipt.read_bytes())
+            self.assertEqual(rec["failed_tree"], str(failed))
+            self.assertIn("do not", rec["instructions"].lower())
+            self.assertIn("collision", str(rec["review"]))
+            for name in ("linked", "aliased", "special"):
+                self.assertIn(name, str(rec["review"]))
+            # Reconciliation never copies or aliases an already returned file.
+            again = shardlure.installer_safety.return_cowrie_state(
+                home, failed, pwd.getpwuid(os.getuid()).pw_name, [],
+                identities=(home.stat(), failed.stat()), started=True)
+            self.assertEqual(again["count"], 4)
+            self.assertFalse((failed / rel / "ok").exists())
+            self.assertEqual((home / rel / "ok").stat().st_nlink, 1)
+
+    def test_rollback_parks_unexpected_replacement_entry_without_following_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            home = self._host(data)
+            original_inode = home.stat().st_ino
+            misplaced = data / "misplaced-replacement"
+            outside = root / "unrelated-directory"
+            outside.mkdir()
+            sentinel = outside / "sentinel"
+            sentinel.write_bytes(b"unchanged")
+            def unexpected_entry():
+                home.rename(misplaced)
+                home.symlink_to(outside, target_is_directory=True)
+            with self.assertRaises(SystemExit):
+                self._upgrade(data, self.OLD, lambda *a, **kw: self._fresh_tree(home), failure="start",
+                              replacement=unexpected_entry)
+            self.assertFalse(home.is_symlink())
+            self.assertEqual(home.stat().st_ino, original_inode)
+            self.assertEqual((home / "etc/userdb.txt").read_text(), "operator\n")
+            self.assertEqual(sentinel.read_bytes(), b"unchanged")
+            self.assertEqual([c[1] for c in self.calls if c[0] == "systemctl" and c[1] != "show"],
+                             ["stop", "start", "stop", "start"])
+            receipt, = root.glob("*.cowrie-recovery-*.json")
+            rec = json.loads(receipt.read_bytes())
+            self.assertTrue(Path(rec["failed_tree"]).is_symlink())
+            self.assertTrue(rec["review"]["count"])
+            self.assertEqual(rec["replacement_identity"]["inode"], misplaced.stat().st_ino)
+
+    def test_rollback_refuses_a_different_replacement_directory_after_parking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            home = self._host(data)
+            original = home.stat().st_ino
+            retained = data / "reviewed-replacement"
+            rel = Path("var/lib/cowrie/tty")
+            park = shardlure.installer_safety.park_cowrie_replacement
+
+            def replace_parked_name(src, dst, *args):
+                result = park(src, dst, *args)
+                dst.rename(retained)
+                (dst / rel).mkdir(parents=True)
+                (dst / rel / "unrelated").write_bytes(b"leave untouched")
+                return result
+
+            with (mock.patch.object(shardlure.installer_safety, "park_cowrie_replacement",
+                                    side_effect=replace_parked_name),
+                  self.assertRaises(SystemExit)):
+                def write_capture():
+                    (home / rel / "new").write_bytes(b"retained capture")
+                self._upgrade(data, self.OLD, lambda *a, **kw: self._fresh_tree(home),
+                              failure="start", replacement=write_capture)
+            self.assertEqual(home.stat().st_ino, original)
+            self.assertEqual((home / "etc/userdb.txt").read_text(), "operator\n")
+            self.assertEqual([c[1] for c in self.calls if c[0] == "systemctl" and c[1] != "show"],
+                             ["stop", "start", "stop", "start"])
+            receipt, = root.glob("*.cowrie-recovery-*.json")
+            record = json.loads(receipt.read_bytes())
+            failed = Path(record["failed_tree"])
+            self.assertFalse((home / rel / "unrelated").exists())
+            self.assertEqual((failed / rel / "unrelated").read_bytes(), b"leave untouched")
+            self.assertEqual((retained / rel / "new").read_bytes(), b"retained capture")
+            self.assertTrue(record["review"]["count"])
+            self.assertEqual(record["replacement_identity"]["inode"], retained.stat().st_ino)
+
+    def test_rollback_holds_and_output_scans_stay_with_open_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            home = self._host(data)
+            rel = Path("var/lib/cowrie/tty")
+            retained = data / "relocated-replacement"
+            move = shardlure.installer_safety._move_capture
+            park = shardlure.installer_safety.park_cowrie_replacement
+            parked = None
+
+            def record_park(src, dst, *args):
+                nonlocal parked
+                result = park(src, dst, *args)
+                parked = dst
+                return result
+
+            def between_outputs(src, dst, hold, name, owners, **kwargs):
+                info = move(src, dst, hold, name, owners, **kwargs)
+                if parked is not None and name == "cowrie.json":
+                    parked.rename(retained)
+                    (parked / rel).mkdir(parents=True)
+                    (parked / rel / "unrelated").write_bytes(b"not evidence")
+                return info
+
+            def write_capture():
+                (home / rel / "new").write_bytes(b"actual evidence")
+
+            with (mock.patch.object(shardlure.installer_safety, "park_cowrie_replacement", side_effect=record_park),
+                  mock.patch.object(shardlure.installer_safety, "_move_capture", side_effect=between_outputs),
+                  self.assertRaises(SystemExit)):
+                self._upgrade(data, self.OLD, lambda *a, **kw: self._fresh_tree(home),
+                              failure="start", replacement=write_capture)
+            self.assertFalse((home / rel / "unrelated").exists())
+            self.assertEqual((parked / rel / "unrelated").read_bytes(), b"not evidence")
+            self.assertEqual((home / rel / "new").read_bytes(), b"actual evidence")
+            self.assertEqual([c[1] for c in self.calls if c[0] == "systemctl" and c[1] != "show"],
+                             ["stop", "start", "stop", "start"])
+            receipt, = root.glob("*.cowrie-recovery-*.json")
+            self.assertTrue(json.loads(receipt.read_bytes())["review"]["count"])
+
+    def test_error_reported_after_tree_rename_restores_original(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "data"
+            home = self._host(data)
+            original_inode = home.stat().st_ino
+            relocate = shardlure.installer_safety.relocate_cowrie_tree
+            def relocate_then_error(src, dst, *args, **kwargs):
+                relocate(src, dst, *args, **kwargs)
+                if src == home:
+                    raise OSError("fixture: post-rename sync failed")
+            with (mock.patch.object(shardlure.installer_safety, "relocate_cowrie_tree", side_effect=relocate_then_error),
+                  self.assertRaises(SystemExit)):
+                self._upgrade(data, self.OLD, lambda *a, **kw: self.fail("install should not run"))
+            self.assertTrue(home.is_dir())
+            self.assertEqual(home.stat().st_ino, original_inode)
+            self.assertEqual((home / "etc/cowrie.cfg").read_text(), self.BASE_CONFIG)
+
+    def test_recovery_instructions_survive_final_receipt_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            home = self._host(data)
+            original = shardlure.installer_safety.atomic_create
+            def no_space_on_update(path, raw, *args, **kwargs):
+                if ".cowrie-recovery-" in path.name and kwargs.get("replace") is not None:
+                    raise OSError("fixture: cannot finalize record")
+                return original(path, raw, *args, **kwargs)
+            with (mock.patch.object(shardlure.installer_safety, "atomic_create", side_effect=no_space_on_update),
+                  self.assertRaises(SystemExit)):
+                self._upgrade(data, self.OLD, lambda *a, **kw: self._fresh_tree(home), failure="start")
+            self.assertEqual((home / "etc/cowrie.cfg").read_text(), self.BASE_CONFIG)
+            self.assertEqual([c[1] for c in self.calls if c[0] == "systemctl" and c[1] != "show"],
+                             ["stop", "start", "stop", "start"])
+            receipt, = root.glob("*.cowrie-recovery-*.json")
+            record = json.loads(receipt.read_bytes())
+            self.assertIn("outcome not yet recorded", record["status"])
+            self.assertTrue(Path(record["failed_tree"]).is_dir())
+            self.assertIn("do not", record["instructions"].lower())
 
 
 class CowriePortTests(unittest.TestCase):

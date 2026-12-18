@@ -317,11 +317,7 @@ func runRuntime(ctx context.Context, st *store.Store, keys *settings.Keystore, c
 			start(func() {
 				runPeriodicWorker(ctx, m, observability.CowrieIngest, opts.Interval, 2*time.Minute, func(ctx context.Context) error {
 					res, ingestErr := cowrie.IngestFileAppendContext(ctx, st, opts.CowriePath, cfg.AdminIPs)
-					skipped := 0
-					if res != nil {
-						skipped = res.Skipped
-					}
-					coverage.observeCowrie(ctx, ingestErr, skipped)
+					coverage.observeCowrie(ctx, res, ingestErr)
 					_, captureErr := runner.Poll(ctx)
 					return errors.Join(ingestErr, captureErr)
 				})

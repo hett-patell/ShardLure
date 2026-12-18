@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 	"time"
@@ -12,7 +13,7 @@ import (
 )
 
 type listenerHealthSink interface {
-	RecordListenerHealth(context.Context, []store.ListenerHealthSample) error
+	RecordClosedListenerHealth(context.Context, [][]store.ListenerHealthSample, bool) error
 	PruneListenerHealth(context.Context, time.Time) error
 }
 
@@ -23,13 +24,19 @@ type listenerHealthRecorder struct {
 	observe         func(context.Context, hostsvc.ListenerTarget) []hostsvc.ListenerObservation
 	now             func() time.Time
 	previousAt      time.Time
-	previous        []int
+	previous        []hostsvc.ListenerObservation
+	lastProbeAt     time.Time
 	lastPrune       time.Time
+	measureFrom     time.Time
+	bucket          time.Time
+	groups          [][]store.ListenerHealthSample
+	invalid         bool
+	uncertain       bool
 }
 
 func newListenerHealthRecorder(st *store.Store, reader *researchCoverageRecorder, cfg config.Config) *listenerHealthRecorder {
 	return &listenerHealthRecorder{
-		sink: st, now: time.Now, epoch: reader.epoch, recorder: reader.recorderID, observe: hostsvc.ObserveCowrieListeners,
+		sink: st, now: time.Now, measureFrom: reader.measureFrom, epoch: reader.epoch, recorder: reader.recorderID, observe: hostsvc.ObserveCowrieListeners,
 		target: hostsvc.ListenerTarget{Unit: cfg.Cowrie.Unit, Home: cfg.Cowrie.Home, Log: reader.cowriePath, Primary: cfg.SSH.HoneypotPort, Admin: cfg.SSH.AdminPort, Dashboard: cfg.Dashboard.Port},
 	}
 }
@@ -63,17 +70,101 @@ func (r *listenerHealthRecorder) tick(ctx context.Context, now time.Time) error 
 		return ctx.Err()
 	}
 
-	// Attribute a real observation to its completion time, not a ticker's
-	// scheduled time. A probe crossing buckets cannot give evidence to either.
+	end := now
 	if r.now != nil {
-		end := r.now().UTC()
-		if end.Before(now) || !end.Truncate(store.ResearchCoverageBucket).Equal(now.Truncate(store.ResearchCoverageBucket)) {
-			return nil
+		end = r.now().UTC()
+	}
+	var err error
+	if end.Before(now) || now.Before(r.lastProbeAt) {
+		err = r.markAmbiguous(ctx, now, end)
+	} else if listenerBucket(now) != listenerBucket(end) {
+		// A stable positive straddle is not a timestamped sample. A negative
+		// or changed result, however, is evidence against certifying either
+		// side of the boundary, even if the other samples span the edge grace.
+		if r.stableStraddle(now, result) {
+			err = r.advance(ctx, end)
+		} else {
+			err = r.markAmbiguous(ctx, now, end)
 		}
-		now = end
+	} else {
+		err = r.recordTick(ctx, end, result)
+	}
+	for _, stamp := range [...]time.Time{now, end} {
+		if stamp.After(r.lastProbeAt) {
+			r.lastProbeAt = stamp
+		}
 	}
 
-	next := make([]int, 0, len(result))
+	// Prune even with no recognizable configuration on this sampling tick.
+	if r.lastPrune.IsZero() || end.Sub(r.lastPrune) >= time.Hour {
+		if pruneErr := r.sink.PruneListenerHealth(ctx, end.Add(-store.ResearchCoverageRetention)); pruneErr != nil {
+			return errors.Join(err, pruneErr)
+		}
+		r.lastPrune = end
+	}
+	return err
+}
+
+func listenerBucket(at time.Time) time.Time { return at.UTC().Truncate(store.ResearchCoverageBucket) }
+
+func (r *listenerHealthRecorder) stableStraddle(start time.Time, result []hostsvc.ListenerObservation) bool {
+	if len(result) == 0 || len(result) > store.ListenerHealthMaxPorts {
+		return false
+	}
+	for _, o := range result {
+		if o.State != hostsvc.BindVerified || o.Generation == "" || o.Generation == "unavailable" {
+			return false
+		}
+	}
+	if listenerBucket(r.previousAt) == listenerBucket(start) {
+		if len(result) != len(r.previous) {
+			return false
+		}
+		for _, old := range r.previous {
+			if !slices.Contains(result, old) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (r *listenerHealthRecorder) markAmbiguous(ctx context.Context, start, end time.Time) error {
+	early, late := start, end
+	if end.Before(start) {
+		early, late = end, start
+	}
+	// Fence the already open bracket before any flush. On clock reversal
+	// also fence the current bracket if the clock jumped behind it; never
+	// reopen a bracket that has already been published.
+	if !r.bucket.Before(listenerBucket(early)) {
+		r.uncertain = true
+	}
+	err := r.advance(ctx, late)
+	r.uncertain = true
+	return err
+}
+
+func (r *listenerHealthRecorder) recordTick(ctx context.Context, now time.Time, result []hostsvc.ListenerObservation) error {
+	// Process the new tick even if committing the whole previous bracket
+	// fails; shutdown never commits the still-open tail.
+	err := r.advance(ctx, now)
+	if now.Before(r.measureFrom) || listenerBucket(now) != r.bucket {
+		return err
+	}
+	if len(result) > store.ListenerHealthMaxPorts {
+		r.invalid, r.groups = true, nil
+		return err
+	}
+	if len(result) == 0 {
+		r.uncertain = true
+		return err
+	}
+	if listenerBucket(r.previousAt) == r.bucket && !sameListenerPorts(r.previous, result) {
+		// This includes adding a port inside the opening grace. Do not
+		// extrapolate a newly seen port back to the start of a bracket.
+		r.uncertain = true
+	}
 	samples := make([]store.ListenerHealthSample, 0, len(result))
 	for _, o := range result {
 		state := store.ListenerBindUnknown
@@ -85,37 +176,51 @@ func (r *listenerHealthRecorder) tick(ctx context.Context, now time.Time) error 
 		case hostsvc.BindVerified:
 			state = store.ListenerBindVerified
 		}
-		next = append(next, o.Port)
 		samples = append(samples, store.ListenerHealthSample{At: now, Port: o.Port, State: state, Epoch: r.epoch, Recorder: r.recorder, Generation: o.Generation})
 	}
-	// A newly unreadable configuration or removed port must break the old
-	// bracket, even if it becomes readable again at the very next tick.
-	// Never insert a previously configured but now absent port into a new
-	// bucket. Retired ports and the new set are separate batches (max 9 each).
-	var lost []store.ListenerHealthSample
-	for _, p := range r.previous {
-		if r.previousAt.Truncate(store.ResearchCoverageBucket).Equal(now.Truncate(store.ResearchCoverageBucket)) && !slices.Contains(next, p) {
-			lost = append(lost, store.ListenerHealthSample{At: now, Port: p, State: store.ListenerBindUnknown, Epoch: r.epoch, Recorder: r.recorder, Generation: "unavailable"})
-		}
-	}
-	if len(lost) > 0 {
-		if err := r.sink.RecordListenerHealth(ctx, lost); err != nil {
-			return err
-		}
-	}
-	if len(samples) > 0 {
-		if err := r.sink.RecordListenerHealth(ctx, samples); err != nil {
-			return err
-		}
-	}
-	r.previous = next
+	r.appendGroup(samples)
+	r.previous = slices.Clone(result)
 	r.previousAt = now
-	// Prune even with no recognizable configuration on this sampling tick.
-	if r.lastPrune.IsZero() || now.Sub(r.lastPrune) >= time.Hour {
-		if err := r.sink.PruneListenerHealth(ctx, now.Add(-store.ResearchCoverageRetention)); err != nil {
-			return err
+	return err
+}
+
+func sameListenerPorts(before, after []hostsvc.ListenerObservation) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	for _, old := range before {
+		if !slices.ContainsFunc(after, func(o hostsvc.ListenerObservation) bool { return old.Port == o.Port }) {
+			return false
 		}
-		r.lastPrune = now
+	}
+	return true
+}
+
+func (r *listenerHealthRecorder) advance(ctx context.Context, now time.Time) error {
+	bucket := listenerBucket(now)
+	if bucket.Before(r.bucket) {
+		r.uncertain = true
+		return nil
+	}
+	if bucket.Equal(r.bucket) {
+		return nil
+	}
+	closed, publish := r.groups, !r.invalid && !r.bucket.Before(now.Add(-store.ResearchCoverageRetention).Truncate(store.ResearchCoverageBucket))
+	uncertain := r.uncertain
+	r.groups, r.invalid, r.uncertain, r.bucket = nil, false, false, bucket
+	if publish && len(closed) > 0 {
+		return r.sink.RecordClosedListenerHealth(ctx, closed, uncertain)
 	}
 	return nil
+}
+
+func (r *listenerHealthRecorder) appendGroup(samples []store.ListenerHealthSample) {
+	if len(samples) == 0 || r.invalid {
+		return
+	}
+	if len(r.groups) >= store.ListenerHealthMaxGroups {
+		r.groups, r.invalid = nil, true
+		return
+	}
+	r.groups = append(r.groups, samples)
 }

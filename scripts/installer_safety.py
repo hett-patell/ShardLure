@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import contextlib
 import argparse
+import ctypes
 import fnmatch
 import fcntl
 import hashlib
 import json
+import itertools
 import os
 import pwd
 import grp
@@ -112,23 +114,28 @@ def verify_directory(path: Path, fd: int, *, owners: set[int] | None = None) -> 
             raise SafetyError("directory identity changed")
 
 
+def _read_regular_at(parent: int, name: str, limit: int, owners: set[int] | None) -> bytes:
+    fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if owners is not None and before.st_uid not in {0, os.geteuid(), *owners}:
+            raise SafetyError("unrecognized file owner")
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
+            raise SafetyError("expected a bounded, unaliased regular file")
+        data = stream.read(limit + 1)
+        after = os.fstat(stream.fileno())
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if (len(data) > limit or not same_object(before, named) or
+                (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
+                (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+            raise SafetyError("file changed during inspection")
+    return data
+
+
 def read_regular(path: Path, limit: int = 65536, *, owners: set[int] | None = None) -> bytes:
     path = checked_absolute(path)
     with directory(path.parent, owners=owners) as parent:
-        fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
-        with os.fdopen(fd, "rb") as stream:
-            before = os.fstat(stream.fileno())
-            if owners is not None and before.st_uid not in {0, os.geteuid(), *owners}:
-                raise SafetyError("unrecognized file owner")
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
-                raise SafetyError("expected a bounded, unaliased regular file")
-            data = stream.read(limit + 1)
-            after = os.fstat(stream.fileno())
-            named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
-            if (len(data) > limit or not same_object(before, named) or
-                    (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
-                    (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
-                raise SafetyError("file changed during inspection")
+        data = _read_regular_at(parent, path.name, limit, owners)
         verify_directory(path.parent, parent, owners=owners)
         return data
 
@@ -864,59 +871,342 @@ def prepare_cowrie_tree(data: Path, user: str) -> None:
         plan.apply(policy)
 
 
-# What a Cowrie move (shardlure.py cowrie-upgrade) carries from the old tree
-# into the new one: these directories entry by entry (the new checkout's own
-# placeholders win), and the matching regular files over the new tree's
-# copies. Each move is a rename between directories opened without following
-# links, so cowrie.json keeps its inode (the live daemon's ingest cursor stays
-# valid) and nothing the Cowrie account planted is followed. The sensor uuid
-# is stamped on every event and the host keys are the honeypot's identity:
-# neither should change with the Cowrie version.
+def verify_cowrie_patches(home: Path, pin: str, manifest: Path, owners: set[int]) -> None:
+    """Compare the installed patch targets as data, never import installed code.
+    The manifest belongs to the trusted installer checkout. CI takes its list
+    and hashes from the actual diff after applying the release's ordered patches."""
+    expected = json.loads(read_regular(manifest, owners={os.stat(__file__, follow_symlinks=False).st_uid}))
+    if not isinstance(expected, dict) or expected.get("pin") != pin:
+        raise SafetyError("release patch manifest does not match the Cowrie pin")
+    files = expected.get("files")
+    if not isinstance(files, dict) or not files:
+        raise SafetyError("empty release patch manifest")
+    for rel, digest in files.items():
+        if (not re.fullmatch(r"src/cowrie/(?:[A-Za-z0-9_]+/)*[A-Za-z0-9_]+\.py", rel)
+                or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            raise SafetyError("invalid release patch manifest")
+        source = read_regular(home / rel, 4 << 20, owners=owners)
+        if hashlib.sha256(source).hexdigest() != digest:
+            raise SafetyError(f"installed {rel} does not match the fully patched release")
+
+
+def verify_cowrie_runtime(home: Path, owners: set[int]) -> None:
+    """Basic file preflight, not a start/import test. Permit normal venv
+    interpreter links but never execute the interpreter or any entry point."""
+    for rel in ("etc/cowrie.cfg", "src/cowrie/_version.py"):
+        if not read_regular(home / rel, 4 << 20, owners=owners):
+            raise SafetyError(f"empty runtime file: {rel}")
+    with directory(home / "venv/bin", owners=owners) as fd:
+        for binary in ("twistd", "python"):
+            name = binary
+            for _ in range(8):
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if info.st_uid not in {0, os.geteuid(), *owners}:
+                    raise SafetyError(f"unrecognized owner: venv/bin/{binary}")
+                if not stat.S_ISLNK(info.st_mode) or binary != "python":
+                    break
+                target = os.readlink(name, dir_fd=fd)
+                if re.fullmatch(r"python(?:3(?:\.\d+)?)?", target):
+                    name = target
+                    continue
+                if target == sys.executable or re.fullmatch(r"/usr/(?:local/)?bin/python3(?:\.\d+)?", target):
+                    # The destination is a system interpreter, never an
+                    # arbitrary pathname supplied by the Cowrie account.
+                    info = os.stat(target)
+                    break
+                raise SafetyError("unrecognized venv/bin/python link")
+            if (not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or not info.st_size
+                    or (binary == "twistd" and info.st_nlink != 1)):
+                raise SafetyError(f"invalid or non-executable runtime file: venv/bin/{binary}")
+
+
+# Only the three flat runtime output directories participate in evidence
+# reconciliation. Never import an arbitrary path from the replacement tree.
 COWRIE_STATE_DIRS = ("var/log/cowrie", "var/lib/cowrie/downloads", "var/lib/cowrie/tty")
 COWRIE_STATE_FILES = (("etc", ("userdb.txt",)), ("var/lib/cowrie", ("uuid", "ssh_host_*")))
 
 
-def _entry_exists(name: str, dir_fd: int) -> bool:
+_RENAMEAT2 = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+if _RENAMEAT2 is not None:
+    _RENAMEAT2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
+    _RENAMEAT2.restype = ctypes.c_int
+
+
+def _rename_new(src: int, name: str, dst: int, target: str) -> None:
+    """Linux renameat2(RENAME_NOREPLACE): one inode, no overwrite window."""
+    if _RENAMEAT2 is None:
+        raise SafetyError("atomic no-replace rename is unavailable")
+    if _RENAMEAT2(src, os.fsencode(name), dst, os.fsencode(target), 1) != 0:
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def is_cowrie_tree(path: Path, identity: os.stat_result, owners: set[int]) -> bool:
     try:
-        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        with directory(path, owners=owners) as fd:
+            return same_object(identity, os.fstat(fd))
     except FileNotFoundError:
         return False
-    return True
 
 
-def carry_cowrie_state(old: Path, new: Path, user: str, moved: list) -> None:
-    """Move Cowrie's state from tree `old` into tree `new`, appending each
-    (directory, name) to `moved` as it goes so a partial carry can be undone."""
-    owners = _cowrie_data_owners(new.parent, pwd.getpwnam(user))
-    for rel, patterns in [*((rel, None) for rel in COWRIE_STATE_DIRS), *COWRIE_STATE_FILES]:
-        with contextlib.ExitStack() as stack:
+def relocate_cowrie_tree(src: Path, dst: Path, owners: set[int], *, expected=None) -> None:
+    if src.parent != dst.parent:
+        raise SafetyError("Cowrie cutover requires sibling directories")
+    with directory(src.parent, owners=owners) as parent, directory(src, owners=owners) as tree:
+        if expected is not None and not same_object(os.fstat(tree), expected):
+            raise SafetyError("Cowrie tree identity changed; refusing cutover")
+        if mount_id(parent) != mount_id(tree):
+            raise SafetyError("Cowrie tree is a separate mount")
+        _rename_new(parent, src.name, parent, dst.name)
+        os.fsync(parent)
+        verify_directory(dst, tree, owners=owners)
+
+
+def park_cowrie_replacement(src: Path, dst: Path, owners: set[int], expected) -> str:
+    """Vacate the known service pathname without opening/link-following an
+    unexpected replacement. Only the identified tree is eligible for scanning."""
+    if src.parent != dst.parent:
+        raise SafetyError("Cowrie cutover requires sibling directories")
+    with directory(src.parent, owners=owners) as parent:
+        try:
+            obj = os.open(src.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+        except FileNotFoundError:
+            return "absent"
+        try:
+            info = os.fstat(obj)
+            if mount_id(obj) != mount_id(parent):
+                raise SafetyError("replacement is a separate mount; refusing to detach it")
+            _rename_new(parent, src.name, parent, dst.name)
+            os.fsync(parent)
+            named = os.stat(dst.name, dir_fd=parent, follow_symlinks=False)
+            if expected is not None and same_object(expected, named) and same_object(info, named):
+                return "identified"
+            return "opaque"
+        finally:
+            os.close(obj)
+
+
+@contextlib.contextmanager
+def _cowrie_roots(old: Path, new: Path, owners: set[int],
+                  identities: tuple[os.stat_result, os.stat_result]):
+    """Pin and verify the actual opened roots before touching any contents."""
+    if old.parent != new.parent or old == new:
+        raise SafetyError("Cowrie state transfer requires distinct sibling directories")
+    with contextlib.ExitStack() as stack:
+        parent = stack.enter_context(directory(old.parent, owners=owners))
+        mount = mount_id(parent)
+        roots = []
+        for path, expected in zip((old, new), identities, strict=True):
+            fd = os.open(path.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
+            stack.callback(os.close, fd)
+            actual = os.fstat(fd)
+            if (not same_object(expected, actual) or actual.st_uid not in {0, os.geteuid(), *owners}
+                    or actual.st_mode & 0o002 or mount_id(fd) != mount):
+                raise SafetyError("Cowrie state tree identity changed or is unsafe")
+            roots.append(fd)
+        yield tuple(roots)
+        # Recheck names for recovery reporting, not as handles for any write.
+        verify_directory(old.parent, parent, owners=owners)
+        for path, fd in zip((old, new), roots, strict=True):
+            named = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if not same_object(named, os.fstat(fd)):
+                raise SafetyError("Cowrie state tree name changed during transfer")
+
+
+@contextlib.contextmanager
+def _cowrie_dir(root: int, rel: str, account, owners: set[int], *, create=False):
+    """Open only known directory components on the same mount as this tree.
+    If the older tree lacks an output directory, create it service-accessible."""
+    with contextlib.ExitStack() as stack:
+        fd = root
+        mount = mount_id(fd)
+        for part in Path(rel).parts:
+            flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
             try:
-                src = stack.enter_context(directory(old / rel, owners=owners))
+                child = os.open(part, flags, dir_fd=fd)
             except FileNotFoundError:
-                continue
-            dst = stack.enter_context(directory(new / rel, owners=owners, create=True))
-            for name in sorted(os.listdir(src)):
-                if patterns is None:
-                    if _entry_exists(name, dst):
-                        continue
-                elif (not any(fnmatch.fnmatchcase(name, p) for p in patterns) or
-                        not stat.S_ISREG(os.stat(name, dir_fd=src, follow_symlinks=False).st_mode)):
+                if not create:
+                    raise
+                # Set ownership on our own private, unpublished inode, never
+                # a name that the service can replace between mkdir and open.
+                with _transfer_hold(root, "dirs") as hold:
+                    os.mkdir(part, 0o700, dir_fd=hold)
+                    child = os.open(part, flags, dir_fd=hold)
+                    stack.callback(os.close, child)
+                    os.fchown(child, account.pw_uid, account.pw_gid)
+                    os.fchmod(child, 0o770 if part in ("downloads", "tty") else 0o750)
+                    os.fsync(child)
+                    _rename_new(hold, part, fd, part)
+                    os.fsync(fd)
+            else:
+                stack.callback(os.close, child)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_uid not in {0, os.geteuid(), *owners} or info.st_mode & 0o002 or mount_id(fd) != mount:
+                raise SafetyError("unrecognized, publicly writable or mounted runtime directory")
+        yield fd
+
+
+def _flat_names(fd):
+    with os.scandir(fd) as entries:
+        names = [entry.name for entry in itertools.islice(entries, PermissionPlan.limit + 1)]
+    if len(names) > PermissionPlan.limit:
+        raise SafetyError("runtime directory inventory limit exceeded")
+    return sorted(names)
+
+
+def _regular_state(fd, name, owners):
+    if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", name):
+        raise SafetyError("unexpected capture filename")
+    obj = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+    try:
+        info = os.fstat(obj)
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or info.st_uid not in {0, os.geteuid(), *owners}
+                or info.st_mode & 0o6002 or mount_id(obj) != mount_id(fd)):
+            raise SafetyError("expected an owned, unaliased regular file on the capture mount")
+        return info
+    finally:
+        os.close(obj)
+
+
+@contextlib.contextmanager
+def _transfer_hold(parent: int, label: str):
+    # Move a source entry out of the service-writable namespace BEFORE the
+    # final type/identity check. A raced link can never get published as data.
+    # If a concurrent writer also claims its old name, the private hold in
+    # the failed tree retains it under its original basename for recovery.
+    name = f".shardlure-hold-{label}-{uuid.uuid4().hex}"
+    os.mkdir(name, 0o700, dir_fd=parent)
+    fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.geteuid() or info.st_mode & 0o077 or mount_id(fd) != mount_id(parent):
+            raise SafetyError("unsafe evidence hold")
+        os.fsync(parent)
+        try:
+            yield fd
+        finally:
+            os.fsync(fd)
+            if not os.listdir(fd) and same_object(info, os.stat(name, dir_fd=parent, follow_symlinks=False)):
+                os.rmdir(name, dir_fd=parent)
+            os.fsync(parent)
+    finally:
+        os.close(fd)
+
+
+def _move_capture(src, dst, hold, name, owners, *, expected=None):
+    before = _regular_state(src, name, owners)
+    if expected is not None and not same_object(before, expected):
+        raise SafetyError("carried file no longer has its original identity")
+    _rename_new(src, name, hold, name)
+    try:
+        if not same_object(before, _regular_state(hold, name, owners)):
+            raise SafetyError("capture changed before transfer")
+        _rename_new(hold, name, dst, name)
+    except BaseException:
+        _rename_new(hold, name, src, name)  # no clobber; an occupied name leaves the hold intact
+        raise
+    return before
+
+
+def carry_cowrie_state(old: Path, new: Path, user: str, moved: list, *,
+                       identities: tuple[os.stat_result, os.stat_result]) -> None:
+    """Transfer captures by inode, recording partial progress. Leave original
+    keys, UUID and userdb in the old tree; a failed start cannot replace them."""
+    account = pwd.getpwnam(user)
+    owners = _cowrie_data_owners(new.parent, account)
+    with _cowrie_roots(old, new, owners, identities) as (old_fd, new_fd):
+        for rel in COWRIE_STATE_DIRS:
+            with contextlib.ExitStack() as stack:
+                dst = stack.enter_context(_cowrie_dir(new_fd, rel, account, owners, create=True))
+                if set(_flat_names(dst)) - {".gitignore"}:
+                    raise SafetyError("fresh Cowrie output directory unexpectedly contains evidence")
+                try:
+                    src = stack.enter_context(_cowrie_dir(old_fd, rel, account, owners))
+                except FileNotFoundError:
                     continue
-                os.rename(name, name, src_dir_fd=src, dst_dir_fd=dst)
-                moved.append((rel, name))
-            os.fsync(dst)
-            os.fsync(src)
+                hold = stack.enter_context(_transfer_hold(new_fd, Path(rel).name))
+                for name in _flat_names(src):
+                    if name == ".gitignore":
+                        continue
+                    info = _move_capture(src, dst, hold, name, owners)
+                    moved.append((rel, name, info))
+                os.fsync(dst)
+                os.fsync(src)
+
+        for rel, patterns in COWRIE_STATE_FILES:
+            with contextlib.ExitStack() as stack:
+                try:
+                    src = stack.enter_context(_cowrie_dir(old_fd, rel, account, owners))
+                except FileNotFoundError:
+                    continue
+                dst = stack.enter_context(_cowrie_dir(new_fd, rel, account, owners, create=True))
+                hold = stack.enter_context(_transfer_hold(new_fd, "identity"))
+                for name in _flat_names(src):
+                    if not any(fnmatch.fnmatchcase(name, p) for p in patterns):
+                        continue
+                    if not stat.S_ISREG(os.stat(name, dir_fd=src, follow_symlinks=False).st_mode):
+                        continue  # never materialize a link as a key or userdb
+                    _regular_state(src, name, owners)
+                    raw = _read_regular_at(src, name, 4 << 20, owners)
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=hold)
+                    with os.fdopen(fd, "wb") as stream:
+                        stream.write(raw)
+                        stream.flush()
+                        os.fsync(stream.fileno())
+                    # Only these explicit identities replace fresh generated
+                    # defaults. No capture ever goes through this replace path.
+                    os.replace(name, name, src_dir_fd=hold, dst_dir_fd=dst)
+                os.fsync(dst)
 
 
-def return_cowrie_state(old: Path, new: Path, user: str, moved: list) -> None:
-    """Undo carry_cowrie_state's moves, newest first."""
-    owners = _cowrie_data_owners(new.parent, pwd.getpwnam(user))
-    while moved:
-        rel, name = moved[-1]
-        with directory(new / rel, owners=owners) as src, directory(old / rel, owners=owners) as dst:
-            os.rename(name, name, src_dir_fd=src, dst_dir_fd=dst)
-            os.fsync(dst)
-        moved.pop()
+def return_cowrie_state(old: Path, new: Path, user: str, moved: list, *,
+                        identities: tuple[os.stat_result, os.stat_result], started=False) -> dict:
+    """With the writer stopped, move each file ONCE at its current basename.
+    A rotated carried log and the new active log are two distinct inodes. Do
+    not relabel one, copy it or replay a directory into the database."""
+    account = pwd.getpwnam(user)
+    owners = _cowrie_data_owners(new.parent, account)
+    review = {"count": 0, "entries": []}
+
+    def retain(rel, name, reason, original=None):
+        review["count"] += 1
+        if len(review["entries"]) < 64:
+            note = {"directory": rel, "name": name, "reason": reason}
+            if original is not None:
+                note.update(device=original.st_dev, inode=original.st_ino)
+            review["entries"].append(note)
+
+    with _cowrie_roots(old, new, owners, identities) as (old_fd, new_fd):
+        for rel in COWRIE_STATE_DIRS:
+            original = {name: info for parent, name, info in moved if parent == rel}
+            if not started and not original:
+                continue
+            seen = set()
+            try:
+                with (_cowrie_dir(new_fd, rel, account, owners) as src,
+                      _cowrie_dir(old_fd, rel, account, owners, create=True) as dst,
+                      _transfer_hold(new_fd, Path(rel).name) as hold):
+                    names = _flat_names(src) if started else sorted(original)
+                    for name in names:
+                        if name == ".gitignore":
+                            continue
+                        try:
+                            info = _move_capture(src, dst, hold, name, owners,
+                                                 expected=None if started else original[name])
+                            seen.add((info.st_dev, info.st_ino))
+                        except (OSError, ValueError) as exc:
+                            retain(rel, name, exc.strerror if isinstance(exc, OSError) else str(exc))
+                    os.fsync(dst)
+                    os.fsync(src)
+            except (OSError, ValueError) as exc:
+                retain(rel, None, exc.strerror if isinstance(exc, OSError) else str(exc))
+            for name, info in original.items():
+                if (info.st_dev, info.st_ino) not in seen:
+                    retain(rel, name, "original inode was not returned; compare the retained tree and backup", info)
+    moved.clear()
+    return review
 
 
 def ensure_authbind(port: int, user: str) -> None:

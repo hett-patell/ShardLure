@@ -239,9 +239,12 @@ func TestResearchSensorExportRequiresTagsAndEmitsBoundedManifest(t *testing.T) {
 
 func researchTestManifest(sensor, epoch, profile, cowrieVersion string, hours ...researchManifestHour) researchSensorManifest {
 	return researchSensorManifest{
-		Schema: store.ResearchSensorSchema, GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		SensorID: sensor, Epoch: epoch, Profile: profile, Version: "test-build", CowrieVersion: cowrieVersion,
-		BucketSeconds: store.ResearchCoverageBucketSeconds, Hours: hours,
+		researchManifestHeader: researchManifestHeader{
+			Schema: store.ResearchSensorSchema, GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+			SensorID: sensor, Epoch: epoch, Profile: profile, Version: "test-build", CowrieVersion: cowrieVersion,
+			BucketSeconds: store.ResearchCoverageBucketSeconds,
+		},
+		Hours: hours,
 	}
 }
 

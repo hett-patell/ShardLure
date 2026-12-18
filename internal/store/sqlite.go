@@ -58,27 +58,25 @@ type Store struct {
 	// research_coverage is a small optional operational series, created on the
 	// first recorder write rather than by a migration rung: an unchanged
 	// deployment never pays DDL on Open, and old snapshots stay valid.
-	onceResearchCoverage sync.Once
-	onceListenerHealth   sync.Once
+	researchCoverageReady atomic.Bool // cache only a successful, committed schema
+	listenerHealthReady   atomic.Bool
 	// Decoy evidence is an optional side channel installed only with the
 	// explicit Cowrie instrumentation; create its table on first use too.
 	onceDecoy        sync.Once
 	canaryTableReady atomic.Bool // true only after a committed schema is visible
 	// errs from the once-bodies, so a failed creation still surfaces.
-	errArtifacts        error
-	errEnrich           error
-	errBazaar           error
-	errTTY              error
-	errSessHASSH        error
-	errSessMeta         error
-	errAbuseReport      error
-	errURLhaus          error
-	errThreatFox        error
-	errPayloadIntel     error
-	errFileCapture      error
-	errResearchCoverage error
-	errListenerHealth   error
-	errDecoy            error
+	errArtifacts    error
+	errEnrich       error
+	errBazaar       error
+	errTTY          error
+	errSessHASSH    error
+	errSessMeta     error
+	errAbuseReport  error
+	errURLhaus      error
+	errThreatFox    error
+	errPayloadIntel error
+	errFileCapture  error
+	errDecoy        error
 
 	// getCampaignAfterSummary, when set (tests only, on the test's own
 	// Store), runs between GetCampaign's summary read and its member reads,

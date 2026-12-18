@@ -1,12 +1,24 @@
 package web
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/networkshard/shardlure/internal/settings"
 )
+
+// Fixture helper for the existing gate tests, which also exercise unrelated
+// token strings. Production always uses the snapshot it actually verified.
+func (s *Server) dashboardSessionValue(token string) string {
+	cred := s.dashboardCredential()
+	cred.token = token
+	return cred.sessionValue()
+}
 
 func TestBrowserSignInUsesDistinctSessionCredential(t *testing.T) {
 	const token = "operator-test-value"
@@ -101,5 +113,82 @@ func TestCookieOperatorLookupRequiresExplicitBrowserFetch(t *testing.T) {
 		if w.Code != tc.code {
 			t.Errorf("cookie lookup got %d, want %d", w.Code, tc.code)
 		}
+	}
+}
+
+// Compare process-local generation values after legitimate settings changes.
+// No historical session credential is sent in a request.
+func TestDashboardSessionGenerationFollowsCredentialTransitions(t *testing.T) {
+	const fallback = "local-environment-fixture"
+	t.Setenv(settings.KeyDashToken, fallback)
+	s := newAuthTestServer(t, "")
+	save := func(value, action string) {
+		t.Helper()
+		data, err := json.Marshal(saveRequest{Key: settings.KeyDashToken, Value: value, Action: action})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		s.handleSettingsSave(w, httptest.NewRequest(http.MethodPost, "/api/settings/save", bytes.NewReader(data)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("settings fixture returned %d", w.Code)
+		}
+	}
+	stamp := func() string { return s.dashboardCredential().sessionValue() }
+	first := stamp()
+	save("local-saved-fixture", "")
+	saved := stamp()
+	save("", "clear")
+	if got := stamp(); s.dashboardToken() != fallback || got == first || got == saved {
+		t.Fatal("returning to the environment credential must start a new generation")
+	}
+	save("local-saved-fixture", "")
+	if stamp() == saved {
+		t.Fatal("reusing a prior token must not reuse its generation")
+	}
+	// A source transition matters even when the text matches. In contrast,
+	// submitting the same saved value twice is not a transition.
+	save(fallback, "")
+	sameText := stamp()
+	save(fallback, "")
+	if stamp() != sameText {
+		t.Fatal("a no-op save revoked the current generation")
+	}
+	save("", "clear")
+	if stamp() == sameText {
+		t.Fatal("clearing an equal-valued override must revoke its saved generation")
+	}
+	env := stamp()
+	save("", "clear")
+	if stamp() != env {
+		t.Fatal("clearing an absent override revoked the current generation")
+	}
+	// Do not depend on a reader observing intermediate credentials.
+	save("local-transient-fixture", "")
+	save("", "clear")
+	if stamp() == env {
+		t.Fatal("missed a transition between observations")
+	}
+
+	beforeRotation := stamp()
+	w := httptest.NewRecorder()
+	s.handleTokenRotate(w, httptest.NewRequest(http.MethodPost, "/api/settings/token/rotate", nil))
+	cookies := w.Result().Cookies()
+	if w.Code != http.StatusOK || len(cookies) != 1 || cookies[0].Value != stamp() {
+		t.Fatal("rotation must issue a session for its new generation")
+	}
+	save("", "clear")
+	if stamp() == beforeRotation {
+		t.Fatal("rotation followed by clear restored the previous generation")
+	}
+	// Fresh sign-in with the effective fallback yields the current credential.
+	login := httptest.NewRequest(http.MethodPost, "https://example.test/intel", strings.NewReader(url.Values{"token": {fallback}}.Encode()))
+	login.Header.Set("Origin", "https://example.test")
+	login.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	signedIn := httptest.NewRecorder()
+	s.routes().ServeHTTP(signedIn, login)
+	fresh := signedIn.Result().Cookies()
+	if signedIn.Code != http.StatusSeeOther || len(fresh) != 1 || fresh[0].Value != stamp() {
+		t.Fatal("fallback sign-in did not establish the current generation")
 	}
 }

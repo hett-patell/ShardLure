@@ -49,3 +49,43 @@ func TestRecentCommandsLabelNonText(t *testing.T) {
 		}
 	}
 }
+
+// The overview and its tooltips are a text summary. The deliberate detail
+// view still returns the actual observation; neither projection changes storage.
+func TestActorListLabelsNonTextWithoutChangingDetail(t *testing.T) {
+	s, st := hasshTestServer(t)
+	now := time.Now().UTC()
+	const id, ip = "cowrie:127.0.0.8", "127.0.0.8"
+	if err := st.UpsertActor(&models.Actor{ID: id, PrimaryIP: ip, Source: models.SourceCowrie, FirstSeen: now, LastSeen: now}); err != nil {
+		t.Fatal(err)
+	}
+	for i, tc := range []struct{ input, summary string }{
+		{"echo 日語\tλ", "echo 日語\tλ"},
+		{"before\x00after", "Non-text shell input"},
+	} {
+		if err := st.InsertEvent(&models.Event{TS: now.Add(time.Duration(i) * time.Second), Source: models.SourceCowrie, Kind: models.KindCommand, ActorID: id, SessionID: "local", SrcIP: ip, Command: tc.input}); err != nil {
+			t.Fatal(err)
+		}
+		response := func(path string, v any) {
+			t.Helper()
+			w := httptest.NewRecorder()
+			s.routes().ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s returned HTTP %d", path, w.Code)
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var list struct{ Actors []intelActorRow }
+		response("/api/intel", &list)
+		if len(list.Actors) != 1 || list.Actors[0].LastCommand != tc.summary {
+			t.Fatalf("actor summary should contain %q", tc.summary)
+		}
+		var detail actorDetailResponse
+		response("/api/actor?id="+id, &detail)
+		if detail.Actor.LastCommand != tc.input || len(detail.Commands) == 0 || detail.Commands[0].Command != tc.input {
+			t.Fatal("actor detail changed the observed input")
+		}
+	}
+}

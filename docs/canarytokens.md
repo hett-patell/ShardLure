@@ -42,6 +42,7 @@ tool or a count of all requests.
    ```
 
    With no `SHARDLURE_CANARY_TOKEN_ID`, only provider validation is accepted.
+   This mode does not create the data directory or open the database.
    This process binds to `127.0.0.1:19092` by default; any explicit bind must
    also be a literal loopback address. It serves no dashboard or other API.
 
@@ -62,7 +63,9 @@ tool or a count of all requests.
    into the receiver's protected environment as `SHARDLURE_CANARY_TOKEN_ID`.
    Do not copy or expose the `auth` value or the full management URL.
    Restart the receiver with the token ID set. The receiver won't accept
-   alerts for any other token.
+   alerts for any other token. Like the mock inference receiver, it reserves
+   its loopback port before opening the writable database. If another process
+   holds the port, startup fails without touching stored data.
 
 5. For an HTTP token, put only the generated **trigger URL** in a plain-text decoy runbook
    within the Cowrie persona on the owned sensor. This is a manual step:

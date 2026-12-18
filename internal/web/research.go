@@ -36,11 +36,11 @@ func researchWindow(r *http.Request) (since, until time.Time) {
 }
 
 func (s *Server) researchRequireToken(w http.ResponseWriter, r *http.Request) bool {
-	token := s.dashboardToken()
-	if token == "" {
+	cred := s.dashboardCredential()
+	if cred.token == "" {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Error(w, "This research action requires a configured dashboard token.", http.StatusForbidden)
 		return false
 	}
-	return s.requireDashboardToken(w, r, token)
+	return s.requireDashboardToken(w, r, cred)
 }

@@ -91,7 +91,7 @@ func TestIntelYieldAccessCohortAndAuthentication(t *testing.T) {
 func TestIntelYieldCoverageMixedEpochAndGap(t *testing.T) {
 	st := newTestStore(t, "coverage-yield.db")
 	from := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
-	if err := st.ensureResearchCoverage(); err != nil {
+	if err := st.ensureResearchCoverage(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	insert := func(n int, epoch string, failures, restarts int) {
@@ -153,7 +153,13 @@ func TestIntelYieldAccessLegacyUTCAndCollisions(t *testing.T) {
 // The marker population is deterministic, synthetic and contains no user
 // database contents. Keep setup out of the timer so builds can compare the
 // aggregate query cost independently of inserts or migrations.
-func BenchmarkIntelYieldAccess(b *testing.B) {
+func BenchmarkIntelYieldAccess(b *testing.B) { benchmarkIntelYieldAccess(b, false) }
+
+// A larger retained history and a fully shared bracket exercise the prior
+// connect check and the shared denominator together, not just the no-data path.
+func BenchmarkIntelYieldAccessSharedHistory(b *testing.B) { benchmarkIntelYieldAccess(b, true) }
+
+func benchmarkIntelYieldAccess(b *testing.B, sharedHistory bool) {
 	st, err := Open(filepath.Join(b.TempDir(), "synthetic.db"))
 	if err != nil {
 		b.Fatal(err)
@@ -169,6 +175,21 @@ SELECT ?,?,'cowrie',?,'192.0.2.10','session-'||n,'actor',? FROM inputs`, connect
 			b.Fatal(err)
 		}
 	}
+	want := int64(connections)
+	if sharedHistory {
+		seedYieldSharedBucket(b, st, from)
+		prior := from.Add(-time.Second)
+		// For one in sixteen candidate IDs this week's connect is a repeat;
+		// the remaining historical sessions are unrelated.
+		_, err := st.db.Exec(`WITH RECURSIVE inputs(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM inputs WHERE n<?)
+INSERT INTO events(ts,ts_unix_ns,source,kind,src_ip,session_id,actor_id,raw)
+SELECT ?,?,'cowrie','connect','192.0.2.10',CASE WHEN n%16=0 THEN 'session-' ELSE 'older-' END||n,'actor','{}' FROM inputs`,
+			connections, formatFixedUTC(prior), prior.UnixNano())
+		if err != nil {
+			b.Fatal(err)
+		}
+		want -= connections / 16
+	}
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		tx, err := st.db.BeginTx(b.Context(), &sql.TxOptions{ReadOnly: true})
@@ -177,8 +198,58 @@ SELECT ?,?,'cowrie',?,'192.0.2.10','session-'||n,'actor',? FROM inputs`, connect
 		}
 		a, err := readIntelYieldAccess(b.Context(), tx, from, from.Add(7*24*time.Hour))
 		tx.Rollback()
-		if err != nil || a.ConnectedSessions != connections || len(a.Ports) != 1 || a.Ports[0].PasswordAuth != connections {
+		if err != nil || a.ConnectedSessions != want || len(a.Ports) != 1 || a.Ports[0].PasswordAuth != want {
 			b.Fatalf("unexpected aggregate %+v: %v", a, err)
+		}
+		if sharedHistory {
+			ports := a.ListenerHealth.Ports
+			if len(ports) != 2 || ports[0].SharedConnectedSessions == nil || *ports[0].SharedConnectedSessions != want {
+				b.Fatalf("unexpected shared cohort: %+v", a.ListenerHealth)
+			}
+		}
+	}
+}
+
+func TestIntelYieldRetainedStartsDoNotBorrowSharedExposure(t *testing.T) {
+	st := newTestStore(t, "retained-starts.db")
+	start := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -7)
+	seedYieldSharedBucket(t, st, start)
+	add := func(sid, ip, stamp string, native bool, source models.Source, kind models.EventKind) {
+		t.Helper()
+		aggregateTimeEvent(t, st, stamp, native, kind, func(e *models.Event) { e.SessionID, e.Raw, e.SrcIP, e.Source = sid, `{"dst_port":22}`, ip, source })
+	}
+	const p = "192.0.2.1"
+	prev := start.Add(-time.Nanosecond)
+	add("native-repeat", p, captureTime(prev), true, models.SourceCowrie, models.KindConnect)
+	add("legacy-repeat", "192.0.2.2", prev.In(time.FixedZone("offset", 14*3600)).Format(time.RFC3339Nano), false, models.SourceCowrie, models.KindConnect)
+	add("fresh", p, captureTime(prev), true, models.SourceJournal, models.KindConnect)
+	add("fresh", p, captureTime(prev), true, models.SourceCowrie, models.KindAccepted)
+	for _, sid := range []string{"native-repeat", "legacy-repeat", "fresh", "duplicate-here", "duplicate-here"} {
+		add(sid, p, captureTime(start), true, models.SourceCowrie, models.KindConnect)
+	}
+	a := testYieldAccess(t, st, start)
+	if a.ConnectedSessions != 2 || len(a.Ports) != 1 || a.Ports[0].Connected != 2 {
+		t.Errorf("week counted connections whose first retained Cowrie start was before the window: %+v", a.Ports)
+	}
+	h := a.ListenerHealth
+	if h.SharedHealthyBuckets != 1 || len(h.Ports) != 2 || h.Ports[0].SharedConnectedSessions == nil || *h.Ports[0].SharedConnectedSessions != 1 {
+		t.Fatalf("shared denominator should contain only the unambiguous fresh start: %+v", h)
+	}
+}
+
+func seedYieldSharedBucket(t testing.TB, st *Store, start time.Time) {
+	t.Helper()
+	ctx := t.Context()
+	for offset := 5; offset <= 285; offset += 20 {
+		at := start.Add(time.Duration(offset) * time.Second)
+		if err := st.RecordResearchCoverage(ctx, []ResearchCoverageSample{{At: at, Source: models.SourceCowrie, OK: true, Epoch: "epoch", Recorder: "recorder"}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.RecordListenerHealth(ctx, []ListenerHealthSample{
+			{At: at, Port: 22, State: ListenerBindVerified, Epoch: "epoch", Recorder: "recorder", Generation: "generation"},
+			{At: at, Port: 2022, State: ListenerBindVerified, Epoch: "epoch", Recorder: "recorder", Generation: "generation"},
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 }

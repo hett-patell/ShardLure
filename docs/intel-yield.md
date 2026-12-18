@@ -25,9 +25,10 @@ database file while the collector is writing.
 
 ## Reading the numbers
 
-- **Access:** Distinct connections with recorded Cowrie session identifiers in
-  the selected window. Modes overlap. Cowrie admission is access to the decoy,
-  not to the host. Missing recorded activity or an unknown listener is not
+- **Access:** Distinct Cowrie session identifiers whose first **retained** connection
+  starts in the selected window. A repeated connect does not move an older
+  session into this week or its shared-listener comparison. Modes overlap.
+  Cowrie admission is access to the decoy, not to the host. Missing recorded activity or an unknown listener is not
   evidence that the client did nothing. Admin OpenSSH isn’t in the Cowrie
   cohort; operator tests driven through Cowrie may still be present.
 - **Coverage:** Collector log-read coverage and observed connects by listener
@@ -40,7 +41,9 @@ database file while the collector is writing.
   separate from file events. A receipt can appear later if processing was
   pending when the event arrived.
 - **Novelty:** First in remaining archive history, not first ever observed and
-  not necessarily new to a provider. This count is anchored to archive time;
+  not necessarily new to a provider. Nonempty epoch-zero archives from both
+  Cowrie file events and download-directory reconciliation qualify. This
+  count is anchored to the earliest retained archive time;
   event outcomes are anchored to event time. Purging older history can change
   these results. The two counts do not form a monotone funnel.
 - **Sharing:** Provider ledgers roll up the most recent recorded outcome per

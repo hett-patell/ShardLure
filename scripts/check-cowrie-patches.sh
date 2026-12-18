@@ -583,6 +583,18 @@ if [[ "${actual_changed[*]}" != "${expected_changed[*]}" ]]; then
   printf '  actual:   %s\n' "${actual_changed[*]}" >&2
   exit 1
 fi
+# The same-pin upgrade verifies these exact bytes without running code from
+# a service-owned checkout. Keep its trusted release manifest exhaustive.
+PYTHONPATH="$ROOT" python3 - "$ROOT/install/cowrie-patched.json" "$cowrie" "$pin" "${actual_changed[@]}" <<'PY_CHECK'
+import json
+import sys
+from pathlib import Path
+from scripts.installer_safety import verify_cowrie_patches
+manifest, home, pin, *changed = sys.argv[1:]
+if sorted(json.loads(Path(manifest).read_bytes())["files"]) != sorted(changed):
+    raise SystemExit("same-pin manifest does not cover exactly the patched files")
+verify_cowrie_patches(Path(home), pin, Path(manifest), set())
+PY_CHECK
 patched_diff_hash="$(git -C "$cowrie" diff --binary -- | git -C "$cowrie" hash-object --stdin)"
 python3 "$ORCHESTRATOR" "$cowrie" --check
 checked_diff_hash="$(git -C "$cowrie" diff --binary -- | git -C "$cowrie" hash-object --stdin)"

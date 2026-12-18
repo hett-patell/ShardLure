@@ -32,6 +32,15 @@ it does not start a sampler.
   bracket. This is sampled evidence, not continuous uptime, public reachability,
   exposure through a firewall, or proof that SSH accepts an authenticated request.
 
+Live recorders publish a five-minute bracket only after observing the next
+UTC bucket. The bucket in which the collector starts, its still-open bucket
+at shutdown, and a whole bracket lost to a full queue or a failed write remain
+unknown, not healthy. Unreadable configuration or a change in the sampled
+ports invalidates that bracket. An ambiguous negative probe at a UTC boundary
+invalidates both neighboring brackets. A missing log is not a successful read
+even if the path appears later. This changes new measurements only; it does
+not reclassify historical rows.
+
 The default split between the `shardlure` and `cowrie` service accounts can deny
 socket-owner and open-log inspection. In that case the collector can report a
 kernel observation without counting it as verified or comparable. **Do not

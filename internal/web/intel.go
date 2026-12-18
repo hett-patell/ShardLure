@@ -283,7 +283,7 @@ func (s *Server) handleIntel(w http.ResponseWriter, r *http.Request) {
 		for _, u := range usersByActor[a.ID] {
 			row.TopUsers = append(row.TopUsers, topUserRow{User: u.Username, Hits: u.Count})
 		}
-		row.LastCommand = lastCmdByActor[a.ID]
+		row.LastCommand, _ = summaryCommandText(lastCmdByActor[a.ID])
 		resp.Actors = append(resp.Actors, row)
 	}
 
@@ -410,14 +410,17 @@ func (s *Server) handleActorDetail(w http.ResponseWriter, r *http.Request) {
 // command palette. Printable Unicode and multiline commands remain readable.
 func recentCommandRow(e store.CommandEvent) commandRow {
 	row := commandRowFromEvent(e)
-	for _, r := range row.Command {
+	row.Command, row.NonText = summaryCommandText(row.Command)
+	return row
+}
+
+func summaryCommandText(cmd string) (string, bool) {
+	for _, r := range cmd {
 		if r == unicode.ReplacementChar || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
-			row.NonText = true
-			row.Command = "Non-text shell input"
-			break
+			return "Non-text shell input", true
 		}
 	}
-	return row
+	return cmd, false
 }
 
 func commandRowFromEvent(e store.CommandEvent) commandRow {

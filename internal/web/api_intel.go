@@ -703,12 +703,12 @@ type wordlistResponse struct {
 
 func (s *Server) handleIntelWordlist(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	token := s.dashboardToken()
-	if token == "" {
+	cred := s.dashboardCredential()
+	if cred.token == "" {
 		http.Error(w, "credential wordlists require a dashboard token; set one in Settings", http.StatusForbidden)
 		return
 	}
-	if !s.requireDashboardToken(w, r, token) {
+	if !s.requireDashboardToken(w, r, cred) {
 		return
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))

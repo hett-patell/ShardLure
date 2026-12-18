@@ -54,18 +54,6 @@ type IntelYieldEvidence struct {
 
 var intelYieldFileKinds = [...]string{"upload", "redirect", "stdin", "download", "download_failed", "unknown"}
 
-// Exactly one epoch-zero artifact and at most one capture job per event. The
-// original event digest must match the expected job digest as well as both
-// result digests. A missing original digest can still represent retained
-// bytes; it cannot support the stronger matching-receipt claim.
-const intelYieldMatchedReceipt = `j.state='archived'
- AND typeof(e.sha256)='text' AND length(CAST(e.sha256 AS BLOB))=64
- AND lower(e.sha256)=a.sha256 AND j.expected_sha256=a.sha256 AND j.result_sha256=a.sha256
- AND typeof(a.sha256)='text' AND length(CAST(a.sha256 AS BLOB))=64 AND length(a.sha256)=64 AND a.sha256 NOT GLOB '*[^0-9a-f]*'
- AND typeof(a.size_bytes)='integer' AND a.size_bytes>0 AND typeof(j.result_size)='integer' AND j.result_size=a.size_bytes
- AND a.origin='cowrie_file_download' AND a.status='fetched'
- AND typeof(a.local_path)='text' AND a.local_path<>'' AND j.result_path=a.local_path`
-
 func readIntelYieldEvidence(ctx context.Context, tx *sql.Tx, start, end time.Time) (IntelYieldEvidence, error) {
 	var out IntelYieldEvidence
 	ix := make(map[string]int, len(intelYieldFileKinds))
@@ -83,7 +71,7 @@ func readIntelYieldEvidence(ctx context.Context, tx *sql.Tx, start, end time.Tim
  classified AS MATERIALIZED (
  SELECT ` + fileActivityKindSQL + ` AS activity,
   CASE WHEN j.id IS NULL THEN CASE WHEN d.event_id IS NULL THEN 'missing' ELSE 'discovery_rejected' END
-   WHEN ` + intelYieldMatchedReceipt + ` THEN 'matched'
+   WHEN ` + matchedCowrieEventReceipt + ` THEN 'matched'
    WHEN j.state='archived' THEN 'unmatched'
    WHEN j.state IN ('pending','leased','retry') THEN 'pending'
    WHEN j.state='rejected' THEN CASE WHEN j.reason='empty' THEN 'empty' ELSE 'rejected' END
@@ -179,18 +167,8 @@ SELECT 'total','','',COUNT(DISTINCT hash) FILTER(WHERE disposition='matched'),
 		}
 		return a.Reason < b.Reason
 	})
-	// Include independently retained downloads from Cowrie's fallback directory
-	// reconciliation; never promote URLs, TTYs, remote fetches or empty files.
-	// The coarse date prefix is indexable and leaves a full day for legacy
-	// RFC3339 offsets. Exact UTC checks then handle offsets/fractional widths.
-	const eligible = `origin IN ('cowrie_file_download','cowrie_download') AND fetch_epoch=0 AND status='fetched'
- AND typeof(local_path)='text' AND local_path<>'' AND typeof(sha256)='text' AND length(sha256)=64
- AND length(CAST(sha256 AS BLOB))=64 AND sha256 NOT GLOB '*[^0-9a-f]*' AND typeof(size_bytes)='integer' AND size_bytes>0`
-	const novel = `WITH hashes AS MATERIALIZED (SELECT DISTINCT sha256 FROM artifacts INDEXED BY idx_artifacts_created
- WHERE created_at>=?1 AND created_at<?2 AND ` + eligible + ` AND shardlure_time_key(created_at)>=?3 AND shardlure_time_key(created_at)<?4)
- SELECT COUNT(*) FROM hashes h WHERE NOT EXISTS(SELECT 1 FROM artifacts old
- WHERE old.sha256=h.sha256 AND old.created_at<?5 AND ` + eligible + ` AND shardlure_time_key(old.created_at)<?3)`
-	if err := tx.QueryRowContext(ctx, novel, start.AddDate(0, 0, -1).Format(time.DateOnly), end.AddDate(0, 0, 1).Format(time.DateOnly), captureTime(start), captureTime(end), start.AddDate(0, 0, 1).Format(time.DateOnly)).Scan(&out.FirstRetainedHashes); err != nil {
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM ("+firstRetainedCowrieArchivesSQL+")",
+		firstRetainedArchiveArgs(start, end)...).Scan(&out.FirstRetainedHashes); err != nil {
 		return out, err
 	}
 	// Only allow typed enum pairs out of the store. Declared/received counts,

@@ -25,62 +25,71 @@ const (
 // It carries aggregate counts from fully covered UTC hours and no IP, session,
 // command, hash or other individual evidence.
 type researchSensorManifest struct {
-	Schema        string                 `json:"schema"`
-	GeneratedAt   string                 `json:"generatedAt"`
-	SensorID      string                 `json:"sensorId"`
-	Epoch         string                 `json:"epoch"`
-	Profile       string                 `json:"profile"`
-	Version       string                 `json:"version"`       // ShardLure collector build
-	CowrieVersion string                 `json:"cowrieVersion"` // actual honeypot version
-	BucketSeconds int                    `json:"bucketSeconds"`
-	Hours         []researchManifestHour `json:"hours"`
+	researchManifestHeader
+	Hours []researchManifestHour `json:"hours"`
 }
 
-type researchManifestHour struct {
-	Start           string                 `json:"start"`
-	CowrieConnected int64                  `json:"cowrieConnected"`
-	CowrieAccepted  int64                  `json:"cowrieAccepted"`
-	CowrieCommands  int64                  `json:"cowrieCommands"`
-	CowrieUploads   int64                  `json:"cowrieUploads"`
-	CowrieDownloads int64                  `json:"cowrieDownloads"`
-	CowrieTunnels   int64                  `json:"cowrieTunnels"`
-	Yield           *researchManifestYield `json:"yield,omitempty"`
+type researchManifestHeader struct {
+	Schema        string `json:"schema"`
+	GeneratedAt   string `json:"generatedAt"`
+	SensorID      string `json:"sensorId"`
+	Epoch         string `json:"epoch"`
+	Profile       string `json:"profile"`
+	Version       string `json:"version"`       // ShardLure collector build
+	CowrieVersion string `json:"cowrieVersion"` // actual honeypot version
+	BucketSeconds int    `json:"bucketSeconds"`
+}
+
+type researchManifestHour researchHourWire[int64]
+
+// The same wire keys are used to encode counts and to require their presence
+// on decode (a nil pointer means absent or null, not an observed zero).
+type researchHourWire[Count int64 | *int64] struct {
+	Start                   string                 `json:"start"`
+	CowrieConnected         Count                  `json:"cowrieConnected"`
+	CowrieAccepted          Count                  `json:"cowrieAccepted"`
+	CowrieCommands          Count                  `json:"cowrieCommands"`
+	CowrieUploads           Count                  `json:"cowrieUploads"`
+	CowrieNetworkDownloads  Count                  `json:"cowrieNetworkDownloads"`
+	CowrieDownloadFailures  Count                  `json:"cowrieDownloadFailures"`
+	CowrieRedirects         Count                  `json:"cowrieRedirects"`
+	CowrieStdinWrites       Count                  `json:"cowrieStdinWrites"`
+	CowrieUnclassifiedFiles Count                  `json:"cowrieUnclassifiedFiles"`
+	CowrieTunnels           Count                  `json:"cowrieTunnels"`
+	Yield                   *researchManifestYield `json:"yield,omitempty"`
 }
 
 // Imported hours must carry measured counts. Missing or null values cannot
 // stand in for zero observations in a covered hour.
 func (h *researchManifestHour) UnmarshalJSON(data []byte) error {
-	var row struct {
-		Start           string                 `json:"start"`
-		CowrieConnected *int64                 `json:"cowrieConnected"`
-		CowrieAccepted  *int64                 `json:"cowrieAccepted"`
-		CowrieCommands  *int64                 `json:"cowrieCommands"`
-		CowrieUploads   *int64                 `json:"cowrieUploads"`
-		CowrieDownloads *int64                 `json:"cowrieDownloads"`
-		CowrieTunnels   *int64                 `json:"cowrieTunnels"`
-		Yield           *researchManifestYield `json:"yield"`
-	}
+	var row researchHourWire[*int64]
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&row); err != nil {
 		return err
 	}
 	if row.CowrieConnected == nil || row.CowrieAccepted == nil || row.CowrieCommands == nil ||
-		row.CowrieUploads == nil || row.CowrieDownloads == nil || row.CowrieTunnels == nil {
+		row.CowrieUploads == nil || row.CowrieNetworkDownloads == nil || row.CowrieDownloadFailures == nil ||
+		row.CowrieRedirects == nil || row.CowrieStdinWrites == nil || row.CowrieUnclassifiedFiles == nil || row.CowrieTunnels == nil {
 		return errors.New("manifest hour is missing measured counts")
 	}
 	*h = researchManifestHour{Start: row.Start, CowrieConnected: *row.CowrieConnected,
 		CowrieAccepted: *row.CowrieAccepted, CowrieCommands: *row.CowrieCommands,
-		CowrieUploads:   *row.CowrieUploads,
-		CowrieDownloads: *row.CowrieDownloads, CowrieTunnels: *row.CowrieTunnels, Yield: row.Yield}
+		CowrieUploads: *row.CowrieUploads, CowrieNetworkDownloads: *row.CowrieNetworkDownloads,
+		CowrieDownloadFailures: *row.CowrieDownloadFailures, CowrieRedirects: *row.CowrieRedirects,
+		CowrieStdinWrites: *row.CowrieStdinWrites, CowrieUnclassifiedFiles: *row.CowrieUnclassifiedFiles,
+		CowrieTunnels: *row.CowrieTunnels, Yield: row.Yield}
 	return nil
 }
 
-var researchBehaviorCategories = []string{"connect", "accepted", "command", "upload", "download", "tunnel"}
+// The unclassified file counter quantifies missing evidence, not an observed
+// behavior: it cannot manufacture shared or union category-hours.
+var researchBehaviorCategories = [...]string{"connect", "accepted", "command", "upload", "network download", "failed download", "local redirect", "local stdin write", "tunnel"}
 
-func (h researchManifestHour) categoryCounts() []int64 {
-	return []int64{h.CowrieConnected, h.CowrieAccepted, h.CowrieCommands,
-		h.CowrieUploads, h.CowrieDownloads, h.CowrieTunnels}
+func (h researchManifestHour) categoryCounts() [len(researchBehaviorCategories)]int64 {
+	return [len(researchBehaviorCategories)]int64{h.CowrieConnected, h.CowrieAccepted, h.CowrieCommands,
+		h.CowrieUploads, h.CowrieNetworkDownloads, h.CowrieDownloadFailures,
+		h.CowrieRedirects, h.CowrieStdinWrites, h.CowrieTunnels}
 }
 
 func researchTagCell(tag string) string {
@@ -276,10 +285,12 @@ func researchAlignedHourWindow(since, until time.Time) (time.Time, time.Time) {
 func (s *Server) researchSensorManifest(ctx context.Context, meta store.ResearchDeployment, since, until time.Time) (researchSensorManifest, error) {
 	since, until = researchAlignedHourWindow(since, until)
 	manifest := researchSensorManifest{
-		Schema: store.ResearchSensorSchema, GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		SensorID: meta.SensorID, Epoch: meta.Epoch, Profile: meta.Profile,
-		Version: meta.Version, CowrieVersion: meta.CowrieVersion,
-		BucketSeconds: store.ResearchCoverageBucketSeconds, Hours: make([]researchManifestHour, 0),
+		researchManifestHeader: researchManifestHeader{
+			Schema: store.ResearchSensorSchema, GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+			SensorID: meta.SensorID, Epoch: meta.Epoch, Profile: meta.Profile,
+			Version: meta.Version, CowrieVersion: meta.CowrieVersion, BucketSeconds: store.ResearchCoverageBucketSeconds,
+		},
+		Hours: make([]researchManifestHour, 0),
 	}
 	if !until.After(since) {
 		return manifest, nil
@@ -342,13 +353,12 @@ func (s *Server) researchSensorManifest(ctx context.Context, meta store.Research
 		y := byYield[start.Unix()]
 		manifest.Hours = append(manifest.Hours, researchManifestHour{
 			Start:           start.Format(time.RFC3339),
-			CowrieConnected: int64(item.Cowrie.Connected),
-			CowrieAccepted:  int64(item.Cowrie.Accepted),
-			CowrieCommands:  int64(item.Cowrie.Commands),
-			CowrieUploads:   int64(item.Cowrie.Upload),
-			CowrieDownloads: int64(item.Cowrie.Download),
-			CowrieTunnels:   int64(item.Cowrie.Tunnel),
-			Yield:           &researchManifestYield{NewArchiveHashes: y.NewArchiveHashes, Bazaar: y.Bazaar, URLhaus: y.URLhaus, ThreatFox: y.ThreatFox},
+			CowrieConnected: item.Cowrie.Connected, CowrieAccepted: item.Cowrie.Accepted,
+			CowrieCommands: item.Cowrie.Commands, CowrieTunnels: item.Cowrie.Tunnels,
+			CowrieUploads: item.Cowrie.Uploads, CowrieNetworkDownloads: item.Cowrie.NetworkDownloads,
+			CowrieDownloadFailures: item.Cowrie.DownloadFailures, CowrieRedirects: item.Cowrie.Redirects,
+			CowrieStdinWrites: item.Cowrie.StdinWrites, CowrieUnclassifiedFiles: item.Cowrie.UnclassifiedFiles,
+			Yield: &researchManifestYield{NewArchiveHashes: y.NewArchiveHashes, Bazaar: y.Bazaar, URLhaus: y.URLhaus, ThreatFox: y.ThreatFox},
 		})
 	}
 	return manifest, nil
@@ -389,10 +399,9 @@ func researchManifestCountOK(n int64) bool {
 	return n >= 0 && n <= researchManifestMaxCount
 }
 
+// validateResearchManifest checks a decoded v2 document. The compare handler
+// selects that schema before decoding the version-specific hour fields.
 func validateResearchManifest(manifest *researchSensorManifest) error {
-	if manifest.Schema != store.ResearchSensorSchema {
-		return errors.New("unsupported manifest schema")
-	}
 	if manifest.BucketSeconds != store.ResearchCoverageBucketSeconds {
 		return errors.New("unsupported coverage bucket")
 	}
@@ -432,6 +441,9 @@ func validateResearchManifest(manifest *researchSensorManifest) error {
 			return errors.New("hours must be ascending and unique")
 		}
 		previous = hour.Start
+		if !researchManifestCountOK(hour.CowrieUnclassifiedFiles) {
+			return errors.New("invalid unclassified file count")
+		}
 		for _, count := range hour.categoryCounts() {
 			if !researchManifestCountOK(count) {
 				return errors.New("invalid count")
@@ -482,10 +494,15 @@ func (s *Server) handleResearchSensorCompare(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, researchCompareMaxBytes)
-	var imported researchSensorManifest
+	// Read the version before decoding its hour shape, even when hours is
+	// the first JSON member. A legacy aggregate cannot be split after export.
+	var envelope struct {
+		researchManifestHeader
+		Hours json.RawMessage `json:"hours"`
+	}
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&imported); err != nil {
+	if err := decoder.Decode(&envelope); err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
 			http.Error(w, "manifest exceeds the 1 MiB limit", http.StatusRequestEntityTooLarge)
@@ -501,6 +518,19 @@ func (s *Server) handleResearchSensorCompare(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		http.Error(w, "manifest must contain one JSON document", http.StatusBadRequest)
+		return
+	}
+	if envelope.Schema == "shardlure.research.sensor/v1" {
+		http.Error(w, "Snapshot schema mismatch: v1 grouped network downloads, local writes, failed attempts and unknown files. Upgrade the source sensor and re-export a v2 snapshot; v1 totals cannot be split.", http.StatusUnprocessableEntity)
+		return
+	}
+	if envelope.Schema != store.ResearchSensorSchema {
+		http.Error(w, "invalid manifest: unsupported snapshot schema (expected "+store.ResearchSensorSchema+")", http.StatusBadRequest)
+		return
+	}
+	imported := researchSensorManifest{researchManifestHeader: envelope.researchManifestHeader}
+	if err := json.Unmarshal(envelope.Hours, &imported.Hours); err != nil {
+		http.Error(w, "invalid v2 manifest hours: expected measured counts for all behavior and file classes", http.StatusBadRequest)
 		return
 	}
 	if err := validateResearchManifest(&imported); err != nil {
@@ -619,7 +649,7 @@ func (s *Server) handleResearchSensorCompare(w http.ResponseWriter, r *http.Requ
 			strconv.Itoa(totalShared), strconv.Itoa(totalShared + totalLocalOnly + totalRemoteOnly),
 		}}},
 	}
-	note := "Aggregate overlap uses only shared covered UTC hours. Rates are descriptive; two sensors do not prove cause. No identifiers or raw evidence are imported or persisted."
+	note := "Aggregate overlap uses only shared covered UTC hours. File categories count distinct sessions per hour, not files or archive receipts. Unclassified file events do not contribute to behavior overlap. Rates are descriptive; two sensors do not prove cause. No identifiers or raw evidence are imported or persisted."
 	if variants {
 		note += " Test variants use different profiles in the same experiment epoch. Compare the intended change only; address space and campaigns can still bias results."
 	}

@@ -24,6 +24,10 @@ import (
 )
 
 type Result struct {
+	// LogRead means this call opened and checked the actual source file,
+	// including a valid empty file or an unchanged cursor at EOF. Missing
+	// append input remains a nonfatal no-op, but is not a witnessed read.
+	LogRead bool
 	Events  int
 	Actors  int
 	Skipped int
@@ -103,6 +107,7 @@ func IngestFile(st *store.Store, path string, adminIPs []string, replace bool) (
 	res, err := persistEvents(st, events, adminIPs)
 	if res != nil {
 		res.Skipped = skipped
+		res.LogRead = err == nil
 	}
 	return res, err
 }
@@ -139,6 +144,13 @@ func IngestFileAppendContext(ctx context.Context, st *store.Store, path string, 
 	if err != nil {
 		return nil, err
 	}
+	// Tie coverage to this descriptor and this completed pass, not to a
+	// later stat of a path that may already have been rotated or created.
+	defer func() {
+		if err == nil && res != nil && fi.Mode().IsRegular() {
+			res.LogRead = true
+		}
+	}()
 	inode := fileInode(fi)
 
 	prev, found, err := st.GetIngestState(ctx, models.SourceCowrie, path)

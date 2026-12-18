@@ -8,6 +8,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/networkshard/shardlure/internal/ingest/cowrie"
 	"github.com/networkshard/shardlure/internal/observability"
 	"github.com/networkshard/shardlure/internal/store"
 	"github.com/networkshard/shardlure/pkg/models"
@@ -27,13 +28,18 @@ const (
 // was reachable or accepting connections. Journal observations are follower
 // progress (heartbeat or new journal ingestion), not sshd reachability.
 type researchCoverageRecorder struct {
-	st         *store.Store
+	st         coverageSink
 	m          *observability.Monitor
 	epoch      string
 	recorderID string
 	cowriePath string
 
-	observations chan store.ResearchCoverageSample
+	// One current accumulator per producer. Only closed Cowrie brackets
+	// cross goroutines; the ingest worker never waits for SQLite.
+	cowrieWindow, journalWindow coverageWindow
+	observations                chan store.ResearchCoverageBracket
+	measureFrom                 time.Time
+	now                         func() time.Time
 	// Journal evidence must change; repeatedly promoting a stale LastSuccess
 	// would turn one old read into an apparently continuous bracket.
 	journalSuccess     uint64
@@ -44,85 +50,131 @@ type researchCoverageRecorder struct {
 	lastErrorMsg string
 }
 
-func newResearchCoverageRecorder(st *store.Store, m *observability.Monitor, cowriePath string) *researchCoverageRecorder {
-	return &researchCoverageRecorder{
-		st: st, m: m, epoch: store.ResearchDeploymentMeta().Epoch, cowriePath: cowriePath,
-		observations: make(chan store.ResearchCoverageSample, 8),
-		// A boot fence, not a sensor identity. A same-epoch quick restart in
-		// one bucket is then recorded as a restart instead of being merged
-		// into one apparently continuous bracket.
-		recorderID: fmt.Sprintf("%d-%d", time.Now().UnixNano(), os.Getpid()),
+type coverageSink interface {
+	RecordClosedResearchCoverage(context.Context, store.ResearchCoverageBracket) error
+	PruneResearchCoverage(context.Context, time.Time) error
+}
+
+type coverageWindow struct {
+	bucket  time.Time
+	open    store.ResearchCoverageBracket
+	invalid bool
+}
+
+// The single producer advances its own clock, not the persistence worker's
+// ticker. A slow writer therefore cannot seal a bracket ahead of its tail.
+func (w *coverageWindow) advance(now time.Time) (store.ResearchCoverageBracket, bool) {
+	bucket := now.UTC().Truncate(store.ResearchCoverageBucket)
+	if !bucket.After(w.bucket) {
+		if bucket.Before(w.bucket) {
+			w.invalid = true
+		}
+		return store.ResearchCoverageBracket{}, false
+	}
+	closed, publish := w.open, !w.invalid && !w.open.Bucket().IsZero()
+	*w = coverageWindow{bucket: bucket}
+	return closed, publish
+}
+
+func (w *coverageWindow) add(s store.ResearchCoverageSample) {
+	if w.invalid || !s.At.UTC().Truncate(store.ResearchCoverageBucket).Equal(w.bucket) || !w.open.Observe(s) {
+		w.invalid = true
 	}
 }
 
-// observeCowrie is called by the live Cowrie worker with the exact ingest
-// result. Capture polling is deliberately not part of this signal.
-func (r *researchCoverageRecorder) observeCowrie(ctx context.Context, err error, skipped int) {
-	if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-		return
+func newResearchCoverageRecorder(st *store.Store, m *observability.Monitor, cowriePath string) *researchCoverageRecorder {
+	boot := time.Now().UTC()
+	return &researchCoverageRecorder{
+		st: st, m: m, epoch: store.ResearchDeploymentMeta().Epoch, cowriePath: cowriePath, now: time.Now,
+		observations: make(chan store.ResearchCoverageBracket, 8),
+		// On a quick restart the previous process may have lost its final
+		// observation. Never certify the bucket containing this process start.
+		measureFrom: boot.Truncate(store.ResearchCoverageBucket).Add(store.ResearchCoverageBucket),
+		recorderID:  fmt.Sprintf("%d-%d", boot.UnixNano(), os.Getpid()),
+	}
+}
+
+// cowrieSample uses only the result of the actual ingest attempt. Shutdown
+// is not a source failure; expiry of the live worker’s read budget is.
+func (r *researchCoverageRecorder) cowrieSample(ctx context.Context, res *cowrie.Result, err error) (store.ResearchCoverageSample, bool) {
+	if r.cowriePath == "" || errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled) {
+		return store.ResearchCoverageSample{}, false
 	}
 	sample := store.ResearchCoverageSample{
-		At: time.Now().UTC(), Source: models.SourceCowrie, Epoch: r.epoch, Recorder: r.recorderID,
-		OK: err == nil, Skipped: skipped,
+		At: r.now().UTC(), Source: models.SourceCowrie, Epoch: r.epoch, Recorder: r.recorderID,
+		OK: ctx.Err() == nil && err == nil && res != nil && res.LogRead,
 	}
-	if err == nil {
-		if r.cowriePath == "" {
-			return // no configured log: collector-observed coverage is unknown
-		}
-		if _, statErr := os.Stat(r.cowriePath); statErr != nil {
-			// The incremental reader treats a missing file as an empty success,
-			// so the existence check is the real read bracket.
-			sample.OK = false
-			sample.Skipped = 0
-		}
+	if res != nil {
+		sample.Skipped = res.Skipped
 	}
-	select {
-	case r.observations <- sample:
-	default:
-		// The recorder is behind; a dropped observation leaves the bucket
-		// incomplete (unknown), never a false healthy sample.
-	}
+	return sample, true
 }
 
-// Run processes explicit Cowrie observations and samples journal follower
-// progress until ctx ends.
+func (r *researchCoverageRecorder) observeCowrie(ctx context.Context, res *cowrie.Result, err error) {
+	sample, ok := r.cowrieSample(ctx, res, err)
+	if !ok || sample.At.Before(r.measureFrom) {
+		return
+	}
+	if closed, publish := r.cowrieWindow.advance(sample.At); publish {
+		select {
+		case r.observations <- closed:
+		default:
+			// Drop this entire closed bucket. No partial prefix has ever
+			// been published, even if the database is wedged for many days.
+		}
+	}
+	r.cowrieWindow.add(sample)
+}
+
+// Run writes completed brackets. On shutdown the open bucket is deliberately
+// not flushed: the final seconds may still contain a failure or a restart.
 func (r *researchCoverageRecorder) Run(ctx context.Context) {
 	ticker := time.NewTicker(researchCoverageSampleInterval)
 	defer ticker.Stop()
 	for {
+		var err error
 		select {
 		case <-ctx.Done():
 			return
-		case sample := <-r.observations:
-			if err := r.persist(ctx, []store.ResearchCoverageSample{sample}); err != nil && ctx.Err() == nil {
-				r.logError(err)
-			}
+		case closed := <-r.observations:
+			err = r.persist(ctx, closed)
 		case <-ticker.C:
-			samples, err := r.journalSamples()
-			if err == nil && len(samples) > 0 {
-				err = r.persist(ctx, samples)
-			}
-			if err != nil && ctx.Err() == nil {
-				r.logError(err)
-			}
+			err = r.tickJournal(ctx)
+		}
+		if err != nil && ctx.Err() == nil {
+			r.logError(err)
 		}
 	}
 }
 
-func (r *researchCoverageRecorder) journalSamples() ([]store.ResearchCoverageSample, error) {
-	now := time.Now().UTC()
+func (r *researchCoverageRecorder) tickJournal(ctx context.Context) error {
+	now := r.now().UTC()
+	if now.Before(r.measureFrom) {
+		return nil
+	}
+	closed, publish := r.journalWindow.advance(now)
+	if sample, ok := r.journalSample(now); ok {
+		r.journalWindow.add(sample)
+	}
+	if publish {
+		return r.persist(ctx, closed)
+	}
+	return nil
+}
+
+func (r *researchCoverageRecorder) journalSample(now time.Time) (store.ResearchCoverageSample, bool) {
 	snap := r.m.Snapshot()
 	state := snap.Workers[observability.JournalTail]
 	if !state.Enabled {
-		return nil, nil
+		return store.ResearchCoverageSample{}, false
 	}
 	sample := store.ResearchCoverageSample{At: now, Source: models.SourceJournal, Epoch: r.epoch, Recorder: r.recorderID}
 	if state.Failure != observability.FailureNone {
 		sample.OK = false
-		return []store.ResearchCoverageSample{sample}, nil
+		return sample, true
 	}
 	if !state.Running {
-		return nil, nil
+		return store.ResearchCoverageSample{}, false
 	}
 	read := snap.Ingest[observability.Journal][observability.Success]
 	changed := read > r.journalSuccess
@@ -133,18 +185,21 @@ func (r *researchCoverageRecorder) journalSamples() ([]store.ResearchCoverageSam
 	}
 	if changed || newSuccess {
 		sample.OK = true
-		return []store.ResearchCoverageSample{sample}, nil
+		return sample, true
 	}
-	return nil, nil
+	return store.ResearchCoverageSample{}, false
 }
 
-func (r *researchCoverageRecorder) persist(ctx context.Context, samples []store.ResearchCoverageSample) error {
-	if len(samples) > 0 {
-		if err := r.st.RecordResearchCoverage(ctx, samples); err != nil {
+func (r *researchCoverageRecorder) persist(ctx context.Context, closed store.ResearchCoverageBracket) error {
+	now := r.now().UTC()
+	// A long storage stall can leave old aggregate values in the bounded
+	// queue. Never resurrect them after this hour's prune has already run.
+	if !closed.Bucket().Before(now.Add(-store.ResearchCoverageRetention).Truncate(store.ResearchCoverageBucket)) {
+		if err := r.st.RecordClosedResearchCoverage(ctx, closed); err != nil {
 			return err
 		}
 	}
-	return r.prune(ctx, time.Now().UTC())
+	return r.prune(ctx, now)
 }
 
 func (r *researchCoverageRecorder) prune(ctx context.Context, now time.Time) error {

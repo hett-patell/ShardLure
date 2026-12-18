@@ -41,27 +41,19 @@ func (s *Store) ensureArtifactsTable() error {
 	// Runs the DDL once; every later call is a cheap sync.Once check (no DDL,
 	// no writeMu) instead of a CREATE-TABLE on every read/write.
 	s.onceArtifacts.Do(func() {
-		// The ladder creates the table (v17) and rebuilds it into this shape
-		// (v27) before any caller gets here, so the CREATE is normally a
-		// no-op; it stays so the lazy path and the ladder agree on the shape.
-		if _, err := s.execWrite(artifactsTableDDL); err != nil {
-			s.errArtifacts = err
-			return
-		}
-		// Indexes for the hot artifact queries. Only UNIQUE(url) existed before,
-		// so GetArtifactBySHA (WHERE sha256), CowrieTTYArtifactForSession
-		// (WHERE session_id), the bazaar pending NOT-IN (WHERE sha256), and
-		// ListRecentArtifacts / ArtifactsForShare (ORDER BY created_at) all
-		// full-scanned the table. This function owns the table (lazily created),
-		// so the indexes live here; the v27 rung recreates them after its
-		// rebuild from the same artifactsLazyIndexes text. The (url,
-		// fetch_epoch) key replaces v27's dropped UNIQUE(url).
-		for _, ddl := range append([]string{artifactsURLEpochIndex}, artifactsLazyIndexes...) {
-			if _, err := s.execWrite(ddl); err != nil {
-				s.errArtifacts = err
-				return
+		// The v27 ladder and this lazy path share the DDL. Use new names for
+		// the changed partial-index predicates: IF NOT EXISTS cannot update
+		// an older definition and INDEXED BY would then have no query plan.
+		// Publish the new pair atomically. Keep any old indexes for readers
+		// that still name them (the database schema version has not changed).
+		s.errArtifacts = s.WithTx(func(tx *sql.Tx) error {
+			for _, ddl := range append([]string{artifactsTableDDL, artifactsURLEpochIndex}, artifactsLazyIndexes...) {
+				if _, err := tx.Exec(ddl); err != nil {
+					return err
+				}
 			}
-		}
+			return nil
+		})
 	})
 	return s.errArtifacts
 }

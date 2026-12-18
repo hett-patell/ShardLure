@@ -84,6 +84,9 @@ type Server struct {
 	// fallbacks (config/Options/env) used when the keystore has no value.
 	keys *settings.Keystore
 
+	// Coordinate credential snapshots with changes to both the saved token and
+	// its session signing key. An in-flight sign-in keeps its original snapshot.
+	browserSessionMu   sync.RWMutex
 	browserSessionOnce sync.Once
 	browserSessionKey  [32]byte
 	// vt resolves captured payload hashes on VirusTotal. Built lazily (see
@@ -1330,7 +1333,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	html := indexHTML
-	if token := s.dashboardToken(); token != "" && (matchDashboardToken(dashboardHeaderToken(r), token) || s.hasDashboardSession(r, token)) {
+	if cred := s.dashboardCredential(); cred.token != "" && (matchDashboardToken(dashboardHeaderToken(r), cred.token) || cred.hasSession(r)) {
 		html = strings.Replace(html, "<!-- archive-signals -->", archiveSignalsPanel, 1)
 		if s.canaryEnabled {
 			html = strings.Replace(html, "<!-- operator-receipts -->", canaryPanelHTML, 1)
@@ -1409,8 +1412,8 @@ func (s *Server) refuseUnauthenticatedDashboard(w http.ResponseWriter, r *http.R
 // Cookie-authenticated writes must prove same-origin. API query credentials
 // are never accepted.
 func (s *Server) requireDashboardAuth(w http.ResponseWriter, r *http.Request) bool {
-	expected := s.dashboardToken()
-	if expected == "" {
+	expected := s.dashboardCredential()
+	if expected.token == "" {
 		return !s.refuseUnauthenticatedDashboard(w, r)
 	}
 	return s.requireDashboardToken(w, r, expected)
@@ -1418,11 +1421,11 @@ func (s *Server) requireDashboardAuth(w http.ResponseWriter, r *http.Request) bo
 
 // requireDashboardToken checks a nonempty token snapshot so a concurrent
 // rotation or removal cannot turn a mandatory token check into open mode.
-func (s *Server) requireDashboardToken(w http.ResponseWriter, r *http.Request, expected string) bool {
-	if matchDashboardToken(dashboardHeaderToken(r), expected) {
+func (s *Server) requireDashboardToken(w http.ResponseWriter, r *http.Request, expected dashboardCredential) bool {
+	if matchDashboardToken(dashboardHeaderToken(r), expected.token) {
 		return true
 	}
-	if s.hasDashboardSession(r, expected) {
+	if expected.hasSession(r) {
 		if r.Header.Get("Sec-Fetch-Site") == "cross-site" ||
 			(r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !s.sameOriginRequest(r)) {
 			http.Error(w, "same-origin request required", http.StatusForbidden)
@@ -1838,8 +1841,8 @@ func (s *Server) registerCampaignRoutes(mux *http.ServeMux) {
 func (s *Server) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
-		expected := s.dashboardToken()
-		if expected == "" {
+		expected := s.dashboardCredential()
+		if expected.token == "" {
 			http.Error(w, "operator actions require a configured dashboard token", http.StatusForbidden)
 			return
 		}
@@ -1849,7 +1852,7 @@ func (s *Server) guard(h http.HandlerFunc) http.HandlerFunc {
 		// Cookies alone do not authorize quota-spending GETs: a browser
 		// from another origin cannot add this header without a CORS preflight.
 		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
-			!matchDashboardToken(dashboardHeaderToken(r), expected) && r.Header.Get(dashboardLookupHeader) != "1" {
+			!matchDashboardToken(dashboardHeaderToken(r), expected.token) && r.Header.Get(dashboardLookupHeader) != "1" {
 			http.Error(w, "same-origin lookup request required", http.StatusForbidden)
 			return
 		}

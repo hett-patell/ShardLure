@@ -9,31 +9,65 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/networkshard/shardlure/internal/settings"
 )
 
 const dashboardSessionCookie = "shardlure_session"
 const dashboardLookupHeader = "X-ShardLure-Request"
 
-// The session cookie is scoped to this server process and token generation.
-// A cookie is not a reusable CLI bearer, and rotating the token invalidates
-// every prior cookie without storing per-session state.
-func (s *Server) dashboardSessionValue(token string) string {
+// A request proves and issues credentials against one immutable generation.
+// The signing key changes on a saved-token transition even if an old token
+// string is reused or an equal-valued environment fallback becomes effective.
+type dashboardCredential struct {
+	token      string
+	sessionKey [32]byte
+}
+
+func (s *Server) dashboardCredential() dashboardCredential {
+	s.browserSessionMu.RLock()
+	defer s.browserSessionMu.RUnlock()
+	return s.dashboardCredentialLocked()
+}
+
+func (s *Server) dashboardCredentialLocked() dashboardCredential {
 	s.browserSessionOnce.Do(func() { rand.Read(s.browserSessionKey[:]) })
-	mac := hmac.New(sha256.New, s.browserSessionKey[:])
-	_, _ = io.WriteString(mac, token)
+	return dashboardCredential{token: s.dashboardToken(), sessionKey: s.browserSessionKey}
+}
+
+// setDashboardToken is the only runtime writer of the dashboard token.
+// Hold the same lock that readers use across persistence and key rotation;
+// relying on a request to observe the intermediate value misses A → B → A.
+func (s *Server) setDashboardToken(value string) (dashboardCredential, error) {
+	s.browserSessionMu.Lock()
+	defer s.browserSessionMu.Unlock()
+	previous := s.dashboardCredentialLocked()
+	hadOverride := s.keys.HasDB(settings.KeyDashToken)
+	if err := s.keys.Set(settings.KeyDashToken, value); err != nil {
+		return dashboardCredential{}, err
+	}
+	if previous.token != s.dashboardToken() || hadOverride != (value != "") {
+		rand.Read(s.browserSessionKey[:])
+	}
+	return s.dashboardCredentialLocked(), nil
+}
+
+func (c dashboardCredential) sessionValue() string {
+	mac := hmac.New(sha256.New, c.sessionKey[:])
+	_, _ = io.WriteString(mac, c.token)
 	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func (s *Server) writeDashboardSession(w http.ResponseWriter, token string, secure bool) {
+func (c dashboardCredential) writeSession(w http.ResponseWriter, secure bool) {
 	http.SetCookie(w, &http.Cookie{
-		Name: dashboardSessionCookie, Value: s.dashboardSessionValue(token), Path: "/",
+		Name: dashboardSessionCookie, Value: c.sessionValue(), Path: "/",
 		HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure,
 	})
 }
 
-func (s *Server) hasDashboardSession(r *http.Request, expected string) bool {
+func (c dashboardCredential) hasSession(r *http.Request) bool {
 	ck, err := r.Cookie(dashboardSessionCookie)
-	return err == nil && matchDashboardToken(ck.Value, s.dashboardSessionValue(expected))
+	return err == nil && matchDashboardToken(ck.Value, c.sessionValue())
 }
 
 func dashboardHeaderToken(r *http.Request) string {
@@ -49,18 +83,18 @@ func dashboardHeaderToken(r *http.Request) string {
 // it is not suitable for new bookmarks or URLs that a proxy might log.
 func (s *Server) requirePageAuth(w http.ResponseWriter, r *http.Request) bool {
 	w.Header().Set("Cache-Control", "no-store")
-	expected := s.dashboardToken()
-	if expected == "" && s.refuseUnauthenticatedDashboard(w, r) {
+	expected := s.dashboardCredential()
+	if expected.token == "" && s.refuseUnauthenticatedDashboard(w, r) {
 		return false
 	}
 	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Query().Has("token") {
-		if expected != "" && r.Method == http.MethodGet && matchDashboardToken(r.URL.Query().Get("token"), expected) {
+		if expected.token != "" && r.Method == http.MethodGet && matchDashboardToken(r.URL.Query().Get("token"), expected.token) {
 			_, secure, err := s.originPolicy.Expected(r)
 			if err != nil {
 				http.Error(w, "invalid request origin", http.StatusForbidden)
 				return false
 			}
-			s.writeDashboardSession(w, expected, secure)
+			expected.writeSession(w, secure)
 		}
 		stripDashboardTokenQuery(w, r)
 		return false
@@ -74,7 +108,7 @@ func (s *Server) requirePageAuth(w http.ResponseWriter, r *http.Request) bool {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return false
 	}
-	if expected == "" || matchDashboardToken(dashboardHeaderToken(r), expected) || s.hasDashboardSession(r, expected) {
+	if expected.token == "" || matchDashboardToken(dashboardHeaderToken(r), expected.token) || expected.hasSession(r) {
 		return true
 	}
 	writeDashboardSignIn(w, r)
@@ -92,13 +126,13 @@ func stripDashboardTokenQuery(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, target, http.StatusFound)
 }
 
-func (s *Server) signInDashboard(w http.ResponseWriter, r *http.Request, expected string) {
+func (s *Server) signInDashboard(w http.ResponseWriter, r *http.Request, expected dashboardCredential) {
 	_, secure, err := s.originPolicy.Expected(r)
 	if err != nil || !s.sameOriginRequest(r) {
 		http.Error(w, "same-origin sign-in required", http.StatusForbidden)
 		return
 	}
-	if expected == "" {
+	if expected.token == "" {
 		http.Error(w, "dashboard sign-in is not configured", http.StatusForbidden)
 		return
 	}
@@ -107,11 +141,11 @@ func (s *Server) signInDashboard(w http.ResponseWriter, r *http.Request, expecte
 		http.Error(w, "invalid sign-in form", http.StatusBadRequest)
 		return
 	}
-	if !matchDashboardToken(r.PostForm.Get("token"), expected) {
+	if !matchDashboardToken(r.PostForm.Get("token"), expected.token) {
 		writeDashboardSignIn(w, r)
 		return
 	}
-	s.writeDashboardSession(w, expected, secure)
+	expected.writeSession(w, secure)
 	http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
 }
 

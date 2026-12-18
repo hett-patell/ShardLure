@@ -55,11 +55,12 @@ func runCanaryWebhook(ctx context.Context, cfg config.Config, args []string, get
 	if kind == "" {
 		kind = "http"
 	}
-	mode := "accepting configured canary receipts"
-	if tokenID == "" {
-		mode = "validation only; no token ID configured"
+	record := tokenID != ""
+	mode := "validation only; no token ID configured"
+	if record {
+		mode = "accepting configured canary receipts"
 	}
-	return runReceiptServer(ctx, cfg, addr, "canary webhook", mode, kind, out, func(save saveReceipt) (http.Handler, error) {
+	return runReceiptServer(ctx, cfg, addr, "canary webhook", mode, kind, record, out, func(save saveReceipt) (http.Handler, error) {
 		return canary.NewTypedHandler(kind, secret, tokenID, cfg.Canary.Sensor, cfg.Canary.Decoy, save)
 	})
 }
@@ -72,16 +73,19 @@ func runDecoyAI(ctx context.Context, cfg config.Config, args []string, getenv fu
 	if err != nil {
 		return err
 	}
-	return runReceiptServer(ctx, cfg, addr, "decoy inference", "canned responses only", "decoy_ai", out, func(save saveReceipt) (http.Handler, error) {
+	return runReceiptServer(ctx, cfg, addr, "decoy inference", "canned responses only", "decoy_ai", true, out, func(save saveReceipt) (http.Handler, error) {
 		return decoyai.NewHandler(getenv(decoyAIKeyEnv), cfg.DecoyAI.Sensor, cfg.DecoyAI.Decoy, save)
 	})
 }
 
 type saveReceipt func(context.Context, [32]byte, string, string, time.Time, time.Time) error
 
-func runReceiptServer(ctx context.Context, cfg config.Config, addr, name, mode, kind string, out io.Writer, newHandler func(saveReceipt) (http.Handler, error)) error {
+func runReceiptServer(ctx context.Context, cfg config.Config, addr, name, mode, kind string, record bool, out io.Writer, newHandler func(saveReceipt) (http.Handler, error)) error {
 	var st *store.Store
 	handler, err := newHandler(func(ctx context.Context, digest [32]byte, sensor, decoy string, at, received time.Time) error {
+		if st == nil {
+			return errors.New("receipt storage is disabled")
+		}
 		return st.RecordTypedCanaryHit(ctx, kind, digest, sensor, decoy, at, received)
 	})
 	if err != nil {
@@ -90,20 +94,23 @@ func runReceiptServer(ctx context.Context, cfg config.Config, addr, name, mode, 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-		return err
-	}
-	st, err = store.Open(cfg.DBPath())
-	if err != nil {
-		return err
-	}
-	defer st.Close()
-
+	// A duplicate receiver must not create or migrate the live database.
+	// Reserve the socket now, but serve only after any needed store is ready.
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return err
 	}
 	defer ln.Close()
+	if record {
+		if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+			return err
+		}
+		st, err = store.Open(cfg.DBPath())
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+	}
 	fmt.Fprintf(out, "%s listening on %s (%s)\n", name, ln.Addr(), mode)
 	return serveCanaryWebhook(ctx, ln, handler)
 }

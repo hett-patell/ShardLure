@@ -99,7 +99,8 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 - **SSH key roles:** Set `SHARDLURE_KEY_INVENTORY` to a local JSON file containing only public `SHA256:…` fingerprints and optional labels, for example an array of `{"fingerprint":"SHA256:…","label":"deployment key"}` objects. The token-gated audit compares this current inventory with retained host acceptances and decoy mentions. Accepted logins filtered out at ingest by `admin_ips` are not recovered. An exact match is not a compromise finding.
 - **Synthetic decoy files:** Opt in on the pinned Cowrie checkout after the standard persona patches: use `python3 install/persona/optional/decoy-file-evidence.py COWRIE_HOME --check`, then omit `--check` to apply and restart Cowrie. Use `--revert` and restart to disable; revert before upgrading Cowrie. The panel distinguishes emulated reads, observed denied reads and SFTP reads that returned bytes. It does not infer successful access from command text or collect file contents. Other transfer paths remain unknown.
 - **Compare owned sensors:** Set distinct pseudonymous `SHARDLURE_RESEARCH_SENSOR_ID` values, matching `SHARDLURE_RESEARCH_EPOCH` and the actual `SHARDLURE_RESEARCH_COWRIE_VERSION`. For ordinary comparisons, match `SHARDLURE_RESEARCH_PROFILE` as well. For a controlled test, tag the control and variant with different profiles in the same epoch, run the same collector build, and opt in to **Compare different profiles in the same experiment**. Change one setting at a time; change the epoch between experiments or when the setup drifts.
-- With a dashboard token, export an aggregate snapshot from one sensor and select it on the other. The view compares only shared, fully covered UTC hours and shows first retained archive hashes and confirmed new contribution receipts per 1,000 observed SSH connections. Receipts reflect reporting time and provider decisions; archives are not a vetting verdict. Older snapshots without these counts can still compare behavior but do not contribute to the yield comparison. Snapshots contain no source addresses, session IDs, credentials, commands, hashes, or payloads.
+- With a dashboard token, export an aggregate snapshot from one sensor and select it on the other. Only shared, fully covered UTC hours are compared. The v2 snapshot counts **distinct sessions per hour** with an observed network download, explicit download failure, local shell redirection, stdin write, upload, or unclassified file record. One session can appear in several categories; these are not counts of transferred files or archived payloads. Unclassified records do not establish behavior overlap.
+- **Comparing an older export?** The v1 `cowrieDownloads` total pooled network downloads, failed attempts, local writes and unclassified records. It cannot be split after export. Use v2 on both sensors and re-export the window from retained source data; editing the schema label does not convert it. Optional yield counts still compare only when both hours provide them: first retained archive hashes and confirmed new contribution receipts per 1,000 observed SSH connections. Receipts reflect reporting time and provider decisions; an archive is not a vetting verdict. Snapshots contain no source addresses, session IDs, credentials, commands, hashes, or payloads.
 
 ## Setup Guide
 
@@ -153,14 +154,23 @@ release:
 sudo python3 scripts/shardlure.py cowrie-upgrade
 ```
 
-For a running sensor it first checks for established Cowrie connections and
+If HEAD already matches the pin, this command only verifies the basic runtime
+files (venv Python, twistd, generated version and config) and compares every
+patched source file against the release’s pinned SHA-256 manifest. A pristine,
+partial or locally modified patch target is **not** reported as up to date.
+Failure makes no changes; compare against a clean release and plan a repair
+rather than resetting a live checkout. This file check does not start Cowrie
+or prove that its dependencies or listeners work.
+
+For a running sensor on a different pin it first checks for established Cowrie connections and
 refuses to interrupt an observed session. Schedule an idle maintenance window:
 a new connection can still arrive between the check and stop.
 It stops `cowrie.service`, moves its tree aside as `cowrie.<old commit>`, and
-installs the pinned commit with the persona and patches. It moves the logs,
-downloads, TTY logs, `etc/userdb.txt`, sensor UUID and SSH host keys back by
-rename, so ingest keeps its place in `cowrie.json`. The upgrade preserves the
-verified native listener address and ports, including loopback-only binds. It
+installs the pinned commit with the persona and patches. It moves regular
+logs, downloads and TTY captures by inode, so ingest keeps its place in
+`cowrie.json`. It copies the sensor identity (userdb, UUID and SSH host keys)
+into the replacement; their originals stay in the private old tree. The upgrade
+preserves the verified native listener address and ports, including loopback-only binds. It
 refuses unsupported listener overrides rather than changing them silently.
 Other hand edits to the old `etc/cowrie.cfg` stay in the old tree; review them
 before deleting it.
@@ -171,13 +181,27 @@ drop-ins are not rewritten. An unverified unit with that launcher must be
 fixed by the operator before upgrading. Admin SSH, the ShardLure service,
 config and binary are not changed.
 
-The move needs GitHub and PyPI. The honeypot is down during the build (about
-a minute on a 4-core ARM VPS). The command starts and checks a previously
+The move needs GitHub and PyPI. The honeypot is down during the build and
+file handoff; allow extra time on sensors with large capture directories. The command starts and checks a previously
 running Cowrie or a failed legacy launcher; a deliberately stopped service
 stays stopped. If the replacement fails to start or listen, the upgrade
 stops it, restores the old tree and any changed unit, and brings back the
-previous service if it had been running. A failed replacement is kept as
-`cowrie.failed-<commit>-<time>` for inspection.
+previous service if it had been running. Captures created or rotated while
+the replacement ran return under their actual names and inodes. Nothing is
+bulk-replayed. Conflicts, links, nested output, special files and other
+unverified entries are **not** merged or overwritten: the retained replacement
+is `cowrie.failed-<commit>-<time>-<id>`. Nonstandard output on the original
+sensor can also refuse the move; do not discard its files to make a check pass.
+
+A rollback prints the path to a private `<data-dir>.cowrie-recovery-<id>.json`
+beside the data directory, outside either checkout. It names the live, old
+and failed trees, the three output directories and any bounded list of review
+notes. A “cutover prepared” record means the final outcome was not recorded,
+not that rollback succeeded. Keep the trees and pre-upgrade backup. Inspect
+collisions and any private `.shardlure-hold-*` directories offline without
+following links. Compare file hashes and ingest checkpoints before recovering
+missing evidence individually; never copy a failed tree over the sensor or
+re-import an entire log directory.
 
 ### Optional extra SSH ports
 

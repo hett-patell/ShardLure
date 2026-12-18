@@ -8,8 +8,9 @@ import (
 )
 
 // IntelYieldAccess is aggregate-only. The denominator is distinct Cowrie
-// session IDs that connected inside the window; outcomes overlap. Journal sshd
-// is excluded. Historical operator/test traffic is not independently identified.
+// session IDs whose first retained connect is inside the window; outcomes
+// overlap. Journal sshd is excluded. Historical operator/test traffic is not
+// independently identified.
 type IntelYieldAccess struct {
 	ConnectedSessions int64                    `json:"connected_sessions"`
 	Ports             []IntelYieldPort         `json:"ports"`
@@ -162,33 +163,74 @@ func readIntelYieldAccess(ctx context.Context, tx *sql.Tx, start, end time.Time)
 	} else {
 		sharedArgs = "[]"
 	}
+	query, args := intelYieldAccessQuery(start, end, sharedArgs)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return a, err
+	}
+	defer rows.Close()
+	sharedCounts := make(map[int]int64)
+	for rows.Next() {
+		var p IntelYieldPort
+		var sharedCount int64
+		if err := rows.Scan(&p.Port, &p.ObservedUTCDays, &p.Connected, &p.HandshakeOnly, &p.PasswordAuth, &p.KeyRejection, &p.Admitted, &p.ShellRequested, &p.ExecRequested, &p.Command, &p.SFTPRequested, &p.SCPObserved, &p.Forwarding, &p.AdmittedUntyped, &p.AdmittedUntypedForwarding, &p.AdmittedUntypedCommand, &p.AdmittedUntypedNoPostActivity, &sharedCount); err != nil {
+			return a, err
+		}
+		sharedCounts[p.Port] = sharedCount
+		a.Ports = append(a.Ports, p)
+		a.ConnectedSessions += p.Connected
+	}
+	if len(shared) > 0 {
+		for i := range a.ListenerHealth.Ports {
+			p := &a.ListenerHealth.Ports[i]
+			n := sharedCounts[p.Port]
+			p.SharedConnectedSessions = &n
+		}
+	}
+	return a, rows.Err()
+}
+
+// Keep the bounded read shared by live and read-only callers; its plan is
+// checked against actual SQLite indexes in the store tests.
+func intelYieldAccessQuery(start, end time.Time, sharedArgs string) (string, []any) {
 	starts, args := globalEventTimeBranches("session_id,COALESCE(src_ip,'') AS ip,"+portDigitsSQL+" AS digits", &start, "kind='connect' AND +source='cowrie' AND session_id<>''", nil)
-	endKey := formatFixedUTC(end)
 	args = append([]any{sharedArgs}, args...)
-	args = append(args, endKey, endKey, endKey, endKey, endKey)
+	// A duplicate in this week cannot bring an older connection back into
+	// either denominator. SQLite can seek by (source,session_id,ts) for each
+	// candidate; do not aggregate all historical connections. Normally the
+	// exact native cutoff skips even this session's in-window rows. Only a
+	// nonempty legacy index needs RFC3339 offset leeway on the raw time.
+	args = append(args,
+		sql.Named("end", formatFixedUTC(end)),
+		sql.Named("priorCeiling", activityRangePrefix(start.UTC().Add(24*time.Hour))),
+		sql.Named("start", formatFixedUTC(start)),
+	)
 	exact := researchEventExactTS("e")
-	// Use one indexed seek per eligible peer, not a time-only join that would
+	// Use indexed lookups per eligible peer, not a time-only join that would
 	// multiply requests by the number of connections in a busy week. Scope
 	// by session AND peer to avoid importing orphan or colliding observations.
 	// No event after the first exact matching close or outside [start,end)
 	// contributes. At equal timestamps the ledger cannot order events.
 	query := `WITH shared AS MATERIALIZED (SELECT value AS bucket FROM json_each(?)), candidates AS MATERIALIZED (
  SELECT session_id,ip,MIN(exact_ts) AS first,COUNT(*) AS connect_rows,MIN(` + validatedPortSQL + `) AS lo,MAX(` + validatedPortSQL + `) AS hi
- FROM (` + starts + `) WHERE exact_ts<? GROUP BY session_id,ip
+ FROM (` + starts + `) WHERE exact_ts<@end GROUP BY session_id,ip
 ), life AS MATERIALIZED (
- SELECT c.*,COALESCE((SELECT MIN(r.ts) FROM research_sensor_evidence r
- WHERE r.session_id=c.session_id AND r.src_ip=c.ip AND r.kind='close' AND r.ts>=c.first AND r.ts<?),?) AS last
- FROM candidates c
+ SELECT c.*, ` + peerLifetimeEndSQL + ` AS last FROM candidates c
+ WHERE NOT EXISTS (SELECT 1 FROM events prior INDEXED BY idx_events_session
+   WHERE prior.source='cowrie' AND prior.session_id=c.session_id AND prior.kind='connect'
+   AND prior.ts<CASE WHEN EXISTS(SELECT 1 FROM events INDEXED BY idx_events_legacy_ts WHERE ts_unix_ns IS NULL)
+                     THEN @priorCeiling ELSE @start END
+   AND ` + researchEventExactTS("prior") + `<@start)
 ), marks AS (
  SELECT e.session_id,l.ip,` + exact + ` AS t,` + yieldAccessAuthSignal + ` AS signal
  FROM life l CROSS JOIN events e INDEXED BY idx_events_session
  WHERE l.ip<>'' AND e.source='cowrie' AND e.session_id=l.session_id AND e.src_ip=l.ip
-   AND e.kind NOT IN ('connect','client_version') AND ` + exact + `>=l.first AND ` + exact + `<=l.last AND ` + exact + `<?
+   AND e.kind NOT IN ('connect','client_version') AND ` + exact + `>=l.first AND ` + exact + `<=l.last AND ` + exact + `<@end
  UNION ALL
  SELECT r.session_id,l.ip,r.ts,r.kind||'_'||r.value
  FROM life l CROSS JOIN research_sensor_evidence r INDEXED BY idx_research_sensor_evidence_session_ts
  WHERE r.session_id=l.session_id AND r.src_ip=l.ip AND r.kind IN ('request','transfer')
-   AND r.ts>=l.first AND r.ts<=l.last AND r.ts<?
+   AND r.ts>=l.first AND r.ts<=l.last AND r.ts<@end
 ), signals AS (
  SELECT session_id,ip,
   MIN(CASE WHEN signal IN ('accepted','accepted_password') THEN t END) AS admission,
@@ -221,28 +263,5 @@ SELECT port,COUNT(DISTINCT day),COUNT(*),SUM(NOT active),SUM(password),SUM(rejec
  SUM(admitted AND NOT post_mode AND NOT (post_forwarding OR post_command OR post_file)),
  SUM(COALESCE(start_bucket IN (SELECT bucket FROM shared),0))
 FROM counted GROUP BY port ORDER BY port`
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return a, err
-	}
-	defer rows.Close()
-	sharedCounts := make(map[int]int64)
-	for rows.Next() {
-		var p IntelYieldPort
-		var sharedCount int64
-		if err := rows.Scan(&p.Port, &p.ObservedUTCDays, &p.Connected, &p.HandshakeOnly, &p.PasswordAuth, &p.KeyRejection, &p.Admitted, &p.ShellRequested, &p.ExecRequested, &p.Command, &p.SFTPRequested, &p.SCPObserved, &p.Forwarding, &p.AdmittedUntyped, &p.AdmittedUntypedForwarding, &p.AdmittedUntypedCommand, &p.AdmittedUntypedNoPostActivity, &sharedCount); err != nil {
-			return a, err
-		}
-		sharedCounts[p.Port] = sharedCount
-		a.Ports = append(a.Ports, p)
-		a.ConnectedSessions += p.Connected
-	}
-	if len(shared) > 0 {
-		for i := range a.ListenerHealth.Ports {
-			p := &a.ListenerHealth.Ports[i]
-			n := sharedCounts[p.Port]
-			p.SharedConnectedSessions = &n
-		}
-	}
-	return a, rows.Err()
+	return query, args
 }

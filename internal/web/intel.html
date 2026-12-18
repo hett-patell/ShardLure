@@ -975,11 +975,14 @@
   <!-- ============ OVERVIEW TAB ============ -->
   <section class="view active" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
   <div class="stats cols-5">
-    <div class="stat"><div class="num" id="s-events">0</div><div class="label">Events</div></div>
-    <div class="stat"><div class="num" id="s-actors">0</div><div class="label">Actors</div></div>
-    <div class="stat"><div class="num" id="s-ips">0</div><div class="label">Unique IPs</div></div>
+    <div class="stat"><div class="num" id="s-events">—</div><div class="label">Events</div></div>
+    <div class="stat"><div class="num" id="s-actors">—</div><div class="label">Actors</div></div>
+    <div class="stat"><div class="num" id="s-ips">—</div><div class="label">Unique IPs</div></div>
     <div class="stat"><div class="num" id="s-uptime" title="How long this ShardLure process has been running">—</div><div class="label">Uptime</div></div>
-    <div class="stat"><div class="num" id="s-upd">—</div><div class="label">Updated</div></div>
+    <div class="stat">
+      <div class="num telemetry-state" id="s-upd" role="status" aria-atomic="true" data-state="loading">Loading…</div>
+      <div class="label">Overview refresh<br><time id="intel-as-of" hidden></time> <a id="intel-sign-in" href="/intel" hidden>Sign in</a></div>
+    </div>
   </div>
 
   <div class="grid">
@@ -1001,7 +1004,7 @@
         <div class="kv" id="detail-kv"></div>
         <div id="detail-actions" class="detail-actions" hidden>
           <button type="button" class="bz-btn" id="report-abuseipdb-btn" onclick="reportActorToAbuseIPDB(this)">Report to AbuseIPDB</button>
-          <span id="report-abuseipdb-status" class="detail-status"></span>
+          <span id="report-abuseipdb-status" class="detail-status" role="status" aria-atomic="true"></span>
         </div>
         <div class="cmd-list" id="detail-cmds"></div>
       </div>
@@ -2259,14 +2262,83 @@ function fmtHeatHour(t) {
 }
 
 let selectedActor = null;
+const actorReportsInFlight = new Set(); // keyed by IP; switching actors never cancels an accepted POST
+
+function markActorRow(id) {
+  document.querySelectorAll('#actors-table .actor-row').forEach(function(row) {
+    row.classList.toggle('selected', row.getAttribute('data-id') === id);
+  });
+}
+
+function actorPlaceholder(title, message) {
+  document.getElementById('detail-title').textContent = title;
+  document.getElementById('detail-kv').innerHTML = '';
+  document.getElementById('detail-cmds').textContent = message;
+  document.getElementById('detail-actions').hidden = true;
+  const btn = document.getElementById('report-abuseipdb-btn');
+  btn.hidden = true;
+  btn.disabled = true;
+  document.getElementById('report-abuseipdb-status').textContent = '';
+}
+
+function forgetActorSelection() {
+  selectedActor?.request?.controller.abort();
+  selectedActor = null;
+  actorPlaceholder('Actor detail', '');
+  document.getElementById('actor-detail').classList.remove('open');
+  markActorRow(null);
+}
 
 async function loadActorDetail(id) {
-  const r = await fetch('/api/actor?id=' + encodeURIComponent(id) + '&_=' + Date.now(), { cache: 'no-store' });
-  if (!r.ok) return;
-  const d = await r.json();
+  if (!id) return;
+  if (id !== selectedActor?.id) {
+    selectedActor?.request?.controller.abort();
+    selectedActor = { id, ip: '', eligible: false, checking: false, report: null, request: null };
+    // Disarm the old action immediately, not when the next GET completes.
+    actorPlaceholder('Actor ' + id, 'Loading details…');
+    const el = document.getElementById('actor-detail');
+    el.classList.add('open');
+    markActorRow(id);
+  }
+  const view = selectedActor;
+  if (view.request) return; // a poll for the same selection is already pending
+  const request = {controller:new AbortController()};
+  view.request = request;
+  const current = () => selectedActor === view && view.request === request;
+  try {
+    const r = await fetch('/api/actor?id=' + encodeURIComponent(id) + '&_=' + Date.now(),
+      { cache: 'no-store', signal: request.controller.signal });
+    if (!current()) return;
+    if (r.status === 401) { intelSignInRequired(); return; }
+    if (!r.ok) throw new Error('actor detail');
+    const d = await r.json();
+    if (!current()) return;
+    if (d.actor?.id !== id) throw new Error('actor selection mismatch');
+    if (request.changedIPs?.has(d.actor.ip)) {
+      // This selection's IP was not yet known when another report finished.
+      // Its pre-completion read is not evidence of current eligibility.
+      recheckActorEligibility(view);
+      return;
+    }
+    view.checking = false;
+    renderActorDetail(d);
+    if (view.ip !== d.actor.ip) view.report = null;
+    view.ip = d.actor.ip || '';
+    view.eligible = Boolean(d.reportEligible && view.ip);
+    paintActorReport(view);
+  } catch (_) {
+    if (!current()) return;
+    view.ip = '';
+    view.eligible = false;
+    view.checking = false;
+    actorPlaceholder('Actor ' + id, 'Details unavailable. Retrying automatically.');
+  } finally {
+    if (view.request === request) view.request = null;
+  }
+}
+
+function renderActorDetail(d) {
   const a = d.actor;
-  const el = document.getElementById('actor-detail');
-  el.classList.add('open');
   document.getElementById('detail-title').textContent = (a.ip || a.id) + ' · ' + (a.playbook || 'unknown');
   const topUsers = a.topUsers || [];
   const usersShown = topUsers.slice(0, 8).map(function(u){ return u.user + ' (' + u.hits + ')'; }).join(', ');
@@ -2285,21 +2357,6 @@ async function loadActorDetail(id) {
     (a.hassh ? '<span>HASSH</span><strong>' + esc(a.hassh) + '</strong>' : '') +
     (a.sshClient ? '<span>SSH client</span><strong>' + esc(a.sshClient) + '</strong>' : '') +
     (a.lastCommand ? '<span>Last command</span><strong class="cmd-val">' + esc(a.lastCommand) + '</strong>' : '');
-  // AbuseIPDB report button: shown only when the backend says this actor is
-  // eligible (reporting armed + passes the Vet gate + not already reported).
-  const actions = document.getElementById('detail-actions');
-  const rptStatus = document.getElementById('report-abuseipdb-status');
-  const rptBtn = document.getElementById('report-abuseipdb-btn');
-  rptStatus.textContent = '';
-  if (d.reportEligible && a.ip) {
-    actions.hidden = false;
-    rptBtn.hidden = false;
-    rptBtn.disabled = false;
-    rptBtn.dataset.ip = a.ip;
-  } else {
-    actions.hidden = true;
-    rptBtn.dataset.ip = '';
-  }
   const cmds = d.commands || [];
   const events = d.events || [];
   let html = '';
@@ -2327,38 +2384,68 @@ async function loadActorDetail(id) {
   document.getElementById('detail-cmds').innerHTML = html || '<span class="empty">No activity recorded for this actor.</span>';
 }
 
-// reportActorToAbuseIPDB POSTs the currently-open actor's IP to the reporting
-// endpoint. The backend re-runs the full Vet gate, so this is safe even if the
-// button somehow shows for an ineligible actor.
-async function reportActorToAbuseIPDB(btn) {
-  const ip = btn.dataset.ip;
+function recheckActorEligibility(view) {
+  // No old result is attached to this selection. Only a new backend read may
+  // arm its action, even if an already-resolving GET ignores abort().
+  view.request?.controller.abort();
+  view.request = null;
+  view.eligible = false;
+  view.report = null;
+  view.checking = true;
+  paintActorReport(view);
+  loadActorDetail(view.id);
+}
+
+function paintActorReport(view) {
   const status = document.getElementById('report-abuseipdb-status');
-  if (!ip) return;
-  btn.disabled = true;
-  status.style.color = 'var(--dim)';
-  status.textContent = 'Reporting…';
+  const btn = document.getElementById('report-abuseipdb-btn');
+  const pending = actorReportsInFlight.has(view.ip);
+  btn.hidden = !view.eligible || Boolean(view.report?.done);
+  btn.disabled = btn.hidden || pending;
+  status.style.color = pending ? 'var(--dim)' : (view.report?.color || '');
+  status.textContent = pending ? 'Reporting…' : view.checking ? 'Checking report eligibility…' : (view.report?.text || '');
+  document.getElementById('detail-actions').hidden = btn.hidden && !status.textContent;
+}
+
+// Only a verified detail response arms a target. Keep the POST bound to that
+// immutable selection/IP and never paint its result into a different view.
+async function reportActorToAbuseIPDB(btn) {
+  const view = selectedActor;
+  if (!view?.eligible || !view.ip || view.report?.done || btn.disabled || btn.hidden || actorReportsInFlight.has(view.ip)) return;
+  const ip = view.ip;
+  actorReportsInFlight.add(ip);
+  paintActorReport(view);
+  let result;
   try {
     const r = await fetch('/api/intel/abuseipdb/report?ip=' + encodeURIComponent(ip) + '&_=' + Date.now(),
       { method: 'POST', cache: 'no-store' });
-    const d = await r.json().catch(function(){ return {}; });
-    if (d.status === 'reported') {
-      status.style.color = 'var(--good)';
-      status.textContent = 'Reported';
-      btn.hidden = true;
+    if (r.status === 401 && selectedActor === view && view.ip === ip) { intelSignInRequired(); return; }
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.status === 'reported') {
+      result = {done:true, text:'Reported', color:'var(--good)'};
     } else if (d.status === 'already_reported') {
-      status.style.color = 'var(--dim)';
-      status.textContent = 'Already reported recently';
-      btn.hidden = true;
+      result = {done:true, text:'Already reported recently', color:'var(--dim)'};
     } else {
-      status.style.color = 'var(--danger)';
-      status.textContent = (d.error || d.status || 'failed');
-      btn.disabled = false;
+      result = {text:d.error || d.status || 'Request failed', color:'var(--danger)'};
     }
-  } catch (e) {
-    status.style.color = 'var(--danger)';
-    status.textContent = 'Request failed';
-    btn.disabled = false;
+  } catch (_) {
+    result = {text:'Request failed', color:'var(--danger)'};
+  } finally {
+    actorReportsInFlight.delete(ip);
   }
+  const current = selectedActor;
+  if (!current) return;
+  if (current !== view || view.ip !== ip) {
+    if (current.ip === ip || (!current.ip && current.id === view.id)) {
+      recheckActorEligibility(current);
+    } else if (current.request) {
+      // The next detail may identify a different actor as having the same IP.
+      (current.request.changedIPs ||= new Set()).add(ip);
+    }
+    return;
+  }
+  view.report = result;
+  paintActorReport(view);
 }
 
 function renderActors(actors) {
@@ -2371,7 +2458,7 @@ function renderActors(actors) {
     const label = a.ip || a.id;
     const loc = [a.city, a.country].filter(Boolean).join(', ') || '—';
     const lastCmd = a.lastCommand ? String(a.lastCommand).slice(0, 48) : '—';
-    return '<tr class="actor-row" data-id="' + esc(a.id) + '">' +
+    return '<tr class="actor-row' + (selectedActor?.id === a.id ? ' selected' : '') + '" data-id="' + esc(a.id) + '">' +
       '<td class="ip" title="' + esc(a.id) + '">' + esc(label) + '</td>' +
       '<td class="loc" title="' + esc(loc) + '">' + (a.cc ? flag(a.cc) + ' ' : '') + esc(loc) + '</td>' +
       '<td>' + esc(a.playbook || '—') + '</td>' +
@@ -2383,10 +2470,7 @@ function renderActors(actors) {
   }).join('');
   tb.querySelectorAll('.actor-row').forEach(function(row) {
     row.addEventListener('click', function() {
-      tb.querySelectorAll('.actor-row').forEach(function(r){ r.classList.remove('selected'); });
-      row.classList.add('selected');
-      selectedActor = row.getAttribute('data-id');
-      loadActorDetail(selectedActor);
+      loadActorDetail(row.getAttribute('data-id'));
     });
   });
   if (typeof applyClientSearch === 'function') applyClientSearch();
@@ -2551,14 +2635,27 @@ document.getElementById('show-activity').addEventListener('click', function() {
 // request before the first returned and the two raced to paint; a rejected
 // fetch was an unhandled promise on every tick.
 var _intelRefreshInFlight = false;
+let intelAuthEpoch = 0;
+function intelRefreshState(state, text) {
+  markTelemetryState(document.getElementById('s-upd'), state, text);
+  document.getElementById('intel-sign-in').hidden = state !== 'auth';
+}
+function intelSignInRequired() {
+  intelAuthEpoch++;
+  if (selectedActor) forgetActorSelection();
+  intelRefreshState('auth', 'Sign in required');
+}
+
 async function refresh() {
   if (_intelRefreshInFlight) return;
   _intelRefreshInFlight = true;
+  const authEpoch = intelAuthEpoch;
   try {
     const r = await fetch('/api/intel?_=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) return;
+    if (r.status === 401) { intelSignInRequired(); return; }
+    if (!r.ok) throw new Error('overview refresh');
     const d = await r.json();
-    _lastIntel = d;
+    if (authEpoch !== intelAuthEpoch) return; // a newer actor request already required sign-in
     document.getElementById('s-events').textContent = fmt(d.summary && d.summary.eventCount);
     document.getElementById('s-actors').textContent = fmt(d.summary && d.summary.actorCount);
     document.getElementById('s-ips').textContent = fmt(d.summary && d.summary.uniqueIps);
@@ -2567,7 +2664,6 @@ async function refresh() {
       upEl.textContent = (d.uptimeSeconds != null) ? fmtUptime(d.uptimeSeconds) : '—';
       upEl.title = d.startedAt ? ('running since ' + new Date(d.startedAt).toLocaleString()) : 'process uptime';
     }
-    document.getElementById('s-upd').textContent = d.generatedAt ? rel(d.generatedAt) + ' ago' : '—';
     renderBars(document.getElementById('bars-kind'), d.kindCounts);
     renderBars(document.getElementById('bars-playbook'), d.playbookCounts);
     renderBars(document.getElementById('bars-intent'), d.intentCounts);
@@ -2576,12 +2672,19 @@ async function refresh() {
     drawHeatmap(d.heatmap);
     renderActors(d.actors);
     renderCommands(d.recentCommands);
-    if (selectedActor) loadActorDetail(selectedActor);
+    if (selectedActor) loadActorDetail(selectedActor.id);
     renderGeo(d.topCountries);
     renderSensorActivity(d.sensor_activity);
     renderRadar(d.radar);
+    _lastIntel = d;
+    showTelemetrySample(document.getElementById('intel-as-of'), d.generatedAt);
+    intelRefreshState('ready', 'Loaded');
   } catch (e) {
-    // keep the last good paint; the next tick retries
+    // Keep the last successful sample and its absolute time; never leave a
+    // frozen "0s ago" on old data. A missing sample is not a zero result.
+    if (document.getElementById('s-upd').dataset.state !== 'auth') {
+      intelRefreshState(_lastIntel ? 'stale' : 'error', _lastIntel ? 'Refresh failed · stale' : 'Unavailable');
+    }
   } finally {
     _intelRefreshInFlight = false;
   }
@@ -3111,7 +3214,7 @@ function buildPalette(q) {
       out.push({
         group: 'Actors', label: ip || a.id,
         sub: (a.playbook || '') + ' · ' + (a.events || 0) + ' ev',
-        action: function () { setActiveView('overview'); selectedActor = a.id; loadActorDetail(a.id); closePalette(); }
+        action: function () { setActiveView('overview'); loadActorDetail(a.id); closePalette(); }
       });
     }
     if (ip && !seenIp[ip] && out.filter(function (r) { return r.group === 'IPs'; }).length < 5) {
@@ -5247,7 +5350,7 @@ document.getElementById('campaign-modal').addEventListener('click', function (e)
   if (!b) return;
   const a = b.dataset.action;
   if (a === 'session') { closeCampaign(); openSession(b.dataset.session); return; }
-  if (a === 'actor') { closeCampaign(); setActiveView('overview'); selectedActor = b.dataset.actor; loadActorDetail(b.dataset.actor); return; }
+  if (a === 'actor') { closeCampaign(); setActiveView('overview'); loadActorDetail(b.dataset.actor); return; }
   if (a === 'script') { openScript(b.dataset.fp); return; }
   if (a?.startsWith('otx_')) { campaignOTXAction(a); return; }
   if (a === 'clear_name') {

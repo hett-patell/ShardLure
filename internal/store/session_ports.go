@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"time"
 )
 
@@ -49,41 +50,19 @@ type PortBehaviorCounts struct {
 	Connected, Login, Shell, ArchivedSFTP int
 }
 
-// SessionBehaviorPerPort computes the connection cohort and all its flags in
-// one DB snapshot. Compare evidence only on matching session AND source IP and
-// at/after a connect inside the window. Orphan file/command rows don't add
-// connections and historical captures are never inferred from nearby events.
+// First matching close, never a close from an unrelated peer or from before
+// connect. At equal timestamps the ledger cannot order marks relative to the
+// close, so include them; the caller still enforces the exclusive window end.
+const peerLifetimeEndSQL = `COALESCE((SELECT MIN(r.ts) FROM research_sensor_evidence r
+ WHERE r.session_id=c.session_id AND r.src_ip=c.ip AND r.kind='close' AND r.ts>=c.first AND r.ts<@end),@end)`
+
+// SessionBehaviorPerPort retains the Sensor activity connection cohort. Only
+// attribute markers to a connected session AND peer, within its recorded life.
+// A job alone, an unlinked directory receipt or an expected digest are not
+// event-matched archived bytes. Read the whole comparison in one snapshot.
 func (s *Store) SessionBehaviorPerPort(ctx context.Context, since, until time.Time) (map[int]PortBehaviorCounts, error) {
-	events, args := globalEventTimeBranches("id,session_id,src_ip,kind,CASE WHEN kind IN ('connect','file_upload') THEN raw END AS raw",
-		&since, "kind IN ('connect','accepted','file_upload',"+funnelAuthKinds+") AND +"+cowrieActivityScope, nil)
-	end := formatFixedUTC(until)
-	rows, err := s.db.QueryContext(ctx, `WITH marks AS (
-	  SELECT session_id,src_ip,exact_ts,kind,
-	    CASE WHEN kind='connect' THEN `+portDigitsSQL+` END AS digits,
-	    CASE WHEN kind='file_upload' THEN EXISTS (
-	      SELECT 1 FROM capture_file_jobs j WHERE j.event_id=e.id AND j.state='archived'
-	        AND j.result_size>0 AND j.result_path<>'' AND length(j.expected_sha256)=64
-	        AND j.expected_sha256 NOT GLOB '*[^0-9a-f]*' AND j.result_sha256=j.expected_sha256
-	        AND (`+sftpCloseReasonSQL+`)='closed') ELSE 0 END AS archive
-	  FROM (`+events+`) e WHERE exact_ts<?
-	  UNION ALL
-	  SELECT session_id,src_ip,ts,'shell',NULL,0 FROM research_sensor_evidence
-	    WHERE ts>=? AND ts<? AND kind='request' AND value='shell'
-	), peer AS (
-	  SELECT session_id, MIN(`+validatedPortSQL+`) AS lo, MAX(`+validatedPortSQL+`) AS hi,
-	    MIN(CASE WHEN kind='connect' THEN exact_ts END) AS first,
-	    MAX(CASE WHEN kind IN ('accepted',`+funnelAuthKinds+`) THEN exact_ts END) AS login,
-	    MAX(CASE WHEN kind='shell' THEN exact_ts END) AS shell,
-	    MAX(CASE WHEN archive=1 THEN exact_ts END) AS archived
-	  FROM marks GROUP BY session_id,src_ip HAVING first IS NOT NULL
-	), sessions AS (
-	  SELECT CASE WHEN MIN(lo)=MAX(hi) THEN MIN(lo) ELSE 0 END AS listener,
-	    MAX(COALESCE(login>=first,0)) AS login, MAX(COALESCE(shell>=first,0)) AS shell,
-	    MAX(COALESCE(archived>=first,0)) AS archived
-	  FROM peer GROUP BY session_id
-	)
-	SELECT listener,COUNT(*),SUM(login),SUM(shell),SUM(archived)
-	FROM sessions GROUP BY listener`, append(args, end, formatFixedUTC(since), end)...)
+	query, args := sessionBehaviorPerPortQuery(since, until)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -98,4 +77,37 @@ func (s *Store) SessionBehaviorPerPort(ctx context.Context, since, until time.Ti
 		counts[port] = c
 	}
 	return counts, rows.Err()
+}
+
+func sessionBehaviorPerPortQuery(since, until time.Time) (string, []any) {
+	starts, args := globalEventTimeBranches("session_id,COALESCE(src_ip,'') AS ip,"+portDigitsSQL+" AS digits",
+		&since, "kind='connect' AND +"+cowrieActivityScope, nil)
+	args = append(args, sql.Named("end", formatFixedUTC(until)))
+	exact := researchEventExactTS("e")
+	return `WITH candidates AS (
+	  SELECT session_id,ip,MIN(exact_ts) AS first,MIN(` + validatedPortSQL + `) AS lo,MAX(` + validatedPortSQL + `) AS hi
+	  FROM (` + starts + `) WHERE exact_ts<@end GROUP BY session_id,ip
+	), life AS MATERIALIZED (
+	  SELECT c.*, ` + peerLifetimeEndSQL + ` AS last FROM candidates c
+	), peer AS (
+	  SELECT l.session_id,l.lo,l.hi,
+	    MAX(CASE WHEN e.kind IN ('accepted',` + funnelAuthKinds + `) THEN 1 ELSE 0 END) AS login,
+	    EXISTS(SELECT 1 FROM research_sensor_evidence r
+	      WHERE r.session_id=l.session_id AND r.src_ip=l.ip AND r.kind='request' AND r.value='shell'
+	        AND r.ts>=l.first AND r.ts<=l.last AND r.ts<@end) AS shell,
+	    MAX(CASE WHEN (` + sftpCloseReasonSQL + `)='closed' THEN EXISTS(
+	      SELECT 1 FROM capture_file_jobs j JOIN artifacts a ON a.url='cowrie-event:'||e.id AND a.fetch_epoch=0
+	      WHERE j.event_id=e.id AND ` + matchedCowrieEventReceipt + `) ELSE 0 END) AS archived
+	  FROM life l LEFT JOIN events e INDEXED BY idx_events_session
+	    ON l.ip<>'' AND e.source='cowrie' AND e.session_id=l.session_id AND e.src_ip=l.ip AND e.actor_id<>''
+	      AND e.kind IN ('accepted','file_upload',` + funnelAuthKinds + `)
+	      AND ` + exact + `>=l.first AND ` + exact + `<=l.last AND ` + exact + `<@end
+	  GROUP BY l.session_id,l.ip
+	), sessions AS (
+	  SELECT CASE WHEN MIN(lo)=MAX(hi) THEN MIN(lo) ELSE 0 END AS listener,
+	    MAX(login) AS login,MAX(shell) AS shell,MAX(archived) AS archived
+	  FROM peer GROUP BY session_id
+	)
+	SELECT listener,COUNT(*),SUM(login),SUM(shell),SUM(archived)
+	FROM sessions GROUP BY listener`, args
 }
