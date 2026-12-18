@@ -38,7 +38,7 @@ jobs:
         run: python3 -m unittest discover -s install/geoip -v
 
       - name: Test Cowrie behavioural harness logic
-        run: python3 -m unittest scripts/test_cowrie_behaviour.py -v
+        run: python3 -m unittest scripts/test_cowrie_behaviour.py scripts/test_sensor_health.py -v
 
       - name: Test Cowrie patch compatibility
         run: bash scripts/check-cowrie-patches.sh

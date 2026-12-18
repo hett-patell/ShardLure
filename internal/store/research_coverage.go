@@ -116,13 +116,21 @@ func (p ResearchCoveragePoint) Complete() bool {
 	if p.Failures != 0 || p.Restarts != 0 || p.Samples < ResearchCoverageMinSamples || p.First.IsZero() || p.Last.IsZero() {
 		return false
 	}
-	if p.First.After(p.Bucket.Add(ResearchCoverageEdgeGrace)) {
+	end := p.Bucket.Add(ResearchCoverageBucket)
+	if !p.Bucket.Equal(p.Bucket.Truncate(ResearchCoverageBucket)) || p.Bucket.IsZero() ||
+		p.First.Before(p.Bucket) || p.First.After(p.Bucket.Add(ResearchCoverageEdgeGrace)) ||
+		p.Last.Before(end.Add(-ResearchCoverageEdgeGrace)) || !p.Last.Before(end) {
 		return false
 	}
-	if p.Last.Before(p.Bucket.Add(ResearchCoverageBucket - ResearchCoverageEdgeGrace)) {
+	if p.MaxGap <= 0 || p.MaxGap > ResearchCoverageMaxSampleGap {
 		return false
 	}
-	return p.MaxGap <= ResearchCoverageMaxSampleGap
+	// The aggregate must be able to explain the observed span: N samples
+	// have at most N-1 gaps. Divide rather than multiplying an untrusted
+	// sample count by a duration (which can overflow on restored data).
+	span := p.Last.Sub(p.First)
+	minIntervals := 1 + (span-1)/p.MaxGap // ceil(span / MaxGap); span is positive by the edge checks
+	return int64(p.Samples-1) >= int64(minIntervals)
 }
 
 // ensureResearchCoverage creates the optional series once per Store. An

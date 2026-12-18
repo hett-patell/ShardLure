@@ -391,3 +391,44 @@ func TestRestoreRebasesEvidenceRetentionIntentWithoutCopyingExpiredBytes(t *test
 		t.Errorf("backup or restore modified its original source: %v", err)
 	}
 }
+
+func TestRestoreRoundTripListenerHealthOptionalSeries(t *testing.T) {
+	f := newFixture(t)
+	ctx := t.Context()
+	end := time.Now().UTC().Truncate(24 * time.Hour)
+	start := end.AddDate(0, 0, -7)
+	st, err := store.Open(filepath.Join(f.Root, "shardlure.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for offset := 5; offset <= 285; offset += 20 {
+		at := start.Add(time.Duration(offset) * time.Second)
+		if err := st.RecordListenerHealth(ctx, []store.ListenerHealthSample{
+			{At: at, Port: 22, State: store.ListenerBindUnverified, Recorder: "collector", Generation: "fixture"},
+		}); err != nil {
+			st.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	bundle := filepath.Join(t.TempDir(), "backup")
+	m, err := Create(ctx, CreateOptions{ConfigPath: f.Config, Output: bundle})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.TableCounts["listener_health"] != 1 {
+		t.Fatalf("expected manifest to inventory the listener series: %+v", m.TableCounts)
+	}
+	to := filepath.Join(t.TempDir(), "recovered")
+	rep, err := Restore(ctx, RestoreOptions{Input: bundle, To: to})
+	if err != nil || rep.TableCounts["listener_health"] != 1 {
+		t.Fatalf("restore lost inventoried listener buckets: %+v %v", rep, err)
+	}
+	r, err := store.ReadSevenDayIntelYieldFile(ctx, filepath.Join(to, "shardlure.db"), end)
+	if err != nil || len(r.Access.ListenerHealth.Ports) != 1 || r.Access.ListenerHealth.Ports[0].ObservedBoundBuckets != 1 ||
+		r.Access.ListenerHealth.Ports[0].VerifiedBoundBuckets != 0 || r.Access.ListenerHealth.SharedHealthyBuckets != 0 {
+		t.Fatalf("restore promoted unverified bind or lost observation: %+v %v", r.Access.ListenerHealth, err)
+	}
+}

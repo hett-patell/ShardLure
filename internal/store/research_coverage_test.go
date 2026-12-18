@@ -227,3 +227,32 @@ func TestResearchDeploymentMetadataRejectsUnsafeTags(t *testing.T) {
 		t.Fatal("unsafe epoch accepted as complete metadata")
 	}
 }
+
+func TestResearchCoverageCompleteValidatesStoredBracket(t *testing.T) {
+	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	base := ResearchCoveragePoint{Bucket: start, Samples: 10, First: start.Add(15 * time.Second),
+		Last: start.Add(285 * time.Second), MaxGap: 30 * time.Second}
+	if !base.Complete() {
+		t.Fatal("a quiet, exactly bracketed bucket with nine 30-second intervals must count")
+	}
+	for name, change := range map[string]func(*ResearchCoveragePoint){
+		"first before bucket":        func(p *ResearchCoveragePoint) { p.Samples++; p.First = start.Add(-time.Second) },
+		"last at exclusive boundary": func(p *ResearchCoveragePoint) { p.Samples++; p.Last = start.Add(ResearchCoverageBucket) },
+		"off grid UTC bucket": func(p *ResearchCoveragePoint) {
+			p.Bucket = start.Add(time.Second)
+			p.First = p.First.Add(time.Second)
+			p.Last = p.Last.Add(time.Second)
+		},
+		"negative gap":                  func(p *ResearchCoveragePoint) { p.MaxGap = -time.Second },
+		"zero gap despite elapsed time": func(p *ResearchCoveragePoint) { p.MaxGap = 0 },
+		"too few samples for span":      func(p *ResearchCoveragePoint) { p.Samples-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := base
+			change(&p)
+			if p.Complete() {
+				t.Fatalf("unsupported stored bracket counted as complete: %+v", p)
+			}
+		})
+	}
+}

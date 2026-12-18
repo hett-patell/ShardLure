@@ -63,6 +63,53 @@ vm.runInNewContext(file,context);
   assert.match(reasonText,/Empty data/);assert.match(reasonText,/Unspecified/);
   assert.doesNotMatch(reasonText,/private|constructor|raw-origin|raw-disposition/);
   assert.match(x,/not an upload probability/);
+  // A report produced before local listener sampling has no comparable port traffic.
+  assert.match(x,/Listener measurements unavailable/);
+  const dataRows = title => {
+    const region=content.children.find(n=>n.attrs['aria-label']===title);
+    assert.ok(region,'missing table: '+title);
+    const tab=region.children[0];
+    assert.equal(tab.children[0].tag,'caption');
+    assert.ok(tab.children[1].children[0].children.every(el=>el.scope==='col'));
+    return tab.children[2].children.map(row=>row.children.map(cell=>cell.textContent));
+  };
+  const row=(port,n)=>({port,sampled_configured_buckets:8,observed_bound_buckets:5,
+    verified_bound_buckets:4,healthy_buckets:3,unbound_buckets:1,unknown_buckets:2011,shared_connected_sessions:n});
+  const group='Connections during shared healthy buckets';
+  response=mk();
+  response.access.listener_health={series_available:true,bucket_seconds:300,shared_healthy_buckets:2,
+    ports:[row(22,3),row(2022,0),row(8022,null)]};
+  await submit();
+  const observed=dataRows('Local listener observations (5-minute buckets)');
+  assert.deepEqual(observed[0],['22','8','5','4','3','1','2,011']);
+  assert.deepEqual(dataRows(group),[['22','2','3'],['2022','2','0'],['8022','2','Unavailable']]);
+  assert.match(labels(content),/not prove public reachability/);
+  // A zero denominator cannot turn raw traffic, or even a supplied zero, into a comparison.
+  response.access.listener_health.shared_healthy_buckets=0;
+  await submit();
+  assert.match(labels(content),/No shared healthy buckets/);
+  assert.ok(!content.children.some(n=>n.attrs['aria-label']===group));
+  assert.doesNotMatch(labels(content),/null|undefined|NaN/);
+  // One port cannot be a cross-port comparison, even if protocol fields disagree.
+  response.access.listener_health.ports=[row(22,7)];
+  response.access.listener_health.shared_healthy_buckets=2;
+  await submit();
+  assert.match(labels(content),/Only one port was sampled/);
+  assert.ok(!content.children.some(n=>n.attrs['aria-label']===group));
+  response.access.listener_health.ports=[];
+  await submit();
+  assert.match(labels(content),/No port samples in this window/);
+  // Only numeric evidence makes it into the tables; unexpected metadata stays local.
+  response.access.listener_health.ports=[row('private-port',0),{...row(22,2),healthy_buckets:'private-count',recorder:'private-recorder'}];
+  response.access.listener_health.shared_healthy_buckets=null;
+  await submit();
+  assert.match(labels(content),/Shared coverage unavailable/);
+  assert.doesNotMatch(labels(content),/private-port|private-count|private-recorder/);
+  // Old/unsampled sensors must not turn raw connect counts into health measurements.
+  response.access.listener_health.series_available=false;
+  await submit();
+  assert.match(labels(content),/Listener measurements unavailable/);
+  assert.ok(!content.children.some(n=>n.attrs['aria-label']===group));
   // A previous date's results may never linger after edits or an error.
   end.value='';end.handlers.input();assert.equal(content.children.length,0);
   response=mk(); response.evidence.outcome_reasons=Array.from({length:13},()=>({kind:'upload',outcome:'empty',reason:'empty',events:1}));

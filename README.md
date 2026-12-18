@@ -87,6 +87,7 @@ Longer operational guides (installation, backup, security, troubleshooting) live
 ### Intel → Research
 
 - **Seven-day intel yield:** Run a read-only UTC report for access by listener, collector coverage, upload/archive outcomes, first-retained hashes, and local provider receipts. It keeps missing evidence separate from zero. [Report guide and CLI](docs/intel-yield.md).
+- **Listener health (optional):** Compare connection counts over shared, sampled Cowrie-bind and log-read intervals. Socket ownership may be unavailable under normal service isolation. See the [listener health guide and disposable self-test](docs/listener-health.md).
 
 - **Collection coverage:** `live` records five-minute coverage buckets for 21 days. Cowrie coverage means ShardLure could read the configured log; journal coverage reflects the follower. Neither proves the listener was reachable. A known collection failure is a gap; an unobserved interval is unknown. Historical imports do not fill coverage gaps.
 - **SSH session outcomes:** Separate no observed authentication from login attempts that did not succeed. See explicit exec, shell and SFTP requests after login and open a session to compare upload outcomes with its archive jobs. A missing request or outcome is unknown; an SFTP close does not prove the whole file arrived. These extra observations require the collection instrumentation included in the full Cowrie persona patch workflow.

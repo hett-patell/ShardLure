@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"time"
 )
 
@@ -10,9 +11,10 @@ import (
 // session IDs that connected inside the window; outcomes overlap. Journal sshd
 // is excluded. Historical operator/test traffic is not independently identified.
 type IntelYieldAccess struct {
-	ConnectedSessions int64              `json:"connected_sessions"`
-	Ports             []IntelYieldPort   `json:"ports"`
-	Coverage          IntelYieldCoverage `json:"coverage"`
+	ConnectedSessions int64                    `json:"connected_sessions"`
+	Ports             []IntelYieldPort         `json:"ports"`
+	Coverage          IntelYieldCoverage       `json:"coverage"`
+	ListenerHealth    IntelYieldListenerHealth `json:"listener_health"`
 }
 
 type IntelYieldPort struct {
@@ -46,7 +48,7 @@ type IntelYieldCoverage struct {
 	UnknownBuckets  int  `json:"unknown_buckets"`
 }
 
-func readIntelYieldCoverage(ctx context.Context, tx *sql.Tx, start, end time.Time) (IntelYieldCoverage, error) {
+func readIntelYieldCoverage(ctx context.Context, tx *sql.Tx, start, end time.Time) (IntelYieldCoverage, map[int64]listenerCollectorFence, error) {
 	n := int(end.Sub(start) / ResearchCoverageBucket)
 	c := IntelYieldCoverage{BucketSeconds: ResearchCoverageBucketSeconds, ExpectedBuckets: n, UnknownBuckets: n}
 	// This older, optional table used to lack restart evidence. Do not call a
@@ -54,13 +56,13 @@ func readIntelYieldCoverage(ctx context.Context, tx *sql.Tx, start, end time.Tim
 	var usable bool
 	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='research_coverage' AND type='table')
 AND EXISTS(SELECT 1 FROM pragma_table_info('research_coverage') WHERE name='restarts')`).Scan(&usable); err != nil || !usable {
-		return c, err
+		return c, nil, err
 	}
 	c.SeriesAvailable = true
-	rows, err := tx.QueryContext(ctx, `SELECT bucket,samples,failures,first_at,last_at,max_gap,restarts FROM research_coverage
+	rows, err := tx.QueryContext(ctx, `SELECT bucket,samples,failures,first_at,last_at,max_gap,restarts,epoch,recorder FROM research_coverage
 WHERE source='cowrie' AND bucket>=? AND bucket<? ORDER BY bucket`, start.Unix(), end.Unix())
 	if err != nil {
-		return c, err
+		return c, nil, err
 	}
 	defer rows.Close()
 	// One row per epoch per bucket. A boundary with multiple epochs cannot
@@ -68,6 +70,8 @@ WHERE source='cowrie' AND bucket>=? AND bucket<? ORDER BY bucket`, start.Unix(),
 	var prev int64
 	var total int
 	var complete, gap bool
+	var epoch, recorder string
+	covered := make(map[int64]listenerCollectorFence)
 	add := func() {
 		switch {
 		case total > 0 && gap:
@@ -76,13 +80,17 @@ WHERE source='cowrie' AND bucket>=? AND bucket<? ORDER BY bucket`, start.Unix(),
 		case total == 1 && complete:
 			c.CoveredBuckets++
 			c.UnknownBuckets--
+			if listenerHealthFenceValid(recorder) {
+				covered[prev] = listenerCollectorFence{epoch, recorder}
+			}
 		}
 	}
 	for rows.Next() {
 		var at, first, last, maxGap int64
 		var p ResearchCoveragePoint
-		if err := rows.Scan(&at, &p.Samples, &p.Failures, &first, &last, &maxGap, &p.Restarts); err != nil {
-			return c, err
+		var rowEpoch, rowRecorder string
+		if err := rows.Scan(&at, &p.Samples, &p.Failures, &first, &last, &maxGap, &p.Restarts, &rowEpoch, &rowRecorder); err != nil {
+			return c, nil, err
 		}
 		// An off-grid row proves no whole bucket.
 		if at%ResearchCoverageBucketSeconds != 0 {
@@ -95,19 +103,23 @@ WHERE source='cowrie' AND bucket>=? AND bucket<? ORDER BY bucket`, start.Unix(),
 			complete = false
 			gap = false
 		}
+		epoch, recorder = rowEpoch, rowRecorder
 		p.Bucket = time.Unix(at, 0).UTC()
 		p.First = time.Unix(first, 0).UTC()
 		p.Last = time.Unix(last, 0).UTC()
-		p.MaxGap = time.Duration(maxGap) * time.Second
 		total++
-		complete = p.Complete()
+		complete = false
+		if maxGap > 0 && maxGap <= int64(ResearchCoverageMaxSampleGap/time.Second) {
+			p.MaxGap = time.Duration(maxGap) * time.Second
+			complete = p.Complete()
+		}
 		gap = gap || p.Failures > 0
 	}
 	if err := rows.Err(); err != nil {
-		return c, err
+		return c, nil, err
 	}
 	add()
-	return c, nil
+	return c, covered, nil
 }
 
 // Collapse a declared authentication marker inside SQLite. Password values and
@@ -129,11 +141,30 @@ const yieldAccessAuthSignal = `CASE
 func readIntelYieldAccess(ctx context.Context, tx *sql.Tx, start, end time.Time) (IntelYieldAccess, error) {
 	a := IntelYieldAccess{Ports: []IntelYieldPort{}}
 	var err error
-	if a.Coverage, err = readIntelYieldCoverage(ctx, tx, start, end); err != nil {
+	var covered map[int64]listenerCollectorFence
+	if a.Coverage, covered, err = readIntelYieldCoverage(ctx, tx, start, end); err != nil {
 		return a, err
+	}
+	var shared []int64
+	if a.ListenerHealth, shared, err = readIntelYieldListenerHealth(ctx, tx, start, end, covered); err != nil {
+		return a, err
+	}
+	// Encode only bounded internal epoch seconds, never free-form SQL or IDs.
+	// The query floors whole seconds rather than rounding subsecond boundaries.
+	// Do not borrow a port or start from conflicting/repeated connect records.
+	var sharedArgs string
+	if len(shared) > 0 {
+		b, err := json.Marshal(shared)
+		if err != nil {
+			return a, err
+		}
+		sharedArgs = string(b)
+	} else {
+		sharedArgs = "[]"
 	}
 	starts, args := globalEventTimeBranches("session_id,COALESCE(src_ip,'') AS ip,"+portDigitsSQL+" AS digits", &start, "kind='connect' AND +source='cowrie' AND session_id<>''", nil)
 	endKey := formatFixedUTC(end)
+	args = append([]any{sharedArgs}, args...)
 	args = append(args, endKey, endKey, endKey, endKey, endKey)
 	exact := researchEventExactTS("e")
 	// Use one indexed seek per eligible peer, not a time-only join that would
@@ -141,8 +172,8 @@ func readIntelYieldAccess(ctx context.Context, tx *sql.Tx, start, end time.Time)
 	// by session AND peer to avoid importing orphan or colliding observations.
 	// No event after the first exact matching close or outside [start,end)
 	// contributes. At equal timestamps the ledger cannot order events.
-	query := `WITH candidates AS MATERIALIZED (
- SELECT session_id,ip,MIN(exact_ts) AS first,MIN(` + validatedPortSQL + `) AS lo,MAX(` + validatedPortSQL + `) AS hi
+	query := `WITH shared AS MATERIALIZED (SELECT value AS bucket FROM json_each(?)), candidates AS MATERIALIZED (
+ SELECT session_id,ip,MIN(exact_ts) AS first,COUNT(*) AS connect_rows,MIN(` + validatedPortSQL + `) AS lo,MAX(` + validatedPortSQL + `) AS hi
  FROM (` + starts + `) WHERE exact_ts<? GROUP BY session_id,ip
 ), life AS MATERIALIZED (
  SELECT c.*,COALESCE((SELECT MIN(r.ts) FROM research_sensor_evidence r
@@ -173,7 +204,8 @@ func readIntelYieldAccess(ctx context.Context, tx *sql.Tx, start, end time.Time)
  FROM marks GROUP BY session_id,ip
 ), counted AS (
  SELECT l.session_id,CASE WHEN MIN(l.lo)=MAX(l.hi) THEN MIN(l.lo) ELSE 0 END AS port,
-  substr(MIN(l.first),1,10) AS day,MAX(s.session_id IS NOT NULL) AS active,
+  substr(MIN(l.first),1,10) AS day,
+  CASE WHEN EXISTS (SELECT 1 FROM shared) AND SUM(l.connect_rows)=1 THEN unixepoch(substr(MIN(l.first),1,19)||'Z') / 300 * 300 END AS start_bucket,MAX(s.session_id IS NOT NULL) AS active,
   MAX(COALESCE(password,0)) AS password, MAX(COALESCE(rejected_key,0)) AS rejected_key,
   MAX(admission IS NOT NULL) AS admitted,MAX(shell IS NOT NULL) AS shell,
   MAX(exec IS NOT NULL) AS exec,MAX(sftp IS NOT NULL) AS sftp,MAX(COALESCE(scp,0)) AS scp,
@@ -186,20 +218,31 @@ func readIntelYieldAccess(ctx context.Context, tx *sql.Tx, start, end time.Time)
 SELECT port,COUNT(DISTINCT day),COUNT(*),SUM(NOT active),SUM(password),SUM(rejected_key),SUM(admitted),
  SUM(shell),SUM(exec),SUM(command),SUM(sftp),SUM(scp),SUM(forwarding),SUM(admitted AND NOT post_mode),
  SUM(admitted AND NOT post_mode AND post_forwarding),SUM(admitted AND NOT post_mode AND post_command),
- SUM(admitted AND NOT post_mode AND NOT (post_forwarding OR post_command OR post_file))
+ SUM(admitted AND NOT post_mode AND NOT (post_forwarding OR post_command OR post_file)),
+ SUM(COALESCE(start_bucket IN (SELECT bucket FROM shared),0))
 FROM counted GROUP BY port ORDER BY port`
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return a, err
 	}
 	defer rows.Close()
+	sharedCounts := make(map[int]int64)
 	for rows.Next() {
 		var p IntelYieldPort
-		if err := rows.Scan(&p.Port, &p.ObservedUTCDays, &p.Connected, &p.HandshakeOnly, &p.PasswordAuth, &p.KeyRejection, &p.Admitted, &p.ShellRequested, &p.ExecRequested, &p.Command, &p.SFTPRequested, &p.SCPObserved, &p.Forwarding, &p.AdmittedUntyped, &p.AdmittedUntypedForwarding, &p.AdmittedUntypedCommand, &p.AdmittedUntypedNoPostActivity); err != nil {
+		var sharedCount int64
+		if err := rows.Scan(&p.Port, &p.ObservedUTCDays, &p.Connected, &p.HandshakeOnly, &p.PasswordAuth, &p.KeyRejection, &p.Admitted, &p.ShellRequested, &p.ExecRequested, &p.Command, &p.SFTPRequested, &p.SCPObserved, &p.Forwarding, &p.AdmittedUntyped, &p.AdmittedUntypedForwarding, &p.AdmittedUntypedCommand, &p.AdmittedUntypedNoPostActivity, &sharedCount); err != nil {
 			return a, err
 		}
+		sharedCounts[p.Port] = sharedCount
 		a.Ports = append(a.Ports, p)
 		a.ConnectedSessions += p.Connected
+	}
+	if len(shared) > 0 {
+		for i := range a.ListenerHealth.Ports {
+			p := &a.ListenerHealth.Ports[i]
+			n := sharedCounts[p.Port]
+			p.SharedConnectedSessions = &n
+		}
 	}
 	return a, rows.Err()
 }

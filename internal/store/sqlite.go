@@ -59,6 +59,7 @@ type Store struct {
 	// first recorder write rather than by a migration rung: an unchanged
 	// deployment never pays DDL on Open, and old snapshots stay valid.
 	onceResearchCoverage sync.Once
+	onceListenerHealth   sync.Once
 	// Decoy evidence is an optional side channel installed only with the
 	// explicit Cowrie instrumentation; create its table on first use too.
 	onceDecoy        sync.Once
@@ -76,6 +77,7 @@ type Store struct {
 	errPayloadIntel     error
 	errFileCapture      error
 	errResearchCoverage error
+	errListenerHealth   error
 	errDecoy            error
 
 	// getCampaignAfterSummary, when set (tests only, on the test's own

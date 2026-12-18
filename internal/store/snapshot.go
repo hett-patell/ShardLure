@@ -72,7 +72,7 @@ var snapshotTables = [...]struct {
 	// These feature-owned ledgers are optional even on the current schema.
 	{"research_coverage", 27}, {"decoy_file_observations", 27},
 	{"payload_intel_history", 27}, {"payload_intel_claims", 27},
-	{"canary_receipts", 31},
+	{"canary_receipts", 31}, {"listener_health", 31},
 }
 
 const latestSnapshotSchema = latestSchemaVersion

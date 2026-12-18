@@ -146,6 +146,9 @@ intel:
     comment: ""
 
 observability:
+  # Optional local samples (managed Linux/Cowrie only). A kernel bind whose
+  # owner cannot be verified stays unverified. Never probes SSH or the network.
+  listener_health: false
   # /readyz reports not-ready when the data volume has less free space than
   # this. 0 disables only this threshold. Default 268435456 (256 MiB).
   min_free_bytes: 268435456

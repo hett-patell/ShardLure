@@ -5,13 +5,45 @@ const ResearchIntel = (() => {
   const windowQuery = () => ({window: Filters.window || '24h'});
   const withQuery = (path, query) => api + path + '?' + new URLSearchParams(query);
 
+  const count = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString('en-US') : 'Unavailable';
+  const portLabel = port => Number.isInteger(port) && port > 0 && port <= 65535 ? String(port) : 'Unknown';
+  const table = (title, columns, cells) => ({title, columns, rows: cells.map(cells => ({cells}))});
+
+  function weeklyListenerTables(health) {
+    const observations = 'Local listener observations';
+    const comparison = 'Connections during shared healthy buckets';
+    if (health?.series_available !== true) {
+      return [{title:observations, emptyNote:'Listener measurements unavailable for this window. Connection totals do not establish past listener health.'}];
+    }
+    const rows = Array.isArray(health.ports) ? health.ports.slice(0,100) : [];
+    if (!rows.length) {
+      return [{title:observations, emptyNote:'No port samples in this window; there is no measured comparison.'}];
+    }
+    const seconds = health.bucket_seconds;
+    const units = Number.isSafeInteger(seconds) && seconds > 0
+      ? (seconds % 60 === 0 ? count(seconds / 60) + '-minute buckets' : count(seconds) + '-second buckets')
+      : 'bucket duration unavailable';
+    const fields = ['sampled_configured_buckets','observed_bound_buckets','verified_bound_buckets','healthy_buckets','unbound_buckets','unknown_buckets'];
+    const common = health.shared_healthy_buckets;
+    let notComparable = '';
+    if (rows.length === 1) notComparable = 'Only one port was sampled. A cross-port comparison needs at least two.';
+    else if (common === 0) notComparable = 'No shared healthy buckets. Do not compare the raw port totals as if they had equal coverage.';
+    else if (!Number.isSafeInteger(common) || common < 0) notComparable = 'Shared coverage unavailable. Raw connection totals are not a matched comparison.';
+    return [
+      table(observations + ' (' + units + ')',
+        ['Port','Config sampled','Local socket bound','Cowrie bind verified','Healthy (bind + log read)','No local bind','Cowrie status unknown'],
+        rows.map(p=>[portLabel(p?.port),...fields.map(key=>count(p?.[key]))])),
+      notComparable ? {title:comparison, emptyNote:notComparable}
+        : table(comparison, ['Port','Healthy buckets in common','Connected sessions'],
+          rows.map(p=>[portLabel(p?.port),count(common),count(p?.shared_connected_sessions)]))
+    ];
+  }
+
   // Keep display labels local. Only count fields from the aggregate response are
   // rendered, never dynamic field names or arbitrary event/ledger contents.
   function presentWeeklyYield(report) {
     if (report.schema_version !== 1) throw new Error('Unsupported weekly report version.');
     const {access, evidence, sharing} = report;
-    const count = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString('en-US') : 'Unavailable';
-    const table = (title, columns, cells) => ({title, columns, rows: cells.map(cells => ({cells}))});
     const kindNames = {upload:'Received upload', redirect:'Local shell redirection', stdin:'Local standard input', download:'Remote download observed', download_failed:'Remote download failure', unknown:'Unclassified'};
     const providerNames = {malwarebazaar:'MalwareBazaar',urlhaus:'URLhaus',threatfox:'ThreatFox'};
     const outcomes = {length_matched:'Length matched',partial:'Partial',partial_unknown:'Partial, intended size unknown',write_error:'Write error',closed_unknown:'Closed, intended size unknown',quota:'Quota reached'};
@@ -31,7 +63,6 @@ const ResearchIntel = (() => {
     const outcomeLabel = k => knownLabel(outcomes,k,'Unknown');
     const kindLabel = k => knownLabel(kindNames,k,'Unclassified');
     const providerLabel = p => knownLabel(providerNames,p,'Other');
-    const portLabel = port => Number.isInteger(port) && port > 0 && port <= 65535 ? String(port) : 'Unknown';
     const portList = access.ports || [];
     const ports = portList.slice(0,100);
     const portTable = (title, fields) => table(title, ['Port',...fields.map(([label])=>label)],
@@ -73,6 +104,7 @@ const ResearchIntel = (() => {
         ['Known gaps',coverage.series_available ? count(coverage.gap_buckets) : 'Unavailable'],
         ['Unknown',count(coverage.unknown_buckets)]
       ]),
+      ...weeklyListenerTables(access.listener_health),
       portTable('Access by port (distinct sessions; counts overlap)',[
         ['Days with a connection','observed_utc_days'],['Connected','connected'],['Handshake only','handshake_only'],
         ['Password attempted','password_auth'],['Key rejected','key_rejection'],['Admitted by Cowrie','admitted']
@@ -93,12 +125,16 @@ const ResearchIntel = (() => {
       ['Capture exception details','Most frequent groups first. These are current recording or job states, not necessarily permanent losses.' +
         (shownReasons.length < allReasons.length ? ' Showing the top ' + count(shownReasons.length) + ' of ' + count(allReasons.length) + '; the JSON report has all groups.' : '')],
       ['First retained hashes','First eligible archive receipt in retained sensor history, including directory recovery, by archive date. This is a different cohort from matched events and is not global novelty.'],
+      ['Listener measurements','The columns overlap. A local socket can be bound while Cowrie ownership is unknown. Unknown includes unsampled and inconclusive time. Local observations do not prove public reachability or uninterrupted uptime.'],
+      ['Shared healthy buckets','Healthy requires a verified Cowrie bind and log-read coverage from the same collector and configuration epoch. Compare session starts only in buckets healthy for every port sampled during the window.'],
       ['Session counts','Admitted means the honeypot accepted authentication, not access to the real server. Local operator tests are not independently excluded. Request modes overlap; an unknown mode is not proof of inactivity. Days with connections are not exposure days.'],
       ['Protocol observations','An SCP length match or normal SFTP close is protocol evidence, not another upload. A normal close does not prove intended file length.'],
       ['Analyst verdicts',sharing.analyst_verdict_note],['Provider receipts',sharing.ledger_scope]
     ]));
     return {tables, note: [range, 'Aggregate results from the retained local records.',
       coverage.series_available ? null : 'Collector coverage unavailable for this sensor.',
+      access.listener_health?.series_available === true && access.listener_health.ports?.length > 100
+        ? 'Showing the first 100 of ' + count(access.listener_health.ports.length) + ' listener port groups; the JSON report contains all groups.' : null,
       ports.length < portList.length ? 'Showing the first 100 of ' + count(portList.length) + ' port groups. The JSON report contains all groups.' : null
     ].filter(Boolean).join(' ')};
   }
@@ -110,8 +146,8 @@ const ResearchIntel = (() => {
     return el;
   }
 
-  function renderTable({title, columns, rows}) {
-    if (!rows?.length) return node('p', title + ': no observations in scope.', 'research-note');
+  function renderTable({title, columns, rows, emptyNote}) {
+    if (!rows?.length) return node('p', title + ': ' + (emptyNote || 'no observations in scope.'), 'research-note');
     const table = node('table', null, 'dense');
     table.append(node('caption', title));
     const actionable = rows.some(row => row.session || row.script);
