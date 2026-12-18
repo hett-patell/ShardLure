@@ -57,6 +57,7 @@ class SFTPError(Exception):
 
 
 READ, WRITE, APPEND, CREAT, TRUNC, EXCL = (1 << n for n in range(6))
+GLOBAL_REQUEST, CHANNEL_OPEN, WINDOW_ADJUST, CHANNEL_DATA, CHANNEL_FAILURE = 80, 90, 93, 94, 100
 
 
 @unittest.skipUnless(__name__ == "__main__", "run with the patched Cowrie checkout path")
@@ -80,12 +81,15 @@ class CollectionObservations(unittest.TestCase):
         cls.clock = SimpleNamespace(now=0.0)
         cls.transport_class = load_class(
             "ssh/transport.py", "HoneyPotSSHTransport",
-            members={"_sftp_upload_hard_deadline", "_sftp_upload_last_progress",
+            members={"_logged_in", "dispatchMessage", "_sftp_uploads", "_sftp_upload_deadline",
+                     "begin_sftp_upload", "end_sftp_upload", "_sftp_upload_last_progress",
                      "sftp_close_reason", "note_sftp_upload_progress", "timeoutConnection",
                      "setService", "connectionLost", "_emit_connect_pending", "startTime"},
             time=SimpleNamespace(monotonic=lambda: cls.clock.now, time=lambda: cls.clock.now),
-            connectionDone=None,
+            connectionDone=None, struct=struct,
+            MSG_CHANNEL_OPEN=CHANNEL_OPEN, MSG_CHANNEL_FAILURE=CHANNEL_FAILURE,
             transport=SimpleNamespace(SSHServerTransport=SimpleNamespace(
+                dispatchMessage=lambda *_: None,
                 setService=lambda *_: None, connectionLost=lambda timer, _: timer.close_handles(),
             )),
         )
@@ -140,6 +144,7 @@ class CollectionObservations(unittest.TestCase):
                 return len(data)
             fs.write = write
         transport = SimpleNamespace(sftp_close_reason="closed",
+                                    begin_sftp_upload=lambda: None, end_sftp_upload=lambda: None,
                                     note_sftp_upload_progress=lambda: self.progress.append(len(writes)))
         server = SimpleNamespace(fs=fs, avatar=SimpleNamespace(conn=SimpleNamespace(transport=transport)))
         handle = self.sftp_file(server, "inert-filename", flags, {})
@@ -284,7 +289,13 @@ class CollectionObservations(unittest.TestCase):
         # Immediate teardown makes setting the reason after either call too late.
         timer.close_handles = close_handles
         timer.transport = SimpleNamespace(loseConnection=timer.connectionLost)
-        timer.setTimeout = lambda delay: setattr(timer, "alarm", None if delay is None else self.clock.now + delay)
+
+        def set_timeout(delay):
+            timer.timeOut = delay
+            timer.alarm = None if delay is None else self.clock.now + delay
+
+        timer.setTimeout = set_timeout
+        timer.resetTimeout = lambda: set_timeout(timer.timeOut)
         service = SimpleNamespace(name=b"ssh-connection")
         timer.setService(service)
 
@@ -321,28 +332,77 @@ class CollectionObservations(unittest.TestCase):
                     if row["eventid"] == "cowrie.shardlure.transfer_outcome"]
         self.assertEqual(outcomes, [("quota", 3)])
 
+    def test_shell_channel_traffic_resets_idle_but_keepalive_does_not(self):
+        timer, _, advance = self.transport_timer()
+        for at, message in ((250, CHANNEL_OPEN), (500, CHANNEL_DATA), (750, WINDOW_ADJUST)):
+            advance(at)
+            timer.dispatchMessage(message, b"")
+        advance(1000)
+        timer.dispatchMessage(GLOBAL_REQUEST, b"")
+        advance(1049)
+        self.assertFalse(timer.closed)
+        advance(1050)
+        self.assertTrue(timer.closed)
+
     def test_no_progress_keeps_the_original_deadline(self):
         timer, service, advance = self.transport_timer()
-        self.open_upload(timer)
+        advance(240)
+        timer.dispatchMessage(CHANNEL_OPEN, b"")
+        handle = self.open_upload(timer)
         advance(299)
+        timer.dispatchMessage(CHANNEL_DATA, b"")
+        handle.writeChunk(0, b"")
         timer.setService(service)
         self.assertFalse(timer.closed)
         advance(300)
         self.assertTrue(timer.closed)
         self.assert_uploads(("fixture", b"", "session_timeout"))
 
-    def test_sftp_stall_expires_after_last_write(self):
+    def test_quota_packets_cannot_extend_sftp_grace(self):
         timer, _, advance = self.transport_timer()
         handle = self.open_upload(timer)
+        handle.bytesReceivedLimit = 5
         advance(295)
+        timer.dispatchMessage(CHANNEL_DATA, b"")
         handle.writeChunk(0, b"inert")
         advance(300)
         self.assertFalse(timer.closed)
         advance(324)
+        timer.dispatchMessage(CHANNEL_DATA, b"")
+        with self.assertRaises(SFTPError):
+            handle.writeChunk(5, b"more")
         self.assertFalse(timer.closed)
         advance(325)
         self.assertTrue(timer.closed)
         self.assert_uploads(("fixture", b"inert", "idle_timeout"))
+
+    def test_one_handle_close_does_not_release_another_upload_deadline(self):
+        timer, _, advance = self.transport_timer()
+        self.open_upload(timer, "first")
+        second = self.open_upload(timer, "second")
+        advance(295)
+        second.writeChunk(0, b"inert")
+        advance(310)
+        timer.handles.pop(0).close()
+        timer.dispatchMessage(WINDOW_ADJUST, b"")
+        advance(325)
+        self.assertTrue(timer.closed)
+        self.assert_uploads(("first", b"", "closed"), ("second", b"inert", "idle_timeout"))
+
+    def test_shell_resumes_ordinary_idle_interval_after_last_upload(self):
+        timer, _, advance = self.transport_timer()
+        handle = self.open_upload(timer)
+        advance(295)
+        handle.writeChunk(0, b"inert")
+        advance(310)
+        timer.handles.pop().close()
+        advance(600)
+        timer.dispatchMessage(CHANNEL_DATA, b"")
+        advance(899)
+        self.assertFalse(timer.closed)
+        advance(900)
+        self.assertTrue(timer.closed)
+        self.assert_uploads(("fixture", b"inert", "closed"))
 
     def test_delayed_idle_callback_does_not_become_a_hard_timeout(self):
         timer, _, advance = self.transport_timer()
@@ -359,6 +419,7 @@ class CollectionObservations(unittest.TestCase):
         for at in (*range(290, 891, 20), 899):
             advance(at)
             self.assertFalse(timer.closed)
+            timer.dispatchMessage(CHANNEL_DATA, b"")
             handle.writeChunk(0, b"inert")
         timer.setService(service)
         advance(900)

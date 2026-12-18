@@ -2,6 +2,8 @@
 """ShardLure VPS wrapper installer. Run: sudo python3 scripts/shardlure.py run"""
 from __future__ import annotations
 
+import argparse
+import contextlib
 import getpass
 import json
 import glob
@@ -18,9 +20,11 @@ import time
 from pathlib import Path
 
 if __package__:
+    from . import cowrie_ports
     from . import installer_safety
     from . import ssh_transition
 else:
+    import cowrie_ports
     import installer_safety
     import ssh_transition
 
@@ -120,7 +124,7 @@ def ensure_cowrie_checkout(
         shutil.rmtree(staging_root, ignore_errors=True)
 
 
-# The pinned Cowrie (install/cowrie.commit, v3.1.8) declares requires-python
+# The pinned Cowrie (install/cowrie.commit, v3.1.12) declares requires-python
 # >=3.11: v3.1 dropped 3.10, which is what Ubuntu 22.04 ships. Its venv is
 # built from the interpreter running this installer, so an older one gives a
 # pip failure halfway through the install, after the SSH migration.
@@ -135,7 +139,7 @@ def require_cowrie_python(version: tuple = tuple(sys.version_info[:3]),
         return
     have = ".".join(str(part) for part in version)
     want = ".".join(str(part) for part in COWRIE_MIN_PYTHON)
-    die(f"the pinned Cowrie (v3.1.8) needs Python {want} or newer, but this installer runs "
+    die(f"the pinned Cowrie (v3.1.12) needs Python {want} or newer, but this installer runs "
         f"under Python {have} ({executable}); Ubuntu 22.04 ships 3.10. Use Ubuntu 24.04 or "
         f"newer, or install python{want} with its venv module and rerun with it "
         f"(sudo python{want} scripts/shardlure.py run). Nothing was changed")
@@ -541,13 +545,13 @@ def apply_stealth_persona(honeypot_port: int) -> None:
             shutil.rmtree(honeyfs_dst)
         shutil.copytree(persona / "honeyfs", honeyfs_dst)
     stealth_cfg = persona / "cowrie-stealth.cfg"
-    if stealth_cfg.is_file():
-        merged = patch_cowrie_cfg(stealth_cfg.read_text(), honeypot_port)
-        (COWRIE_HOME / "etc/cowrie.cfg").write_text(merged)
-    else:
-        (COWRIE_HOME / "etc/cowrie.cfg").write_text(
-            patch_cowrie_cfg((COWRIE_HOME / "etc/cowrie.cfg").read_text(), honeypot_port)
-        )
+    cfg = COWRIE_HOME / "etc/cowrie.cfg"
+    # After an upgrade, removing the drop-in must still restore the original
+    # primary interface, especially when the installation was loopback-only.
+    listeners = cowrie_ports.read(SYSTEMD_DIR)
+    interface = listeners.host if listeners else "0.0.0.0"
+    template = stealth_cfg if stealth_cfg.is_file() else cfg
+    cfg.write_text(patch_cowrie_cfg(template.read_text(), honeypot_port, interface=interface))
     userdb = persona / "userdb.txt"
     if userdb.is_file():
         # Cowrie reads userdb.txt as STRICT ASCII (auth.py uses
@@ -934,7 +938,7 @@ class FsPickleRefused(ValueError):
     """A file named fs.pickle that is not a plain Cowrie filesystem tree."""
 
 
-# Cowrie's node layout (cowrie/shell/fs.py, v3.1.8): exactly ten fields,
+# Cowrie's node layout (cowrie/shell/fs.py, v3.1.12): exactly ten fields,
 # A_NAME..A_REALFILE, and node types T_LINK..T_FIFO (0..6). The pinned
 # pickle, inspected: 28,954 nodes, every one of length 10; name str; type,
 # uid, gid, size, mode int; ctime int (one float); contents a list of child
@@ -1279,6 +1283,7 @@ PERSONA_REGEN_FILES = {
     "gen-time-persona.py": ROOT / "install/persona/gen-time-persona.py",
     "cowrie-stealth.cfg": ROOT / "install/persona/cowrie-stealth.cfg",
     "shardlure.py": ROOT / "scripts/shardlure.py",
+    "cowrie_ports.py": ROOT / "scripts/cowrie_ports.py",
     "installer_safety.py": ROOT / "scripts/installer_safety.py",
     "ssh_transition.py": ROOT / "scripts/ssh_transition.py",
 }
@@ -1418,8 +1423,8 @@ def cowrie_cfg_value(value: object) -> str:
     return str(value).replace("$", "$$")
 
 
-def patch_cowrie_cfg(text: str, honeypot_port: int) -> str:
-    endpoint = f"tcp:{honeypot_port}:interface=0.0.0.0"
+def patch_cowrie_cfg(text: str, honeypot_port: int, *, interface: str = "0.0.0.0") -> str:
+    endpoint = f"tcp:{honeypot_port}:interface={interface}"
     home = cowrie_cfg_value(COWRIE_HOME)
     lines = text.splitlines()
     out: list[str] = []
@@ -1485,6 +1490,9 @@ def patch_cowrie_cfg(text: str, honeypot_port: int) -> str:
             # Bounded downloads (== capture.max_bytes). Cowrie reads it only
             # from [honeypot]; without it an attacker can fill the disk.
             ("download_limit_size", "52428800"),
+            ("download_idle_timeout", "60"),
+            ("session_cpu_limit", "10"),
+            ("interactive_timeout", "300"),
             # TTY logs: a session's stops at 10 MiB (Cowrie then disconnects
             # it), and below 2 GiB free (== capture.min_free_bytes) none are
             # written, so they cannot fill the disk (== cowrie-stealth.cfg).
@@ -1516,6 +1524,10 @@ def patch_cowrie_cfg(text: str, honeypot_port: int) -> str:
         ],
         # Cowrie's own uploader would share captures past bazaar.Vet.
         "output_malwarebazaar": [
+            ("enabled", "false"),
+        ],
+        # Keep OTX sharing manual, through ShardLure's dashboard.
+        "output_otx": [
             ("enabled", "false"),
         ],
     }
@@ -1796,8 +1808,10 @@ def _cowrie_unit_state(*properties: str) -> dict[str, str]:
     return dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
 
 
-def _start_cowrie_and_wait(port: int) -> None:
-    run(["systemctl", "start", "cowrie.service"], timeout=100).check_returncode()
+def _start_cowrie_and_wait(port: int, listeners: cowrie_ports.Listeners | None = None, *,
+                           restart: bool = False) -> None:
+    action = "restart" if restart else "start"
+    run(["systemctl", action, "cowrie.service"], timeout=100).check_returncode()
     # Type=simple starts before twistd has bound its socket. Require the unit's
     # own main PID (not sshd or another service on the same port) to listen.
     deadline = time.monotonic() + 20
@@ -1810,12 +1824,19 @@ def _start_cowrie_and_wait(port: int) -> None:
             break
         pid = state.get("MainPID", "0")
         if state.get("ActiveState") == "active" and pid.isdecimal() and int(pid):
-            listeners = run(["ss", "-H", "-ltnp", f"sport = :{port}"], capture_output=True, text=True, timeout=5)
-            listeners.check_returncode()
-            if re.search(rf"\bpid={pid},", listeners.stdout):
-                return
+            if listeners is None:
+                # Preserve the narrow health check for existing single-port installs.
+                result = run(["ss", "-H", "-ltnp", f"sport = :{port}"], capture_output=True, text=True, timeout=5)
+                result.check_returncode()
+                if re.search(rf"\bpid={pid},", result.stdout):
+                    return
+            else:
+                owned, _ = cowrie_ports.sockets(run, int(pid))
+                if cowrie_ports.matches(listeners, owned):
+                    return
         time.sleep(0.2)
-    raise RuntimeError(f"cowrie.service did not listen on TCP port {port}; see journalctl -u cowrie")
+    expected = listeners.describe() if listeners else str(port)
+    raise RuntimeError(f"cowrie.service did not listen on {expected}; see journalctl -u cowrie")
 
 
 def render_services(honeypot_port: int, dash_port: int) -> dict[str, str]:
@@ -2038,32 +2059,122 @@ def load_ports_from_config() -> tuple[int, int, int]:
     load_finish_ports() (env/defaults) when the config is missing or a value
     can't be parsed. The installer writes this file by hand, so we parse the
     three known lines directly rather than pull in a YAML dependency."""
-    honeypot, admin, dash = load_finish_ports()
+    defaults = load_finish_ports()
     if not CONFIG_FILE.is_file():
-        return honeypot, admin, dash
+        return defaults
+    return _configured_ports(CONFIG_FILE.read_text(), defaults)
+
+
+def _configured_ports(text: str, defaults: tuple[int, int, int] | None = None) -> tuple[int, int, int]:
+    # Teardown keeps its historical fallbacks. Adding listeners may never guess
+    # which ports the operator reserved for administration.
+    keys = (("ssh", "honeypot_port"), ("ssh", "admin_port"), ("dashboard", "port"))
+    ports = dict(zip(keys, defaults or ()))
     section = ""
-    for raw in CONFIG_FILE.read_text().splitlines():
-        line = raw.rstrip()
-        if not line.strip() or line.lstrip().startswith("#"):
+    for raw in text.splitlines():
+        line = raw.partition("#")[0].rstrip()
+        if not line:
             continue
-        if not line.startswith((" ", "\t")) and line.rstrip().endswith(":"):
-            section = line.strip().rstrip(":")
+        key, _, value = line.strip().partition(":")
+        if not line.startswith((" ", "\t")):
+            section = key if not value else ""
             continue
-        kv = line.strip()
-        if ":" not in kv:
+        pair = section, key.strip()
+        if pair not in keys:
             continue
-        key, _, val = kv.partition(":")
-        key, val = key.strip(), val.strip()
+        if defaults is None and (pair in ports or not re.fullmatch(r"[1-9][0-9]{0,4}", value.strip())):
+            raise ValueError("expected unique numeric ports in shardlure.yaml")
         try:
-            if section == "ssh" and key == "honeypot_port":
-                honeypot = int(val)
-            elif section == "ssh" and key == "admin_port":
-                admin = int(val)
-            elif section == "dashboard" and key == "port":
-                dash = int(val)
+            ports[pair] = int(value)
         except ValueError:
-            pass  # keep the fallback for an unparseable value
-    return honeypot, admin, dash
+            pass
+    if defaults is None and (len(set(ports.values())) != 3 or not all(1 <= p <= 65535 for p in ports.values())):
+        raise ValueError("set distinct ssh.honeypot_port, ssh.admin_port and dashboard.port in shardlure.yaml")
+    return ports[keys[0]], ports[keys[1]], ports[keys[2]]
+
+
+def _cowrie_port_change(args) -> None:
+    owners = installer_safety._cowrie_data_owners(DATA_DIR, pwd.getpwnam(COWRIE_USER))
+    primary, admin, dash = _configured_ports(
+        installer_safety.read_regular(CONFIG_FILE, 4 << 20, owners=owners).decode())
+    if os.path.lexists(COWRIE_HOME / "cowrie.cfg"):
+        raise ValueError("custom flat Cowrie config takes precedence; review listeners manually")
+    cfg = installer_safety.read_regular(COWRIE_HOME / "etc/cowrie.cfg", 1 << 20, owners=owners)
+    base = cowrie_ports.primary(cfg.decode(), primary)
+    previous = cowrie_ports.read(SYSTEMD_DIR)
+    current = previous or base
+    if current.host != base.host or current.ports[0] != primary or {admin, dash}.intersection(current.ports):
+        raise ValueError("managed listeners disagree with current configuration; review before changing ports")
+    state = _cowrie_unit_state("LoadState", "ActiveState", "SubState", "MainPID", "FragmentPath",
+                               "WorkingDirectory", "User", "NeedDaemonReload", "Environment", "EnvironmentFiles")
+    pid = int(state.get("MainPID", "0"))
+    if (state.get("LoadState") != "loaded" or state.get("NeedDaemonReload") != "no" or
+            state.get("FragmentPath") != str(SYSTEMD_DIR / "cowrie.service") or
+            state.get("WorkingDirectory") != str(COWRIE_HOME) or state.get("User") != COWRIE_USER or
+            state.get("ActiveState") != "active" or state.get("SubState") != "running" or pid <= 0):
+        raise ValueError("expected the active Cowrie unit for this installation with no pending daemon reload")
+    if (state.get("EnvironmentFiles") or
+            state.get("Environment", "").count(cowrie_ports.ENDPOINTS + "=") != int(previous is not None)):
+        raise ValueError("custom Cowrie environment; review listener overrides manually")
+    owned, busy = cowrie_ports.sockets(run, pid)
+    if not cowrie_ports.matches(current, owned):
+        raise ValueError("Cowrie's actual listeners disagree with configuration; no changes made")
+    log(f"Cowrie SSH listening on {current.describe()}")
+    if not args.reset and args.extra_ssh is None:
+        return
+    desired = None if args.reset else base.with_extras(args.extra_ssh, admin, dash)
+    if desired == previous:
+        log("already configured; no restart needed")
+        return
+    target = desired or base
+    conflicts = busy.intersection(target.ports)
+    if conflicts:
+        raise ValueError(f"TCP ports already in use: {sorted(conflicts)}")
+    log(f"proposed SSH listeners: {target.describe()}; firewall and admin SSH unchanged")
+    if not args.apply:
+        log("preview only; add --apply to restart Cowrie with these listeners")
+        return
+
+    connections = run(["ss", "-H", "-tnp", "state", "established"],
+                      capture_output=True, text=True, timeout=5)
+    connections.check_returncode()
+    if re.search(rf"\bpid={pid},", connections.stdout):
+        raise ValueError("Cowrie still has active TCP connections; retry during an idle window")
+
+    def activate(listeners):
+        run(["systemctl", "daemon-reload"], timeout=30).check_returncode()
+        _start_cowrie_and_wait(primary, listeners, restart=True)
+
+    cowrie_ports.publish(SYSTEMD_DIR, previous, desired)
+    try:
+        activate(target)
+    except BaseException as error:
+        try:
+            cowrie_ports.publish(SYSTEMD_DIR, desired, previous)
+            activate(current)
+        except Exception as rollback:
+            raise RuntimeError(f"listener change failed ({error}); rollback failed ({rollback}); "
+                               "inspect cowrie.service and its drop-ins") from rollback
+        raise RuntimeError(f"listener change failed ({error}); previous listeners restored and verified") from error
+    log(f"verified Cowrie SSH on {target.describe()}; manage network access separately")
+
+
+def cmd_cowrie_ports(argv: list[str]) -> None:
+    parser = argparse.ArgumentParser(prog="shardlure.py cowrie-ports", allow_abbrev=False,
+                                     description="Show or preview Cowrie SSH listeners. Never edits firewall rules.")
+    change = parser.add_mutually_exclusive_group()
+    change.add_argument("--extra-ssh", metavar="PORTS", help="replace extra listeners, e.g. 2022,8022")
+    change.add_argument("--reset", action="store_true", help="return to the original SSH listener")
+    parser.add_argument("--apply", action="store_true", help="apply the change and restart Cowrie when idle")
+    args = parser.parse_args(argv)
+    if args.apply and not args.reset and args.extra_ssh is None:
+        parser.error("--apply requires --extra-ssh or --reset")
+    need_root()
+    try:
+        with installation_state().locked() if args.apply else contextlib.nullcontext():
+            _cowrie_port_change(args)
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as exc:
+        die(f"Cowrie listeners: {exc}")
 
 
 def collect_admin_ips_quiet() -> list[str]:
@@ -2212,7 +2323,7 @@ def cmd_cowrie_upgrade() -> None:
         pwd.getpwnam(COWRIE_USER)
     except KeyError:
         die(f"Cowrie account {COWRIE_USER} does not exist. Nothing was changed")
-    honeypot, _, _ = load_ports_from_config()
+    honeypot, admin, dash = load_ports_from_config()
     aside = COWRIE_HOME.with_name(f"{COWRIE_HOME.name}.{current[:12]}")
     if aside.exists() or aside.is_symlink():
         die(f"{aside} already exists, probably from an earlier move; delete or rename it first. Nothing was changed")
@@ -2222,6 +2333,9 @@ def cmd_cowrie_upgrade() -> None:
         if state.get("LoadState") != "loaded" or state.get("NeedDaemonReload") != "no":
             raise ValueError("cowrie.service is not loaded or needs systemctl daemon-reload")
         migration = _legacy_cowrie_unit(unit) if state.get("FragmentPath") == str(unit) else None
+        listeners = cowrie_ports.read(SYSTEMD_DIR)
+        if listeners and (listeners.ports[0] != honeypot or {admin, dash}.intersection(listeners.ports)):
+            raise ValueError("managed Cowrie listeners disagree with the configured ports")
         retrying = state.get("SubState") == "auto-restart"
         was_running = not retrying and state.get("ActiveState") in ("active", "activating", "reloading")
         should_start = was_running or bool(migration and (retrying or state.get("ActiveState") == "failed"))
@@ -2257,7 +2371,7 @@ def cmd_cowrie_upgrade() -> None:
                 # A broken legacy launcher may already have hit StartLimitBurst.
                 run(["systemctl", "reset-failed", "cowrie.service"]).check_returncode()
             start_attempted = True
-            _start_cowrie_and_wait(honeypot)
+            _start_cowrie_and_wait(honeypot, listeners)
     except BaseException as exc:
         try:
             if start_attempted:
@@ -2273,7 +2387,7 @@ def cmd_cowrie_upgrade() -> None:
                 elif on_disk != old_unit:
                     raise ValueError("Cowrie unit changed during upgrade; preserving it")
             if was_running:
-                _start_cowrie_and_wait(honeypot)
+                _start_cowrie_and_wait(honeypot, listeners)
         except Exception as rollback:
             die(f"Cowrie move failed ({exc}); rollback could not finish ({rollback}); inspect {COWRIE_HOME} and {aside}")
         log("previous Cowrie installation restored")
@@ -2329,7 +2443,8 @@ def restore_sshd() -> set[int]:
 
     def stop_conflicting(ports):
         honeypot, _, _ = load_ports_from_config()
-        if honeypot not in ports:
+        listeners = cowrie_ports.read(SYSTEMD_DIR)
+        if honeypot not in ports and not (listeners and ports.intersection(listeners.ports)):
             return False
         status = run(["systemctl", "is-active", "cowrie.service"], capture_output=True, text=True)
         if (status.stdout or "").strip() != "active":
@@ -2370,6 +2485,10 @@ def remove_services() -> None:
         state.remove(p)
     if timer.exists() or timer.is_symlink():
         state.remove(timer)
+    listeners = cowrie_ports.read(SYSTEMD_DIR)
+    if listeners:
+        cowrie_ports.publish(SYSTEMD_DIR, listeners, None)
+        log("removed extra Cowrie listeners; review any operator-managed firewall rules")
     run(["systemctl", "daemon-reload"]).check_returncode()
 
 
@@ -2400,6 +2519,7 @@ def cmd_uninstall() -> None:
     # Legacy installations need an explicit ownership review before teardown.
     validate_purge_target()
     try:
+        cowrie_ports.read(SYSTEMD_DIR)
         installation_state().check_resources(managed_resource_paths())
     except (OSError, ValueError):
         die("uninstall ownership check failed; customized or unrelated resources are preserved")
@@ -2486,6 +2606,8 @@ def main() -> None:
         cmd_finish()
     elif cmd == "cowrie-upgrade":
         cmd_cowrie_upgrade()
+    elif cmd == "cowrie-ports":
+        cmd_cowrie_ports(sys.argv[2:])
     elif cmd == "persona-fs":
         # An option-shaped argument is a usage error, not a Cowrie home
         # (`persona-fs --bogus` used to look for a pickle under ./--bogus;
@@ -2523,7 +2645,7 @@ def main() -> None:
         cmd_uninstall()
     else:
         die("usage: sudo python3 scripts/shardlure.py "
-            "{run|finish|cowrie-upgrade|start|stop|status|plant-bait|persona-fs [COWRIE_HOME]|"
+            "{run|finish|cowrie-upgrade|cowrie-ports|start|stop|status|plant-bait|persona-fs [COWRIE_HOME]|"
             "persona-regen-install [COWRIE_HOME]|time-persona [COWRIE_HOME]|uninstall [--purge]}")
 
 

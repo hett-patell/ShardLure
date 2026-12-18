@@ -37,6 +37,9 @@ SHARE_UNITS = (
 )
 
 
+COWRIE_PORTS_DROPIN = Path("cowrie.service.d/50-shardlure-ssh-ports.conf")
+
+
 class SafetyError(ValueError):
     pass
 
@@ -109,12 +112,14 @@ def verify_directory(path: Path, fd: int, *, owners: set[int] | None = None) -> 
             raise SafetyError("directory identity changed")
 
 
-def read_regular(path: Path, limit: int = 65536) -> bytes:
+def read_regular(path: Path, limit: int = 65536, *, owners: set[int] | None = None) -> bytes:
     path = checked_absolute(path)
-    with directory(path.parent) as parent:
+    with directory(path.parent, owners=owners) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
             before = os.fstat(stream.fileno())
+            if owners is not None and before.st_uid not in {0, os.geteuid(), *owners}:
+                raise SafetyError("unrecognized file owner")
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1 or before.st_size > limit:
                 raise SafetyError("expected a bounded, unaliased regular file")
             data = stream.read(limit + 1)
@@ -124,7 +129,7 @@ def read_regular(path: Path, limit: int = 65536) -> bytes:
                     (before.st_size, before.st_mtime_ns, before.st_ctime_ns) !=
                     (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
                 raise SafetyError("file changed during inspection")
-        verify_directory(path.parent, parent)
+        verify_directory(path.parent, parent, owners=owners)
         return data
 
 
@@ -765,6 +770,8 @@ def preflight(data: Path, systemd: Path, binary_dir: Path, cowrie_user="cowrie",
     runner = runner or subprocess.run
     accounts = validate_accounts(data, cowrie_user)
     refuse_active_services(bool(cowrie_user), runner)
+    if cowrie_user and os.path.lexists(systemd / COWRIE_PORTS_DROPIN):
+        raise SafetyError("reset extra SSH listeners with cowrie-ports --reset --apply before reinstalling Cowrie")
     paths = [systemd / "shardlure-live.service", binary_dir / "shardlure"]
     if cowrie_user:
         paths.append(systemd / "cowrie.service")

@@ -150,7 +150,7 @@ NEW_SFTP_CLOSE = '''\
 # the original one; it checks that all three files agree on the version.
 DEADLINE_SFTP_CLOSE = NEW_SFTP_CLOSE.replace(
     "self.sftpserver.fs.close(self.fd)",
-    "self.sftpserver.fs.close(self.fd, self._transport.sftp_close_reason)",
+    "self._close_file()",
 )
 
 OLD_SFTP_WRITE = '''\

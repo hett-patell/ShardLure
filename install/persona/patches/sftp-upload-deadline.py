@@ -7,39 +7,32 @@ from pathlib import Path
 OLD = '''\
     def timeoutConnection(self) -> None:
         """
-        Make sure all sessions time out eventually.
-        Timeout is reset when authentication succeeds.
+        Make sure all sessions time out eventually: before the login after
+        authentication_timeout, after it once no channel has seen traffic
+        for interactive_timeout.
         """
         self._log.info("Timeout reached in HoneyPotSSHTransport")
         self.transport.loseConnection()
 '''
-# Exact previous release, so a fully patched pin upgrades in place.
-PREVIOUS = '''\
-    _sftp_upload_hard_deadline: float | None = None
-    _sftp_upload_last_progress: float | None = None
-
-    def note_sftp_upload_progress(self) -> None:
-        self._sftp_upload_last_progress = time.monotonic()
-
-    def timeoutConnection(self) -> None:
-        # Cowrie otherwise closes active transfers at the ordinary SSH
-        # deadline. Only a successful nonempty write buys grace. Schedule
-        # again here, not on every SFTP packet, and never move the hard cap.
-        hard = self._sftp_upload_hard_deadline
-        progress = self._sftp_upload_last_progress
-        if hard is not None and progress is not None:
-            grace = min(30, self.interactive_timeout)
-            remaining = min(hard, progress + grace) - time.monotonic()
-            if remaining > 0:
-                self.setTimeout(remaining)
-                return
-        self._log.info("Timeout reached in HoneyPotSSHTransport")
-        self.transport.loseConnection()
-'''
 NEW = '''\
-    _sftp_upload_hard_deadline: float | None = None
+    _sftp_uploads: int = 0
+    _sftp_upload_deadline: float = 0.0
     _sftp_upload_last_progress: float | None = None
     sftp_close_reason: str = "closed"
+
+    def begin_sftp_upload(self) -> None:
+        # Channel setup may already have reset the ordinary idle timer.
+        # While uploads are open, use the deadline measured from login.
+        if not self._sftp_uploads:
+            self.setTimeout(max(0, self._sftp_upload_deadline - time.monotonic()))
+        self._sftp_uploads += 1
+
+    def end_sftp_upload(self) -> None:
+        self._sftp_uploads -= 1
+        if not self._sftp_uploads:
+            self._sftp_upload_last_progress = None
+            if self.sftp_close_reason == "closed":
+                self.setTimeout(self.interactive_timeout)
 
     def note_sftp_upload_progress(self) -> None:
         self._sftp_upload_last_progress = time.monotonic()
@@ -47,9 +40,9 @@ NEW = '''\
     def timeoutConnection(self) -> None:
         # Only successful nonempty writes buy grace. Record the deadline
         # that won, not how late the reactor happened to run the callback.
-        hard = self._sftp_upload_hard_deadline
         progress = self._sftp_upload_last_progress
-        if hard is not None and progress is not None:
+        if progress is not None:
+            hard = self._sftp_upload_deadline + 2 * self.interactive_timeout
             idle = progress + min(30, self.interactive_timeout)
             remaining = min(hard, idle) - time.monotonic()
             if remaining > 0:
@@ -75,13 +68,34 @@ NEW_LOST = '''\
 OLD_AUTH = '''\
         # Reset timeout. Not everyone opens shell so need timeout at transport level
         if service.name == b"ssh-connection":
+            self._logged_in = True
             self.setTimeout(self.interactive_timeout)
 '''
 NEW_AUTH = '''\
-        # Arm the ordinary deadline and the SFTP hard cap once per connection.
-        if service.name == b"ssh-connection" and self._sftp_upload_hard_deadline is None:
-            self._sftp_upload_hard_deadline = time.monotonic() + 3 * self.interactive_timeout
+        # Anchor the upload deadline once, independent of later channel activity.
+        if service.name == b"ssh-connection" and not self._logged_in:
+            self._logged_in = True
+            self._sftp_upload_deadline = time.monotonic() + self.interactive_timeout
             self.setTimeout(self.interactive_timeout)
+'''
+OLD_RESET = '''\
+        # A logged-in client that opens a channel, sends data on one or
+        # acknowledges output is at work: start the interactive timeout anew,
+        # so that it ends idle connections and not a long session or a slow
+        # upload. Keepalive requests are not channel messages and do not count.
+        if self._logged_in and MSG_CHANNEL_OPEN <= messageNum <= MSG_CHANNEL_FAILURE:
+            self.resetTimeout()
+'''
+NEW_RESET = '''\
+        # Retain Cowrie's idle timer except while writable SFTP handles
+        # share this transport. Raw packets (including rejected writes)
+        # must not reset their progress deadline or bypass the hard cap.
+        if (
+            self._logged_in
+            and not self._sftp_uploads
+            and MSG_CHANNEL_OPEN <= messageNum <= MSG_CHANNEL_FAILURE
+        ):
+            self.resetTimeout()
 '''
 # The full patch set preflights before collection-observations is applied. Its
 # pristine form is compatible for a check, but the actual apply requires the
@@ -98,18 +112,10 @@ OLD_UPLOAD = '''\
 
     def getAttrs(self):
 '''
-PREVIOUS_UPLOAD = '''\
-        if written != len(data):
-            self._observe_outcome("write_error")
-        elif self._observe_upload and written:
-            self.sftpserver.avatar.conn.transport.note_sftp_upload_progress()
-
-    def getAttrs(self):
-'''
 NEW_UPLOAD = '''\
         if written != len(data):
             self._observe_outcome("write_error")
-        elif self._observe_upload and written:
+        elif self._transport is not None and written:
             self._transport.note_sftp_upload_progress()
 
     def getAttrs(self):
@@ -118,12 +124,28 @@ OLD_HANDLE = '''\
         self.fd = fd
 
         # Cache a copy of file in memory to read from in readChunk
+        if flags & FXF_READ == FXF_READ:
+            self.contents = self.sftpserver.fs.file_contents(self.filename)
 '''
 NEW_HANDLE = '''\
         self.fd = fd
-        self._transport = sftpserver.avatar.conn.transport
+        self._transport = None
 
         # Cache a copy of file in memory to read from in readChunk
+        if flags & FXF_READ == FXF_READ:
+            self.contents = self.sftpserver.fs.file_contents(self.filename)
+
+        if self._observe_upload:
+            self._transport = sftpserver.avatar.conn.transport
+            self._transport.begin_sftp_upload()
+
+    def _close_file(self):
+        reason = "closed"
+        if self._transport is not None:
+            reason = self._transport.sftp_close_reason
+            self._transport.end_sftp_upload()
+            self._transport = None
+        return self.sftpserver.fs.close(self.fd, reason)
 '''
 PRISTINE_CLOSE = '''\
         return self.sftpserver.fs.close(self.fd)
@@ -132,7 +154,7 @@ OLD_CLOSE = '''\
             result = self.sftpserver.fs.close(self.fd)
 '''
 NEW_CLOSE = '''\
-            result = self.sftpserver.fs.close(self.fd, self._transport.sftp_close_reason)
+            result = self._close_file()
 '''
 OLD_FS_CLOSE = '''\
     def close(self, fd: int) -> None:
@@ -162,21 +184,22 @@ NEW_EVENT = '''\
 
 # Each column is a complete compatible tree. Never accept a mixture of
 # individually recognised blocks from different stages of the upgrade.
-STOCK, OBSERVED, INSTALLED, CURRENT = range(4)
+STOCK, OBSERVED, CURRENT = range(3)
 TARGETS = {
     "src/cowrie/ssh/transport.py": (
-        (OLD, OLD, PREVIOUS, NEW),
-        (OLD_AUTH, OLD_AUTH, NEW_AUTH, NEW_AUTH),
-        (OLD_LOST, OLD_LOST, OLD_LOST, NEW_LOST),
+        (OLD, OLD, NEW),
+        (OLD_AUTH, OLD_AUTH, NEW_AUTH),
+        (OLD_RESET, OLD_RESET, NEW_RESET),
+        (OLD_LOST, OLD_LOST, NEW_LOST),
     ),
     "src/cowrie/shell/filetransfer.py": (
-        (PRISTINE_UPLOAD, OLD_UPLOAD, PREVIOUS_UPLOAD, NEW_UPLOAD),
-        (OLD_HANDLE, OLD_HANDLE, OLD_HANDLE, NEW_HANDLE),
-        (PRISTINE_CLOSE, OLD_CLOSE, OLD_CLOSE, NEW_CLOSE),
+        (PRISTINE_UPLOAD, OLD_UPLOAD, NEW_UPLOAD),
+        (OLD_HANDLE, OLD_HANDLE, NEW_HANDLE),
+        (PRISTINE_CLOSE, OLD_CLOSE, NEW_CLOSE),
     ),
     "src/cowrie/shell/fs.py": (
-        (OLD_FS_CLOSE, OLD_FS_CLOSE, OLD_FS_CLOSE, NEW_FS_CLOSE),
-        (OLD_EVENT, OLD_EVENT, OLD_EVENT, NEW_EVENT),
+        (OLD_FS_CLOSE, OLD_FS_CLOSE, NEW_FS_CLOSE),
+        (OLD_EVENT, OLD_EVENT, NEW_EVENT),
     ),
 }
 
@@ -188,7 +211,7 @@ def main() -> int:
         return 2
     root = Path(args[0])
     sources = {name: (root / name).read_text(encoding="utf-8") for name in TARGETS}
-    compatible = {STOCK, OBSERVED, INSTALLED, CURRENT}
+    compatible = {STOCK, OBSERVED, CURRENT}
     for name, blocks in TARGETS.items():
         for variants in blocks:
             counts = {block: sources[name].count(block) for block in set(variants)}
@@ -207,12 +230,10 @@ def main() -> int:
     if STOCK in compatible:
         print("  [FAIL] SFTP upload deadline: apply collection-observations first", file=sys.stderr)
         return 1
-    stage = compatible.pop()
     for name, blocks in TARGETS.items():
         text = sources[name]
         for variants in blocks:
-            if variants[stage] != variants[CURRENT]:
-                text = text.replace(variants[stage], variants[CURRENT], 1)
+            text = text.replace(variants[OBSERVED], variants[CURRENT], 1)
         (root / name).write_text(text, encoding="utf-8")
     print("  [ok] SFTP upload deadline: progress and file_upload close reason patched")
     return 0

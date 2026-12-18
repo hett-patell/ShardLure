@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import errno
 import hashlib
 import http.client
 import json
@@ -281,6 +282,36 @@ class Acceptance:
             raise AssertionError("native live ingestion did not consume the Cowrie fixture")
         self.record("native live ingestion under dedicated service account")
 
+    def extra_ssh_listeners(self):
+        """Real systemd override, SSH banners and stored sensor port; no authentication."""
+        import socket
+        import sqlite3
+        with self.wrapper(self.data) as s:
+            ports = {self.admin, 22024, 22025}
+            s.cmd_cowrie_ports(["--extra-ssh", "22024,22025", "--apply"])
+            for port in ports:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+                    with client.makefile("rb") as banner:
+                        assert banner.readline(256).startswith(b"SSH-2.0-"), port
+            with sqlite3.connect((self.data / "shardlure.db").as_uri() + "?mode=ro", uri=True) as db:
+                deadline = time.monotonic() + 30
+                while time.monotonic() < deadline:
+                    observed = {json.loads(raw)["dst_port"] for raw, in db.execute(
+                        "SELECT raw FROM events WHERE source='cowrie' AND kind='connect' AND src_ip='127.0.0.1'")}
+                    if ports <= observed:
+                        break
+                    time.sleep(0.5)
+                else:
+                    raise AssertionError("missing live Cowrie listener evidence")
+            s.cmd_cowrie_ports(["--reset", "--apply"])
+            for port in ports - {self.admin}:
+                with socket.socket() as client:
+                    client.settimeout(2)
+                    assert client.connect_ex(("127.0.0.1", port)) == errno.ECONNREFUSED
+            self.control_alive()
+            self.login(self.new_admin)
+            self.record("extra loopback SSH listeners ingest distinct ports and reset without moving admin SSH")
+
     def failure_and_restore(self):
         import sqlite3
         with self.wrapper(self.data) as s:
@@ -344,7 +375,7 @@ class Acceptance:
         identity = log.stat()
         unit = Path("/etc/systemd/system/cowrie.service")
         dropin = unit.with_suffix(".service.d") / "integration.conf"
-        dropin.parent.mkdir()
+        dropin.parent.mkdir(exist_ok=True)
         local = "[Service]\nRestart=no\n"
         dropin.write_text(local)
         run(["systemctl", "stop", "cowrie.service"])
@@ -395,6 +426,7 @@ class Acceptance:
             self.no_cowrie()
             self.python_install()
             self.permissions_and_ingest()
+            self.extra_ssh_listeners()
             self.failure_and_restore()
             self.shell_adoption()
             self.legacy_cowrie_upgrade()

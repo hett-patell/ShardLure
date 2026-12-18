@@ -24,7 +24,7 @@ from unittest import mock
 from scripts import shardlure
 
 
-EXPECTED_PIN = "183a3b1bc361bb941e1d54874922399baac42af0"
+EXPECTED_PIN = "484021d30e339b248421a1d68073534256a218c6"
 
 
 def tailscale_fixture(root: Path) -> tuple[Path, dict[str, str]]:
@@ -125,7 +125,7 @@ class CowriePinTests(unittest.TestCase):
     def test_repository_pin_is_the_tested_cowrie_commit(self) -> None:
         # The persona patches are anchored on exact upstream text, so the
         # shipped pin must be the commit the patch set was validated against
-        # (v3.1.8). check-cowrie-patches.sh asserts the same value.
+        # (v3.1.12). check-cowrie-patches.sh asserts the same value.
         self.assertEqual(read_cowrie_pin(shardlure.COWRIE_PIN_FILE), EXPECTED_PIN)
 
     def test_read_cowrie_pin_rejects_missing_file(self) -> None:
@@ -276,7 +276,7 @@ class CowrieUpgradeTests(unittest.TestCase):
     """`cowrie-upgrade` is the only way to move a running host, or one
     installed before v2.8.0, to a new Cowrie pin: `run` refuses both."""
 
-    OLD = "c17c9b73d6af0972334ea1e90b20d974cb24eeca"
+    OLD = "183a3b1bc361bb941e1d54874922399baac42af0"
 
     def _host(self, data: Path) -> Path:
         home = data / "cowrie"
@@ -313,6 +313,11 @@ class CowrieUpgradeTests(unittest.TestCase):
             elif args[0] == "ss":
                 pid = 4321 if starts == 1 and failure == "crash" else 1234
                 out = f'LISTEN 0 50 127.0.0.1:22 0.0.0.0:* users:(("python",pid={pid},fd=8))\n'
+                if failure == "missing_extra":
+                    if starts == 1 and reads > 1:
+                        raise AssertionError("partial listener failure should already have timed out")
+                    owner = 4321 if starts == 1 else 1234
+                    out += f'LISTEN 0 50 127.0.0.1:8022 0.0.0.0:* users:(("python",pid={owner},fd=9))\n'
             return subprocess.CompletedProcess(args, rc, out, "")
 
         with (mock.patch.object(shardlure, "DATA_DIR", data),
@@ -349,7 +354,20 @@ class CowrieUpgradeTests(unittest.TestCase):
             data = Path(tmp) / "data"
             home = self._host(data)
             inode = (home / "var/log/cowrie/cowrie.json").stat().st_ino
-            calls = self._upgrade(data, self.OLD, lambda port: self._fresh_tree(home))
+
+            def install(port):
+                self._fresh_tree(home)
+                template = Path(__file__).resolve().parents[1] / "install/persona/cowrie-stealth.cfg"
+                (home / "etc/cowrie.cfg").write_text(shardlure.patch_cowrie_cfg(template.read_text(), port))
+
+            calls = self._upgrade(data, self.OLD, install)
+            cfg = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
+            cfg.read(home / "etc/cowrie.cfg")
+            self.assertEqual(cfg.getint("honeypot", "download_idle_timeout"), 60)
+            self.assertEqual(cfg.getfloat("honeypot", "session_cpu_limit"), 10)
+            self.assertEqual(cfg.getint("honeypot", "interactive_timeout"), 300)
+            self.assertFalse(cfg.getboolean("output_otx", "enabled"))
+            self.assertFalse(cfg.getboolean("output_malwarebazaar", "enabled"))
             aside = data / f"cowrie.{self.OLD[:12]}"
             self.assertEqual([c[1] for c in calls if c[0] == "systemctl"], ["show", "stop", "start", "show"])
             self.assertEqual(self.installed, [mock.call(22)])
@@ -402,6 +420,21 @@ class CowrieUpgradeTests(unittest.TestCase):
                 self.assertEqual(actions, ["stop", "start", "stop", "start"])
                 self.assertEqual((home / "etc/cowrie.cfg").read_text(), "hand-edited\n")
                 self.assertEqual(log.stat().st_ino, inode)
+
+    def test_upgrade_rolls_back_when_another_pid_owns_the_extra_listener(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, units = root / "data", root / "units"
+            home = self._host(data)
+            ports = shardlure.cowrie_ports
+            original = ports.Listeners("127.0.0.1", (22, 8022))
+            ports.publish(units, None, original)
+            with (mock.patch.object(time, "monotonic", side_effect=[0, 1, 21, 30, 31]),
+                  mock.patch.object(time, "sleep"), self.assertRaises(SystemExit)):
+                self._upgrade(data, self.OLD, lambda port: self._fresh_tree(home), failure="missing_extra")
+            self.assertEqual((home / "etc/cowrie.cfg").read_text(), "hand-edited\n")
+            self.assertEqual(ports.read(units), original)
+            self.assertEqual(sum(c[:2] == ["systemctl", "start"] for c in self.calls), 2)
 
     def test_failed_start_restores_the_old_startup_helpers(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -494,6 +527,174 @@ class CowrieUpgradeTests(unittest.TestCase):
             self.assertEqual(calls, [])
             self.assertEqual(sorted(p.name for p in data.iterdir()), ["cowrie"])
             self.assertEqual((home / "etc/cowrie.cfg").read_text(), "hand-edited\n")
+
+
+class CowriePortTests(unittest.TestCase):
+    """Operate on real staged files, with only systemd and the kernel socket table substituted."""
+
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        data = root / "data"
+        self.home = data / "cowrie"
+        self.units = root / "units"
+        self.units.mkdir(mode=0o700)
+        self.target = shardlure.cowrie_ports.path(self.units)
+        self.target.parent.mkdir(mode=0o755)
+        self.local = self.target.with_name("local.conf")
+        self.local.write_text("[Service]\nRestartSec=8\n")
+        self.yaml = data / "shardlure.yaml"
+        self.cfg = self.home / "etc/cowrie.cfg"
+        self.cfg.parent.mkdir(parents=True)
+        self.cfg.write_text("[ssh]\nlisten_endpoints = tcp:2223:interface=127.0.0.1\n")
+        self.yaml.write_text("ssh:\n  admin_port: 2200\n  honeypot_port: 2223\ndashboard:\n  port: 8090\n")
+        self.user = pwd.getpwuid(os.geteuid()).pw_name
+        self.pid, self.active, self.fail_restart = 120, False, False
+        self.address, self.ports = "127.0.0.1", [2223]
+        self.env = ""
+        self.enterContext(mock.patch.multiple(shardlure, DATA_DIR=data, SYSTEMD_DIR=self.units,
+                                               CONFIG_FILE=self.yaml, COWRIE_HOME=self.home, COWRIE_USER=self.user))
+        self.enterContext(mock.patch.object(shardlure, "need_root"))
+        self.enterContext(mock.patch.object(shardlure, "run", side_effect=self.manager))
+        self.stdout = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.stderr = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+
+    def manager(self, args, **kwargs):
+        rc, out = 0, ""
+        if args[:2] == ["systemctl", "show"]:
+            out = (f"LoadState=loaded\nNeedDaemonReload=no\nMainPID={self.pid}\nNRestarts=0\n"
+                   f"FragmentPath={self.units}/cowrie.service\nWorkingDirectory={self.home}\nUser={self.user}\n"
+                   f"ActiveState=active\nSubState=running\nEnvironment={self.env}\n")
+        elif args == ["systemctl", "daemon-reload"]:
+            self.env = service_values(self.target.read_text(), "Environment")[0] if self.target.exists() else ""
+        elif args == ["systemctl", "restart", "cowrie.service"]:
+            self.pid += 1
+            if self.fail_restart:
+                self.fail_restart, rc = False, 1
+            elif self.env:
+                specs = self.env.split("=", 1)[1].split()
+                self.ports = [int(spec.split(":")[1]) for spec in specs]
+                self.address = specs[0].partition("interface=")[2]
+            else:
+                self.ports = [2223]
+        elif args == ["ss", "-H", "-ltnp"]:
+            for p in self.ports:
+                out += f'LISTEN 0 50 {self.address}:{p} 0.0.0.0:* users:(("python",pid={self.pid},fd=8))\n'
+            out += 'LISTEN 0 5 [::]:3001 [::]:* users:(("other",pid=901,fd=5))\n'
+        elif args == ["ss", "-H", "-tnp", "state", "established"]:
+            if self.active:
+                out = f'0 0 127.0.0.1:2223 127.0.0.1:53238 users:(("python",pid={self.pid},fd=9))\n'
+        else:
+            raise AssertionError(args)
+        return subprocess.CompletedProcess(args, rc, out, "")
+
+    def test_preview_apply_repeat_replace_and_reset_preserve_existing_install(self):
+        before = {p: p.read_bytes() for p in (self.cfg, self.yaml, self.local)}
+        cmd = shardlure.cmd_cowrie_ports
+        cmd([])
+        cmd(["--extra-ssh", "8022,2022"])
+        self.assertIn("127.0.0.1:8022", self.stdout.getvalue())
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.pid, 120)
+        cmd(["--extra-ssh", "8022,2022", "--apply"])
+        self.assertEqual(self.ports, [2223, 2022, 8022])
+        self.assertEqual(self.address, "127.0.0.1")
+        self.assertEqual(self.env, "COWRIE_SSH_LISTEN_ENDPOINTS=tcp:2223:interface=127.0.0.1 "
+                                   "tcp:2022:interface=127.0.0.1 tcp:8022:interface=127.0.0.1")
+        cmd(["--extra-ssh", "2022,8022", "--apply"])
+        self.assertEqual(self.pid, 121)
+        cmd(["--extra-ssh", "1024,65535", "--apply"])
+        self.assertEqual(self.ports, [2223, 1024, 65535])
+        cmd(["--reset", "--apply"])
+        self.assertEqual(self.ports, [2223])
+        self.assertFalse(self.target.exists())
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+
+    def test_invalid_reserved_and_busy_ports_never_restart(self):
+        for value in ("", "-1", "0", "23", "1023", "65536", "2022,", "2022,2022", "2022;8022",
+                      "2001,2002,2003,2004,2005,2006,2007,2008,2009", "2200", "2223", "8090", "3001"):
+            with self.subTest(value), self.assertRaises(SystemExit):
+                shardlure.cmd_cowrie_ports(["--apply", f"--extra-ssh={value}"])
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(["--apply"])
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.pid, 120)
+
+    def test_declines_drift_and_active_transfers(self):
+        self.active = True
+        cmd = ["--extra-ssh", "8022", "--apply"]
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(cmd)
+        self.assertIn("active TCP connections", self.stderr.getvalue())
+        self.active = False
+        self.address = "0.0.0.0"
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(cmd)
+        self.address = "127.0.0.1"
+        self.env = "COWRIE_SSH_LISTEN_ENDPOINTS=tcp:2223:interface=127.0.0.1"
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(cmd)
+        self.env = ""
+        self.cfg.write_text("[ssh]\nlisten_endpoints = haproxy:tcp:2223:interface=127.0.0.1\n")
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(cmd)
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.pid, 120)
+
+    def test_no_guessing_admin_or_dashboard_ports(self):
+        original = self.yaml.read_text()
+        for text in (original.replace("admin_port: 2200", "admin_port: auto"),
+                     original.replace("dashboard:", "something:"),
+                     original + "  port: 8080\n", original.replace("8090", "2200")):
+            self.yaml.write_text(text)
+            with self.assertRaises(SystemExit):
+                shardlure.cmd_cowrie_ports(["--extra-ssh", "8022", "--apply"])
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.pid, 120)
+
+    def test_group_writable_dropin_directory_cannot_receive_root_configuration(self):
+        self.target.parent.chmod(0o775)
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(["--extra-ssh", "8022", "--apply"])
+        self.assertIn("replaceable by an untrusted account", self.stderr.getvalue())
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.pid, 120)
+
+    def test_unrecognized_dropin_or_link_preserved(self):
+        self.target.symlink_to(self.local)
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(["--extra-ssh", "8022", "--apply"])
+        self.assertTrue(self.target.is_symlink())
+        self.target.unlink()
+        custom = self.local.read_bytes()
+        self.target.write_bytes(custom)
+        with self.assertRaises(SystemExit):
+            shardlure.cmd_cowrie_ports(["--reset", "--apply"])
+        self.assertEqual(self.target.read_bytes(), custom)
+        self.assertEqual(self.pid, 120)
+
+    def test_restart_failure_reactivates_last_good_listener_set(self):
+        cmd = shardlure.cmd_cowrie_ports
+        self.fail_restart = True
+        with self.assertRaises(SystemExit):
+            cmd(["--extra-ssh", "2022", "--apply"])
+        self.assertFalse(self.target.exists())
+        self.assertEqual((self.ports, self.env, self.pid), ([2223], "", 122))
+        cmd(["--extra-ssh", "2022", "--apply"])
+        original = self.target.read_bytes()
+        for change in (["--extra-ssh", "8022"], ["--reset"]):
+            self.fail_restart = True
+            with self.assertRaises(SystemExit):
+                cmd(change + ["--apply"])
+            self.assertEqual(self.target.read_bytes(), original)
+            self.assertEqual(self.ports, [2223, 2022])
+        self.assertEqual(self.stderr.getvalue().count("previous listeners restored and verified"), 3)
+
+    def test_uninstall_removes_only_generated_listener_settings(self):
+        shardlure.cmd_cowrie_ports(["--extra-ssh", "2022", "--apply"])
+        with mock.patch.object(shardlure, "installation_state"):
+            shardlure.remove_services()
+        self.assertFalse(self.target.exists())
+        self.assertEqual(self.local.read_text(), "[Service]\nRestartSec=8\n")
 
 
 class PatchDeploymentTests(unittest.TestCase):
@@ -936,10 +1137,12 @@ class ServiceSafetyTests(unittest.TestCase):
             # The live ARM cfg: a [honeypot] without the cap and the old,
             # ignored copy under [output_jsonlog].
             stale = "[honeypot]\nhostname = old\n\n[output_jsonlog]\nenabled = true\ndownload_limit_size = 52428800\n"
+            stale += "[output_otx]\nenabled = true\n"
             merged = ns["merge"](stale, template)
         parser = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
         parser.read_string(merged)
         self.assertEqual(parser.getint("honeypot", "download_limit_size"), 52428800)
+        self.assertFalse(parser.getboolean("output_otx", "enabled"))
 
     def test_boot_offset_is_one_constant_everywhere(self):
         # The persona's 42d 3h17m uptime (Phase B Task 5). v3.1.1 picks a
@@ -1042,6 +1245,10 @@ class ServiceSafetyTests(unittest.TestCase):
             self.assertEqual(parser.getint("honeypot", "ttylog_limit_size"), 10485760, where)
             self.assertEqual(parser.getint("honeypot", "ttylog_min_free"), 2147483648, where)
             self.assertFalse(parser.getboolean("output_malwarebazaar", "enabled"), where)
+            self.assertFalse(parser.getboolean("output_otx", "enabled"), where)
+            self.assertEqual(parser.getint("honeypot", "download_idle_timeout"), 60, where)
+            self.assertEqual(parser.getfloat("honeypot", "session_cpu_limit"), 10, where)
+            self.assertEqual(parser.getint("honeypot", "interactive_timeout"), 300, where)
 
         def parse(text: str) -> configparser.ConfigParser:
             parser = configparser.ConfigParser(interpolation=configparser.ExtendedInterpolation())
@@ -1051,10 +1258,16 @@ class ServiceSafetyTests(unittest.TestCase):
         check(parse((root / "install" / "persona" / "cowrie-stealth.cfg").read_text()), "template")
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(shardlure, "COWRIE_HOME", Path(tmp)):
             text = shardlure.patch_cowrie_cfg("[honeypot]\nhostname = x\n", 2222)
-            kept = shardlure.patch_cowrie_cfg("[honeypot]\nttylog_limit_size = 0\n", 2222)
+            kept = shardlure.patch_cowrie_cfg(
+                "[honeypot]\nttylog_limit_size = 0\nsession_cpu_limit = 2.5\n"
+                "download_idle_timeout = 15\ninteractive_timeout = 90\n", 2222)
         check(parse(text), "patch_cowrie_cfg")
         self.assertEqual(kept.count("ttylog_limit_size"), 1)
         self.assertIn("ttylog_limit_size = 0", kept)
+        overrides = parse(kept)
+        self.assertEqual(overrides.getfloat("honeypot", "session_cpu_limit"), 2.5)
+        self.assertEqual(overrides.getint("honeypot", "download_idle_timeout"), 15)
+        self.assertEqual(overrides.getint("honeypot", "interactive_timeout"), 90)
         script = (root / "scripts" / "apply-stealth.sh").read_text()
         start = script.index('stealth = persona_cfg.read_text() if persona_cfg.exists() else """')
         body = script[script.index('"""', start) + 3:]
@@ -2508,6 +2721,7 @@ class ApplyStealthPersonaFsTests(unittest.TestCase):
             (home / "src/cowrie/data").mkdir(parents=True)
             (home / "etc").mkdir()
             (home / "var/lib/cowrie").mkdir(parents=True)
+            (home / "etc/cowrie.cfg").write_text("[ssh]\nlisten_endpoints = tcp:2022:interface=127.0.0.1\n")
             pickle_path = home / "src/cowrie/data/fs.pickle"
             pickle_path.write_bytes(pickle.dumps(persona_fs_tree()))
             # A copy of the persona whose patch orchestrator does nothing:
@@ -2532,6 +2746,9 @@ class ApplyStealthPersonaFsTests(unittest.TestCase):
                                   env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             self.assertIn("applying persona filesystem nodes", proc.stdout)
+            cfg = configparser.ConfigParser(interpolation=None)
+            cfg.read(home / "etc/cowrie.cfg")
+            self.assertEqual(cfg.get("ssh", "listen_endpoints"), "tcp:2022:interface=127.0.0.1")
             tree = pickle.loads(pickle_path.read_bytes())
             self.assertIsNone(fs_lookup(tree, "/home/phil"))
             for path in ("/usr/bin/sudo", "/usr/bin/crontab", "/usr/bin/ping", "/usr/bin/nc"):

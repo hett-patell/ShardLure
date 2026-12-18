@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Exercise the checked-out Cowrie scp sink with inert uploads.
 
-Runs the real pinned (v3.1.8; after apply-patches.py, patched) Command_scp
+Runs the real pinned (v3.1.12; after apply-patches.py, patched) Command_scp
 methods start/parse_scp_data/save_file/drop_tmp_file without importing Twisted
 or starting a honeypot. Only the fake filesystem, the event sink and the
-command plumbing are stand-ins. It pins what scp-sink-target.py promises:
+command plumbing are stand-ins. It exercises Cowrie's sink and our refusal:
 `scp -t <path>` saves to <path> (a directory target keeps the record's name,
 as OpenSSH's sink does; a trailing slash on a non-directory is refused),
-v3.1.8's `-d` guard still holds, and capture is unchanged: the bytes land in
+the `-d` guard still holds, and capture is unchanged: the bytes land in
 download_path_uniq/<sha256> and the upload event's shasum/outfile name it.
 """
 
@@ -155,10 +155,14 @@ class ScpSinkTargetTests(unittest.TestCase):
 
     def test_trailing_slash_on_a_non_directory_is_refused(self):
         for target, reason in (("/tmp/nope/", "Is a directory"),
-                               ("/tmp/file/", "Not a directory")):
+                               ("/tmp/file/", "Not a directory"),
+                               ("../tmp/file//", "Not a directory")):
             with self.subTest(target=target):
                 fs, events, errors = self.run_scp(["-t", target], [("hw", b"\x7fELF")])
                 self.assertEqual(errors, [f"scp: {target}: {reason}\n"])
+                self.assertEqual(fs.files, {
+                    "/tmp/file": {"size": 1, "mode": 0o644, "realfile": None},
+                })
                 self.assertEqual(events, [])
                 self.assertEqual(list(self.downloads.iterdir()), [])
 
@@ -179,10 +183,12 @@ class ScpSinkTargetTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assert_captured(fs, events, "/root/hw", b"\x7fELF nd")
 
-    def test_source_mode_ignores_its_argument(self):
-        # `scp -f path` sends a file; it never names an upload destination.
-        fs, events, _ = self.run_scp(["-f", "/tmp/x"], [("hw", b"\x7fELF f")])
-        self.assert_captured(fs, events, "/root/hw", b"\x7fELF f")
+    def test_source_mode_ack_is_not_an_upload(self):
+        # A source-mode client acknowledges data; it sends no C-record.
+        fs, events, errors = self.run_scp(["-f", "/tmp/file"], (), raw=b"\x00")
+        self.assertEqual((events, errors), ([], []))
+        self.assertEqual(fs.files["/tmp/file"]["size"], 1)
+        self.assertEqual(list(self.downloads.iterdir()), [])
 
     def test_complete_and_short_records_report_saved_body_lengths(self):
         _, events, errors = self.run_scp(

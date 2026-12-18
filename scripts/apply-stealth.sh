@@ -128,6 +128,9 @@ hostname = prod-app-server-01
 sensor_name = prod-app-server-01
 internet_facing_ip = 10.0.0.14
 download_limit_size = 52428800
+download_idle_timeout = 60
+session_cpu_limit = 10
+interactive_timeout = 300
 ttylog_limit_size = 10485760
 ttylog_min_free = 2147483648
 boot_offset = 3640620
@@ -148,6 +151,9 @@ max_input_size = 16384
 version = SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6
 
 [output_malwarebazaar]
+enabled = false
+
+[output_otx]
 enabled = false
 """
 
@@ -172,7 +178,8 @@ def merge(base_text, overlay_text):
     over = parse_ini(overlay_text)
     for sec, kv in over.items():
         base.setdefault(sec, {}).update(kv)
-    base.setdefault("[ssh]", {})["listen_endpoints"] = "tcp:22:interface=0.0.0.0"
+    # A persona refresh must not move the original port or widen a private bind.
+    base.setdefault("[ssh]", {}).setdefault("listen_endpoints", "tcp:22:interface=0.0.0.0")
     base.setdefault("[honeypot]", {})
     for k in ("log_path", "data_path", "download_path"):
         if k not in base["[honeypot]"]:

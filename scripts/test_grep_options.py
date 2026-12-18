@@ -19,13 +19,34 @@ from __future__ import annotations
 
 import ast
 import getopt
-import os
 import posixpath
 import re
 import signal
 import time
 import unittest
 from pathlib import Path
+
+try:
+    from cowrie.shell import matching
+except ModuleNotFoundError as exc:
+    if exc.name != "cowrie":
+        raise
+
+    # The standalone suite has no Cowrie dependencies. Run it in Cowrie's
+    # venv as well to exercise the real regex engine and repeat limits.
+    class matching:
+        IGNORECASE = re.IGNORECASE
+        TOO_BIG = "Regular expression too big"
+        error = re.error
+
+        class MatchBudget:
+            characters = 16_384
+            remaining = 0.1
+
+            def compile(self, pattern, flags=0):
+                if len(pattern) > self.characters:
+                    raise re.error(matching.TOO_BIG)
+                return re.compile(pattern, flags)
 
 PATCH = Path(__file__).resolve().parent.parent / "install/persona/patches/grep-options.py"
 
@@ -169,7 +190,7 @@ def load():
     tree = ast.parse(PATCH.read_text(encoding="utf-8"))
     new = next(n.value.value for n in tree.body if isinstance(n, ast.Assign)
                and getattr(n.targets[0], "id", "") == "NEW")
-    ns = {"re": re, "getopt": getopt, "os": os, "HoneyPotCommand": _Base, "commands": {}}
+    ns = {"matching": matching, "getopt": getopt, "HoneyPotCommand": _Base, "commands": {}}
     exec(compile("from __future__ import annotations\n" + new, str(PATCH), "exec"), ns)
     return ns
 
@@ -298,8 +319,21 @@ class BudgetTest(unittest.TestCase):
 
     def test_stacked_quantifiers_compile_fast(self):
         started = time.monotonic()
-        self.assertEqual(run(["-E", "a" + "*" * 100000], "a\n"), ("a\n", "", 0))
+        self.assertEqual(NS["grep_translate"]("a" + "*" * 100000, True), ("a*", 0))
+        self.assertEqual(run(["-E", "a" + "*" * 10000], "a\n"), ("a\n", "", 0))
         self.assertLess(time.monotonic() - started, 0.5)
+
+    def test_oversized_patterns_rejected_before_translation(self):
+        expected = ("", "grep: Regular expression too big\n", 2)
+        self.assertEqual(run(["-E", "a" + "*" * matching.MatchBudget.characters], "a\n"), expected)
+        FILES["/tmp/large"] = "x" * (matching.MatchBudget.characters // 2 + 1)
+        self.addCleanup(FILES.pop, "/tmp/large")
+        self.assertEqual(run(["-f", "large", "-f", "large"], "x\n"), expected)
+
+    @unittest.skipUnless(hasattr(matching.MatchBudget, "copies"), "requires Cowrie's MatchBudget")
+    def test_compiled_repeat_limit(self):
+        self.assertEqual(run(["-E", "a{1001}"], "a" * 1001 + "\n"),
+                         ("", "grep: Invalid regular expression\n", 2))
 
     def test_a_foreign_sigalrm_handler_is_left_alone(self):
         def handler(signum, frame):
