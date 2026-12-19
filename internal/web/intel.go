@@ -8,10 +8,10 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/networkshard/shardlure/internal/actor"
 	"github.com/networkshard/shardlure/internal/intel/abuseipdb"
+	"github.com/networkshard/shardlure/internal/shelltext"
 	"github.com/networkshard/shardlure/internal/store"
 )
 
@@ -116,7 +116,7 @@ func (s *Server) handleIntelPage(w http.ResponseWriter, r *http.Request) {
 	if !s.applicationAvailable(w, r) {
 		return
 	}
-	s.writeDashboardHTML(w, intelHTML)
+	s.writeDashboardHTML(w, r, intelHTML)
 }
 
 func (s *Server) handleIntel(w http.ResponseWriter, r *http.Request) {
@@ -415,10 +415,8 @@ func recentCommandRow(e store.CommandEvent) commandRow {
 }
 
 func summaryCommandText(cmd string) (string, bool) {
-	for _, r := range cmd {
-		if r == unicode.ReplacementChar || (unicode.IsControl(r) && r != '\n' && r != '\r' && r != '\t') {
-			return "Non-text shell input", true
-		}
+	if !shelltext.IsText(cmd) {
+		return "Non-text shell input", true
 	}
 	return cmd, false
 }

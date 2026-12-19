@@ -1,11 +1,46 @@
 package store
 
 import (
+	"context"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestCommandWindowExactCutoffAndCap(t *testing.T) {
+	s := newTestStore(t, "command_window.db")
+	base := time.Date(2026, 9, 1, 12, 0, 0, 500, time.UTC)
+	for _, row := range []struct {
+		ts     time.Time
+		native bool
+		cmd    string
+	}{
+		{base, true, "native at cutoff"},
+		{base, false, "legacy at cutoff"},
+		{base.Add(-time.Nanosecond), false, "too old"},
+		{base.Add(time.Second), true, ""},
+	} {
+		var ns any
+		ts := row.ts.In(time.FixedZone("east", 3600)).Format(time.RFC3339Nano)
+		if row.native {
+			ns, ts = row.ts.UnixNano(), formatFixedUTC(row.ts)
+		}
+		if _, err := s.db.Exec(`INSERT INTO events(ts,ts_unix_ns,source,kind,command,actor_id) VALUES(?,?,?,?,?,?)`,
+			ts, ns, "cowrie", "command", row.cmd, "cowrie:test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	rows, total, err := s.CommandWindow(ctx, base, 1)
+	if err != nil || total != 2 || len(rows) != 1 || rows[0].Command != "legacy at cutoff" || !rows[0].TS.Equal(base) || rows[0].ActorID != "cowrie:test" {
+		t.Fatalf("capped window: rows=%v total=%d err=%v", rows, total, err)
+	}
+	rows, total, err = s.CommandWindow(ctx, base, 0)
+	if err != nil || total != 2 || len(rows) != 2 || rows[1].Command != "native at cutoff" {
+		t.Fatalf("full window: rows=%v total=%d err=%v", rows, total, err)
+	}
+}
 
 // recentCommandsWholeWindow is the pre-round-3 query, kept as the oracle.
 func recentCommandsWholeWindow(s *Store, limit int) ([]CommandEvent, error) {

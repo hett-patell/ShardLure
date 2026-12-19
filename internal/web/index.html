@@ -104,7 +104,7 @@
      custom property, not a container query: Chromium resolved 100cqh to 0
      inside this grid and drew the globe at zero size. */
   .globe-area {
-    --globe-h: clamp(400px, calc(100vh - 250px), 780px);
+    --globe-h: clamp(270px, 42vh, 480px);
     position: relative;
     min-height: var(--globe-h);
   }
@@ -262,17 +262,17 @@
         "spark spark spark spark spark spark spark spark spark spark spark spark"
         "health health health health threat threat threat threat ports ports ports ports";
     }
-    .globe-area { --globe-h: clamp(380px, 62vh, 640px); }
+    .globe-area { --globe-h: clamp(250px, 38vh, 400px); }
     .rail.right { min-height: 360px; }
   }
-  /* ── Phone ── one scrolling column: summary, globe, caption, feed, rest.
+  /* ── Phone ── live feed and sensor status before the globe.
      The globe stops taking pointer input so a finger on it scrolls the page. */
   @media (max-width: 760px) {
     .topbar .where { margin-left: 0; order: 3; width: 100%; }
     .topbar .tools { margin-left: auto; }
     .watch {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-areas: "stage" "feed" "spark" "sources" "health" "threat" "ports";
+      grid-template-areas: "feed" "health" "threat" "ports" "stage" "spark" "sources";
       gap: 12px;
       padding: 12px 12px 40px;
     }
@@ -300,6 +300,7 @@
     <span>Updated <time id="gen-at">—</time></span>
   </p>
   <div class="tools">
+    <!-- dashboard-session -->
     <button type="button" id="reset-widgets" hidden>Reset layout</button>
     <button type="button" id="density-toggle" aria-pressed="false" title="Denser text and tables">Compact</button>
   </div>

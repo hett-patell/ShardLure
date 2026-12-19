@@ -1339,7 +1339,7 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 			html = strings.Replace(html, "<!-- operator-receipts -->", canaryPanelHTML, 1)
 		}
 	}
-	s.writeDashboardHTML(w, html)
+	s.writeDashboardHTML(w, r, html)
 }
 
 // handleAPINotFound answers unmatched /api/* paths. Registered as the "/api/"

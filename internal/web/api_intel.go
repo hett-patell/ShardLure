@@ -428,7 +428,8 @@ func (s *Server) handleIntelTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	windowHours := windowHoursFromQuery(r.URL.Query().Get("window"), 168) // default 7d for TTP
-	events, evTotal, err := s.eventsForWindowCached(windowHours)
+	since := time.Now().Add(-time.Duration(windowHours) * time.Hour)
+	events, evTotal, err := s.st.CommandWindow(r.Context(), since, 0)
 	if err != nil {
 		httpError(w, "api_intel", err, http.StatusInternalServerError)
 		return

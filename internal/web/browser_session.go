@@ -111,7 +111,7 @@ func (s *Server) requirePageAuth(w http.ResponseWriter, r *http.Request) bool {
 	if expected.token == "" || matchDashboardToken(dashboardHeaderToken(r), expected.token) || expected.hasSession(r) {
 		return true
 	}
-	s.writeDashboardSignIn(w, r)
+	s.writeDashboardSignIn(w, r, false)
 	return false
 }
 
@@ -141,15 +141,23 @@ func (s *Server) signInDashboard(w http.ResponseWriter, r *http.Request, expecte
 		http.Error(w, "invalid sign-in form", http.StatusBadRequest)
 		return
 	}
+	if r.PostForm.Get("action") == "sign-out" {
+		http.SetCookie(w, &http.Cookie{
+			Name: dashboardSessionCookie, Path: "/", MaxAge: -1,
+			HttpOnly: true, SameSite: http.SameSiteStrictMode, Secure: secure,
+		})
+		http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
+		return
+	}
 	if !matchDashboardToken(r.PostForm.Get("token"), expected.token) {
-		s.writeDashboardSignIn(w, r)
+		s.writeDashboardSignIn(w, r, true)
 		return
 	}
 	expected.writeSession(w, secure)
 	http.Redirect(w, r, r.URL.Path, http.StatusSeeOther)
 }
 
-func (s *Server) writeDashboardSignIn(w http.ResponseWriter, r *http.Request) {
+func (s *Server) writeDashboardSignIn(w http.ResponseWriter, r *http.Request, rejected bool) {
 	action := "/"
 	if r.URL.Path == "/intel" {
 		action = "/intel"
@@ -162,8 +170,12 @@ func (s *Server) writeDashboardSignIn(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusUnauthorized)
 	// Only a fixed local form target and a normalized palette reach the public
 	// template. Do not pass the request, settings snapshot, or dashboard data.
-	_ = signInPage.Execute(w, struct{ Action, Theme string }{
-		Action: action,
-		Theme:  effectiveTheme(s.keys.Get(settings.KeyUITheme), s.keys.Get(settings.KeyUIMode)),
+	_ = signInPage.Execute(w, struct {
+		Action, Theme string
+		Rejected      bool
+	}{
+		Rejected: rejected,
+		Action:   action,
+		Theme:    effectiveTheme(s.keys.Get(settings.KeyUITheme), s.keys.Get(settings.KeyUIMode)),
 	})
 }

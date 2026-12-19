@@ -59,15 +59,17 @@ func TestDashboardSignInPage(t *testing.T) {
 				}
 			}
 
-			// An ordinary mistyped token should redisplay the same empty form and not sign the user in.
+			// A rejected token gets actionable feedback without reflecting the input.
 			wrong := url.Values{"token": {"mistyped-test-fixture"}}
 			post := httptest.NewRequest(http.MethodPost, path, strings.NewReader(wrong.Encode()))
 			post.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 			post.Header.Set("Origin", "http://example.com")
 			retry := httptest.NewRecorder()
 			handler.ServeHTTP(retry, post)
-			if retry.Code != http.StatusUnauthorized || retry.Body.String() != page || len(retry.Result().Cookies()) != 0 {
-				t.Fatalf("mistyped token did not redisplay the same challenge (status %d)", retry.Code)
+			if retry.Code != http.StatusUnauthorized || len(retry.Result().Cookies()) != 0 ||
+				!strings.Contains(retry.Body.String(), `role="alert">Dashboard token not accepted.`) ||
+				strings.Contains(retry.Body.String(), wrong.Get("token")) {
+				t.Fatalf("rejected token did not receive safe feedback (status %d)", retry.Code)
 			}
 		})
 	}

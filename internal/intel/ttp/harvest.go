@@ -21,6 +21,7 @@ import (
 
 	"github.com/networkshard/shardlure/internal/actor"
 	"github.com/networkshard/shardlure/internal/intel/mitre"
+	"github.com/networkshard/shardlure/internal/shelltext"
 	"github.com/networkshard/shardlure/pkg/models"
 )
 
@@ -108,8 +109,8 @@ func (c *cluster) record(e *models.Event, techs []string) {
 }
 
 // Harvest clusters commands across the given events. limit caps the
-// returned rows; pass 0 for no limit. Events without a command are
-// silently skipped.
+// returned rows; pass 0 for no limit. Empty and non-text commands are skipped
+// before normalization and classification, without modifying raw evidence.
 //
 // Honeypot command streams are massively repetitive (that's the premise of
 // this package), so both the 8-regex Normalise pass and the ~19-matcher
@@ -131,7 +132,9 @@ func Harvest(events []*models.Event, limit int) []Row {
 		}
 		tmpl, ok := normMemo[e.Command]
 		if !ok {
-			tmpl = Normalise(e.Command)
+			if shelltext.IsText(e.Command) {
+				tmpl = Normalise(e.Command)
+			}
 			normMemo[e.Command] = tmpl
 		}
 		if tmpl == "" {
