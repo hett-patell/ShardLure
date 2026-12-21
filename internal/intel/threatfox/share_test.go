@@ -59,7 +59,7 @@ type okServer struct {
 func newOKServer(t *testing.T) *okServer {
 	t.Helper()
 	s := &okServer{mode: "ok"}
-	s.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	s.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			IOCs []string `json:"iocs"`
 		}
@@ -254,7 +254,7 @@ func TestShareIgnoredIsFailureNotRecorded(t *testing.T) {
 
 func TestShareProgressCountsOnlyDurablyRecordedIOCs(t *testing.T) {
 	var calls int
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		var body struct {
 			IOCs []string `json:"iocs"`
@@ -302,7 +302,7 @@ func TestShareProgressCountsOnlyDurablyRecordedIOCs(t *testing.T) {
 func TestSharePacesAfterFailedIOC(t *testing.T) {
 	var mu sync.Mutex
 	var attempts []time.Time
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			IOCs []string `json:"iocs"`
 		}

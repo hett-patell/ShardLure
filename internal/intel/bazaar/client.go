@@ -65,11 +65,6 @@ type Submission struct {
 	// fit "other" best — the attacker pushed the file via SSH/SFTP,
 	// not via any of the listed delivery channels.
 	DeliveryMethod string
-	// References is an opaque map of typed source links. abuse.ch
-	// understands urlhaus, any_run, joe_sandbox, malpedia, twitter,
-	// links. Use "links" for any free-form URL (e.g. the attacker's
-	// wget URL recovered from the cowrie session).
-	References map[string][]string
 }
 
 // Result is the parsed abuse.ch response for an upload call. Status
@@ -157,9 +152,6 @@ func (c *Client) Upload(ctx context.Context, authKey string, file io.Reader, sha
 		// the request.
 		jsonBlob["tags"] = sanitiseTags(sub.Tags)
 	}
-	if len(sub.References) > 0 {
-		jsonBlob["references"] = sub.References
-	}
 	if sub.Comment != "" {
 		jsonBlob["context"] = map[string]string{"comment": sub.Comment}
 	}
@@ -203,7 +195,7 @@ func (c *Client) Upload(ctx context.Context, authKey string, file io.Reader, sha
 	req.Header.Set("Content-Type", w.FormDataContentType())
 
 	observability.StartHTTP(ctx)
-	resp, err := c.hc.Do(req)
+	resp, err := intelutil.DoProviderRequest(c.hc, req)
 	observability.HTTPResult(ctx, resp, err)
 	if err != nil {
 		return nil, intelutil.SafeRequestError("bazaar", "post", err)

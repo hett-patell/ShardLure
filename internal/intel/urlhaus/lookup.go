@@ -92,7 +92,7 @@ func (c *Client) Listed(ctx context.Context, apiKey, targetURL string) (listed b
 	req.Header.Set("Accept", "application/json")
 
 	observability.StartHTTP(ctx)
-	resp, err := c.hc.Do(req)
+	resp, err := intelutil.DoProviderRequest(c.hc, req)
 	observability.HTTPResult(ctx, resp, err)
 	if err != nil {
 		serr := intelutil.SafeRequestError("urlhaus", "lookup", err)

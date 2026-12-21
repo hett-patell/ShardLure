@@ -46,7 +46,7 @@ func TestShareLimitBoundsUploadsNotCandidates(t *testing.T) {
 	p, size := writeDropper(t, dir, "dropper.sh")
 
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		_, _ = w.Write([]byte(`{"query_status":"inserted"}`))
 	}))
@@ -68,13 +68,15 @@ func TestShareLimitBoundsUploadsNotCandidates(t *testing.T) {
 		cands = append(cands, Candidate{SHA256: "new" + strconv.Itoa(i), LocalPath: p,
 			SizeBytes: size, CreatedAt: fresh, Origin: "cowrie_download", ObservedAt: fresh})
 	}
+	archiveShareFixtures(t, dir, cands[10:])
 	// Reset the recorder's audit log so only this run's uploads are counted;
 	// `seen` (the dedup state) is what we want to keep.
 	rec.records = nil
 
 	var limitHit int
 	uploaded, _, err := Share(context.Background(), rec, cands, Options{
-		APIKey: "k", Endpoint: srv.URL, MaxBytes: 1 << 20,
+		EvidenceDir: dir,
+		APIKey:      "k", Endpoint: srv.URL, MaxBytes: 1 << 20,
 		RateLimit:      time.Millisecond,
 		MaxUploads:     2,
 		OnLimitReached: func(unexamined int) { limitHit = unexamined },
@@ -101,8 +103,10 @@ func TestShareLimitBoundsUploadsNotCandidates(t *testing.T) {
 		got = append(got, r.sha)
 	}
 	sort.Strings(got)
-	if len(got) != 2 || got[0] != "new0" || got[1] != "new1" {
-		t.Errorf("recorded %v, want the two oldest-unshared samples (new0, new1)", got)
+	want := []string{cands[10].SHA256, cands[11].SHA256}
+	sort.Strings(want)
+	if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("recorded %v, want the two oldest-unshared samples %v", got, want)
 	}
 }
 
@@ -113,7 +117,7 @@ func TestShareLimitCountsDryRunPreviews(t *testing.T) {
 	dir := t.TempDir()
 	p, size := writeDropper(t, dir, "dropper.sh")
 
-	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Error("dry-run hit the network")
 	}))
 	defer srv.Close()
@@ -124,9 +128,11 @@ func TestShareLimitCountsDryRunPreviews(t *testing.T) {
 		cands = append(cands, Candidate{SHA256: "s" + strconv.Itoa(i), LocalPath: p,
 			SizeBytes: size, CreatedAt: fresh, Origin: "cowrie_download", ObservedAt: fresh})
 	}
+	archiveShareFixtures(t, dir, cands)
 	previews := 0
 	_, _, err := Share(context.Background(), newMemRecorder(), cands, Options{
-		APIKey: "k", Endpoint: srv.URL, MaxBytes: 1 << 20,
+		EvidenceDir: dir,
+		APIKey:      "k", Endpoint: srv.URL, MaxBytes: 1 << 20,
 		RateLimit: time.Millisecond, DryRun: true, MaxUploads: 2,
 		OnProgress: func(_ Candidate, _ Classification, r *Result, _ error) {
 			if r != nil && r.Status == "dry-run" {
@@ -149,7 +155,7 @@ func TestShareZeroLimitIsUnbounded(t *testing.T) {
 	p, size := writeDropper(t, dir, "dropper.sh")
 
 	var calls atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		calls.Add(1)
 		_, _ = w.Write([]byte(`{"query_status":"inserted"}`))
 	}))
@@ -161,9 +167,11 @@ func TestShareZeroLimitIsUnbounded(t *testing.T) {
 		cands = append(cands, Candidate{SHA256: "z" + strconv.Itoa(i), LocalPath: p,
 			SizeBytes: size, CreatedAt: fresh, Origin: "cowrie_download", ObservedAt: fresh})
 	}
+	archiveShareFixtures(t, dir, cands)
 	limitFired := false
 	uploaded, _, err := Share(context.Background(), newMemRecorder(), cands, Options{
-		APIKey: "k", Endpoint: srv.URL, MaxBytes: 1 << 20, RateLimit: time.Millisecond,
+		EvidenceDir: dir,
+		APIKey:      "k", Endpoint: srv.URL, MaxBytes: 1 << 20, RateLimit: time.Millisecond,
 		MaxUploads:     0,
 		OnLimitReached: func(int) { limitFired = true },
 	})
@@ -190,7 +198,7 @@ func TestShareReportsEverySkip(t *testing.T) {
 	p, size := writeDropper(t, dir, "dropper.sh")
 	fresh := time.Now()
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"query_status":"inserted"}`))
 	}))
 	defer srv.Close()
@@ -222,7 +230,8 @@ func TestShareReportsEverySkip(t *testing.T) {
 	reported := 0
 	var reasons []string
 	_, skipped, err := Share(context.Background(), rec, cands, Options{
-		APIKey: "k", Endpoint: srv.URL, MaxBytes: 1 << 20, RateLimit: time.Millisecond,
+		EvidenceDir: dir,
+		APIKey:      "k", Endpoint: srv.URL, MaxBytes: 1 << 20, RateLimit: time.Millisecond,
 		OnProgress: func(_ Candidate, _ Classification, _ *Result, err error) {
 			reported++
 			if err != nil {

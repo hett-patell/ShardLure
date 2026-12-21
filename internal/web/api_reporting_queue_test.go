@@ -130,7 +130,8 @@ func TestReportingQueueCombinesExactDecisionsWithoutExport(t *testing.T) {
 	}
 
 	out, raw := getReportingQueue(t, s)
-	queueTestDecision(t, out, "url", candidateURL, store.ReportingQueueURLhaus, "eligible")
+	queueTestDecision(t, out, "url", candidateURL, store.ReportingQueueURLhaus, "rejected")
+	queueTestDecision(t, out, "url", vettedURL, store.ReportingQueueURLhaus, "eligible")
 	reject := queueTestDecision(t, out, "url", candidateURL, store.ReportingQueueThreatFox, "rejected")
 	if !strings.Contains(reject.Reason, "Malpedia") {
 		t.Fatalf("expected the ThreatFox family gate, got %+v", reject)
@@ -286,7 +287,7 @@ func TestReportingQueueBoundsSamplesButMatchesExactOlderReceipts(t *testing.T) {
 	}
 
 	out, _ := getReportingQueue(t, s)
-	queueTestDecision(t, out, "url", candidate(maxURLhausCandidates-1), store.ReportingQueueURLhaus, "eligible")
+	queueTestDecision(t, out, "url", candidate(maxURLhausCandidates-1), store.ReportingQueueURLhaus, "rejected")
 	queueTestMissing(t, out, candidate(maxURLhausCandidates+1))
 	queueTestDecision(t, out, "url", recorded(reportingQueueHistoryLimit-1), store.ReportingQueueURLhaus, "submitted")
 	queueTestMissing(t, out, recorded(reportingQueueHistoryLimit))

@@ -143,6 +143,7 @@ type ResearchOutcomes struct {
 // current outcome. Rows with JobID 0 have no capture job; DiscoveryReason is
 // set when the event was rejected before a job existed.
 type ResearchArchiveTransfer struct {
+	FileObservation
 	EventID         int64
 	Kind            string
 	TS              time.Time
@@ -494,6 +495,7 @@ WHERE `+transferPredicate, sessionID).Scan(&out.TotalTransfers, &out.ArchivedJob
 	}
 
 	query := `SELECT e.id, e.kind, ` + researchEventExactTS("e") + ` AS exact_ts,
+  ` + fileActivityKindSQL + `, ` + sftpCloseReasonSQL + `,
   COALESCE(j.id,0), COALESCE(j.state,''), COALESCE(j.reason,''), COALESCE(j.result_sha256,''), COALESCE(j.result_size,0),
   COALESCE(d.reason,'')
 FROM events e INDEXED BY idx_events_session
@@ -509,7 +511,7 @@ LIMIT ?`
 	for rows.Next() {
 		var t ResearchArchiveTransfer
 		var ts string
-		if err := rows.Scan(&t.EventID, &t.Kind, &ts, &t.JobID, &t.State, &t.Reason,
+		if err := rows.Scan(&t.EventID, &t.Kind, &ts, &t.Activity, &t.SFTPCloseReason, &t.JobID, &t.State, &t.Reason,
 			&t.ResultSHA256, &t.ResultSize, &t.DiscoveryReason); err != nil {
 			rows.Close()
 			return out, err

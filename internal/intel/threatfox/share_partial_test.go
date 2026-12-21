@@ -149,7 +149,7 @@ func TestShareEarlyStopPreservesDurableProgress(t *testing.T) {
 
 func TestSharePartialSuccessConsumesOneCandidateSlot(t *testing.T) {
 	calls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			IOCs []string `json:"iocs"`
 		}

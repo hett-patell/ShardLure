@@ -16,7 +16,7 @@ func TestProxyOriginAndCookiePolicy(t *testing.T) {
 	req := httptest.NewRequest("POST", "http://dash.example.test/api/settings/save", nil)
 	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("Origin", "https://dash.example.test")
-	req.AddCookie(&http.Cookie{Name: "shardlure_session", Value: "inert-token"})
+	req.AddCookie(&http.Cookie{Name: "shardlure_session", Value: s.dashboardSessionValue("inert-token")})
 	if origin, secure, err := p.Expected(req); err != nil || origin != "https://dash.example.test" || !secure {
 		t.Fatalf("expected=%q secure=%v err=%v", origin, secure, err)
 	}

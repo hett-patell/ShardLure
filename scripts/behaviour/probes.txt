@@ -11,6 +11,12 @@ bin-dot-uname	/bin/./uname -s -v -n -r -m
 hostname	hostname
 hostname-id-whoami	hostname; id; whoami
 echo-shell-test	echo SHELL_TEST
+# Exercise both outcomes: a failed lookup must remain a failure, not just
+# stop printing a diagnostic. Invert the status of the whole pipeline once.
+negated-functions	ok() { test "$1" = yes; }; ! ok yes; echo $?; ! ok no; echo $?; absent() { return 7; }; if ! absent; then echo missing; fi; ! ! false; echo $?
+function-lookup	local_test() { command -v "$1" >/dev/null; }; type -t local_test; command -v local_test; if ! local_test echo; then echo incorrect; fi; if ! local_test nonexistent_test_tool; then echo unknown; fi; type -t echo; command -v ls
+negated-pipeline	check_line() { ! echo abc | grep -q "$1"; }; check_line abc; echo $?; check_line xyz; echo $?; ! false && echo ok; echo '!'
+shell-expansion	value=ready; echo "${value:-fallback}"; echo "${unset_name:-fallback}"; echo $((1 << 3))
 command-v-curl-gate	if ! command -v curl &> /dev/null; then apt-get update -y && apt-get install -y curl || yum install -y curl; fi
 command-v-python3-gate	command -v python3 >/dev/null 2>&1 || (apt-get update -y && apt-get install -y python3) || yum install -y python3
 which-or-command-v	which wget curl 2>/dev/null || command -v wget curl 2>/dev/null

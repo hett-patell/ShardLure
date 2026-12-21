@@ -354,7 +354,10 @@ func flagsForEvent(e *models.Event) int {
 	if e.Kind == models.KindTunnel {
 		f |= models.ActorFlagTunnel
 	}
-	if e.Kind == models.KindFileDown || e.Kind == models.KindFileUp || e.SHA256 != "" {
+	// Cowrie also normalizes a failed download to KindFileDown. The
+	// event is still useful evidence of an attempt, but without a reported
+	// hash it is not evidence of payload bytes.
+	if e.Kind == models.KindFileUp || e.SHA256 != "" {
 		f |= models.ActorFlagPayload
 	}
 	if e.Kind == models.KindCommand {

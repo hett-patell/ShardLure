@@ -1,0 +1,63 @@
+<details class="panel" id="canary-panel" style="grid-column:1/-1;overflow-wrap:anywhere">
+  <summary>Canary alerts</summary>
+  <p>Provider reports and local decoy AI-key observations. Scanners and previews can trigger decoys. A receipt is not proof of a person, an SSH session, a card charge or AI inference.</p>
+  <button type="button" id="canary-refresh">Refresh receipts</button>
+  <p id="canary-state" role="status" aria-atomic="true">Open to load receipts.</p>
+  <ul id="canary-hits"></ul>
+</details>
+<script>
+(() => {
+  const panel = document.getElementById('canary-panel');
+  const state = document.getElementById('canary-state');
+  const list = document.getElementById('canary-hits');
+  const refresh = document.getElementById('canary-refresh');
+  const labels = new Map([
+    ['http', 'Canary URL requested'], ['dns', 'Canary DNS lookup reported'],
+    ['mcp', 'MCP token alert'], ['credit_card', 'Credit card token alert'],
+    ['decoy_ai', 'Decoy AI key presented']
+  ]);
+  let busy = false, lastChecked = '';
+  async function load() {
+    if (!panel.open || busy) return;
+    busy = true;
+    refresh.setAttribute('aria-disabled', 'true');
+    state.textContent = 'Loading receipts…';
+    try {
+      const res = await fetch('/api/canaries', {cache:'no-store', credentials:'same-origin',
+        headers:{'X-ShardLure-Request':'1'}, signal:AbortSignal.timeout(10000)});
+      if ([401,403,404].includes(res.status)) {
+        list.replaceChildren();
+        lastChecked = '';
+        state.textContent = 'Receipt access is unavailable.';
+        panel.hidden = true;
+        return;
+      }
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      if (!Array.isArray(data.hits)) throw new Error();
+      const rows = data.hits.map(h => {
+        const li = document.createElement('li');
+        const when = new Date(h.triggeredAt).toISOString();
+        const received = new Date(h.receivedAt).toISOString();
+        // Legacy servers projected HTTP receipts without a kind.
+        const kind = h.kind === undefined ? 'http' : h.kind;
+        const label = labels.get(kind);
+        if (!label) throw new Error();
+        const timeLabel = kind === 'decoy_ai' ? 'Observed ' : 'Provider report ';
+        li.textContent = label + ' · ' + h.sensor + ' / ' + h.decoy + ' · ' + timeLabel + when + '; received ' + received;
+        return li;
+      });
+      list.replaceChildren(...rows);
+      lastChecked = new Date().toISOString();
+      state.textContent = (rows.length ? 'Latest receipts (up to 20).' : 'No receipts recorded.') + ' Checked ' + lastChecked;
+    } catch {
+      state.textContent = lastChecked ? 'Refresh failed. Showing the last check from ' + lastChecked : 'Could not load receipts. Try Refresh.';
+    } finally {
+      busy = false;
+      refresh.removeAttribute('aria-disabled');
+    }
+  }
+  panel.addEventListener('toggle', load);
+  refresh.addEventListener('click', load);
+})();
+</script>

@@ -33,7 +33,7 @@ func newIntelTestServer(t *testing.T, kv map[string]string) *Server {
 			t.Fatalf("keys.Set(%s): %v", k, err)
 		}
 	}
-	return &Server{st: st, keys: keys}
+	return &Server{st: st, keys: keys, addr: "127.0.0.1:0"}
 }
 
 func TestHandleIntelPayloadVTRequiresSHA(t *testing.T) {
@@ -72,7 +72,7 @@ func TestHandleIntelPayloadVTUnconfigured(t *testing.T) {
 
 // cache=1 must never spend quota, even with a key configured.
 func TestHandleIntelPayloadVTCacheOnlyNeverCallsUpstream(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		t.Error("cache=1 must not reach VirusTotal")
 	}))
 	defer upstream.Close()
@@ -98,7 +98,7 @@ func TestHandleIntelPayloadVTCacheOnlyNeverCallsUpstream(t *testing.T) {
 
 func TestHandleIntelPayloadVTLiveLookupAndCaching(t *testing.T) {
 	var calls int
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		_, _ = w.Write([]byte(`{"data":{"attributes":{
 			"last_analysis_stats":{"malicious":38,"suspicious":0,"harmless":0,"undetected":22},
@@ -186,7 +186,7 @@ func TestHandleIntelPayloadsVTCachedEmptyRequest(t *testing.T) {
 
 // A rate-limit must surface as an in-band message, not a 5xx.
 func TestHandleIntelPayloadVTRateLimitIsInBand(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusTooManyRequests)
 	}))
 	defer upstream.Close()

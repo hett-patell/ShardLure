@@ -3,8 +3,10 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -18,15 +20,33 @@ func boundedCaptureField(predicate, column string, limit int) string {
 	return "CASE WHEN " + predicate + " THEN CASE WHEN length(CAST(COALESCE(" + column + ",'') AS BLOB))<=" + fmt.Sprint(limit) + " THEN COALESCE(" + column + ",'') ELSE NULL END ELSE '' END"
 }
 
-const commandCapturePredicate = "kind='command' AND COALESCE(command,'')<>''"
+const commandCapturePredicate = "(kind='command' OR (" + fileNamePredicate + ")) AND COALESCE(command,'')<>''"
 
-var commandDiscoveryQuery = "SELECT id," + commandCapturePredicate + "," +
+var commandDiscoveryQuery = "SELECT id,CASE WHEN " + commandCapturePredicate + " THEN kind ELSE '' END," +
 	boundedCaptureField(commandCapturePredicate, "ts", 64) + "," +
 	boundedCaptureField(commandCapturePredicate, "src_ip", 64) + "," +
 	boundedCaptureField(commandCapturePredicate, "session_id", 1024) + "," +
 	boundedCaptureField(commandCapturePredicate, "actor_id", 1024) + "," +
-	boundedCaptureField(commandCapturePredicate, "command", 2<<20) +
+	boundedCaptureField(commandCapturePredicate, "command", 2<<20) + "," +
+	boundedCaptureField(fileNamePredicate+" AND COALESCE(command,'')<>''", "raw", 256<<10) +
 	" FROM events WHERE id>? ORDER BY id LIMIT ?"
+
+// Cowrie normalizes bare wget targets even when it fails to save the file.
+// Require the original URL to agree with ingest's command column: it can
+// also hold unrelated input or a clipped prefix. This is not shell text.
+func failedDownloadURL(raw []byte, command string) bool {
+	var event struct {
+		EventID string `json:"eventid"`
+		URL     string `json:"url"`
+	}
+	if len(command) > 65536 || !utf8.Valid(raw) || json.Unmarshal(raw, &event) != nil ||
+		event.EventID != "cowrie.session.file_download.failed" || event.URL != command ||
+		strings.ContainsAny(command, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(command)
+	return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+}
 
 // DiscoverCommandArtifacts streams one bounded primary-key page. Work, explicit
 // malformed-row diagnostics and the checkpoint commit together. extract is a
@@ -67,19 +87,20 @@ func (s *Store) DiscoverCommandArtifacts(ctx context.Context, limit int, extract
 		}
 		defer rows.Close()
 		end, used, work := cursor, 0, 0
-		for rows.Next() {
+		for used < captureDiscoveryPageBytes && work < commandCapturePageURLs && rows.Next() {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
 			var id int64
-			var applicable bool
+			var kind string
 			var fields [5]sql.NullString
-			if err := rows.Scan(&id, &applicable, &fields[0], &fields[1], &fields[2], &fields[3], &fields[4]); err != nil {
+			var raw sql.RawBytes
+			if err := rows.Scan(&id, &kind, &fields[0], &fields[1], &fields[2], &fields[3], &fields[4], &raw); err != nil {
 				return err
 			}
 			end = id
-			used += 64
-			if !applicable {
+			used += 64 + len(raw)
+			if kind == "" {
 				continue
 			}
 			reason := ""
@@ -89,13 +110,20 @@ func (s *Store) DiscoverCommandArtifacts(ctx context.Context, limit int, extract
 					reason = FileCaptureInvalidMetadata
 				}
 			}
+			if kind == "file_download" && !failedDownloadURL(raw, fields[4].String) {
+				continue
+			}
 			at, parseErr := parseLedgerTimestamp(fields[0].String)
 			if reason == "" && (parseErr != nil || at.IsZero()) {
 				reason = FileCaptureInvalidTime
 			}
 			var urls []string
 			if reason == "" {
-				urls = extract(fields[4].String)
+				if kind == "file_download" {
+					urls = []string{fields[4].String}
+				} else {
+					urls = extract(fields[4].String)
+				}
 				if len(urls) > commandCaptureMaxURLs {
 					reason = CaptureDiscoveryTooManyURLs
 				} else {
@@ -114,7 +142,7 @@ func (s *Store) DiscoverCommandArtifacts(ctx context.Context, limit int, extract
 				}
 			}
 			if reason != "" {
-				if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO capture_discovery_errors(event_id,kind,reason,created_at) VALUES(?,'command',?,?)", id, reason, now); err != nil {
+				if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO capture_discovery_errors(event_id,kind,reason,created_at) VALUES(?,?,?,?)", id, kind, reason, now); err != nil {
 					return err
 				}
 			} else {
@@ -153,9 +181,6 @@ VALUES(?,?,?,?,?,'quarantine_fetch','pending',?,?,?)`, ts, fields[1].String, fie
 				// Count attempted work, including dedup hits: repeated known URLs must
 				// not turn a bounded byte page into millions of writer queries.
 				work += len(urls)
-			}
-			if used >= captureDiscoveryPageBytes || work >= commandCapturePageURLs {
-				break
 			}
 		}
 		if err := rows.Err(); err != nil {

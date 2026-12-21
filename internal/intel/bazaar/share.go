@@ -1,12 +1,11 @@
 package bazaar
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"github.com/networkshard/shardlure/internal/observability"
-	"os"
-	"path/filepath"
 	"strings"
 	"time"
 
@@ -26,24 +25,19 @@ type Candidate struct {
 	SHA256    string
 	LocalPath string
 	SizeBytes int64
-	URL       string // attacker-supplied URL recovered from the cowrie session, if any
 	CreatedAt time.Time
-	// Origin is the artifact provenance (quarantine_fetch, cowrie_download,
-	// cowrie_file_download, cowrie_tty). Vet uses it as a behavioural malware
-	// signal: a script/binary FETCHED during an attacker session is malicious
-	// by provenance even with no known family.
+	// Origin records how we obtained the verified archive snapshot.
 	Origin string
+	// UnconfirmedTransfer is set for upload/local-only archives or missing
+	// Cowrie linkage; a verified hash is not evidence of transfer completion.
+	UnconfirmedTransfer bool
 	// ObservedAt is when the sample was FIRST seen in the honeypot (event ts),
 	// NOT when our capture runner registered the artifact row (that's
 	// CreatedAt, which is "now" for re-imported archives). Vet enforces MB's
 	// 10-day freshness rule against this.
 	ObservedAt time.Time
-	// Depth is the sample's second-stage depth (store artifacts.depth, the
-	// minimum over the sha's shareable rows): 0 means the attacker's own
-	// command or upload delivered it, > 0 that ShardLure fetched a URL it
-	// found written inside a captured script. Vet refuses the provenance
-	// accept for depth > 0: a script can name busybox.net or a GitHub
-	// release, and a benign ELF fetched from there is not malware.
+	// Depth describes discovery (zero for direct, above zero for harvested).
+	// Neither depth nor provenance by itself confirms maliciousness.
 	Depth int
 }
 
@@ -61,6 +55,7 @@ type UploadRecorder interface {
 // values rather than silently defaulting, because uploading to the
 // wrong endpoint or with an empty key would be an embarrassing bug.
 type Options struct {
+	EvidenceDir   string // trusted, configured archive root (never inferred from a row)
 	APIKey        string
 	Endpoint      string
 	ExtraTags     []string
@@ -126,9 +121,7 @@ func Share(ctx context.Context, rec UploadRecorder, candidates []Candidate, opts
 	if len(candidates) == 0 {
 		return 0, 0, ErrEmptyBatch
 	}
-	if opts.MaxBytes == 0 {
-		opts.MaxBytes = 32 << 20
-	}
+	opts.MaxBytes = snapshotLimit(opts.MaxBytes)
 	if opts.RateLimit == 0 {
 		opts.RateLimit = 2 * time.Second
 	}
@@ -193,22 +186,26 @@ func Share(ctx context.Context, rec UploadRecorder, candidates []Candidate, opts
 			continue
 		}
 
-		// Stat to make sure the file is still on disk — purge or a
-		// human cleanup could have nuked it between the artifacts
-		// query and this loop iteration.
-		if _, err := os.Stat(cand.LocalPath); err != nil {
+		if cand.Origin == "cowrie_tty" {
 			skipped++
 			if opts.OnProgress != nil {
-				opts.OnProgress(cand, Classification{}, nil,
-					fmt.Errorf("skip: file gone: %w", err))
+				opts.OnProgress(cand, Classification{}, &Result{Status: "skipped"}, errors.New("tty transcript, not a malware sample"))
 			}
 			continue
 		}
-
-		cls, err := Classify(cand.LocalPath)
+		release, err := acquireEvidenceSlot(ctx)
 		if err != nil {
-			if firstErr == nil {
-				firstErr = err
+			return uploaded, skipped, err
+		}
+		snapshot, cls, err := readVerifiedEvidence(ctx, opts.EvidenceDir, cand, opts.MaxBytes)
+		if err != nil {
+			release()
+			if ctx.Err() != nil {
+				return uploaded, skipped, ctx.Err()
+			}
+			skipped++
+			if opts.OnProgress != nil {
+				opts.OnProgress(cand, Classification{}, &Result{Status: "skipped"}, err)
 			}
 			continue
 		}
@@ -219,6 +216,7 @@ func Share(ctx context.Context, rec UploadRecorder, candidates []Candidate, opts
 		// API. This is the single enforcement point for both the CLI and the
 		// dashboard upload button.
 		if ok, reason := Vet(cand, cls, time.Now(), VetOptions{FreshnessDays: opts.FreshnessDays}); !ok {
+			release()
 			skipped++
 			if opts.OnProgress != nil {
 				opts.OnProgress(cand, cls, &Result{Status: "skipped"}, errors.New(reason))
@@ -235,18 +233,17 @@ func Share(ctx context.Context, rec UploadRecorder, candidates []Candidate, opts
 		tags = sanitiseTags(tags)
 
 		comment := buildComment(cand, cls, opts.Comment)
-		refs := buildReferences(cand)
 
 		sub := Submission{
-			Filename:       filepath.Base(cand.LocalPath),
+			Filename:       cand.SHA256,
 			Anonymous:      opts.Anonymous,
 			Tags:           tags,
 			Comment:        comment,
 			DeliveryMethod: "other",
-			References:     refs,
 		}
 
 		if opts.DryRun {
+			release()
 			// Counts against MaxUploads so --dry-run --limit N previews exactly
 			// the N samples the real run would send.
 			submitted++
@@ -257,21 +254,14 @@ func Share(ctx context.Context, rec UploadRecorder, candidates []Candidate, opts
 		}
 
 		if err := intelutil.WaitForProviderAttempt(ctx, lastAttempt, opts.RateLimit); err != nil {
+			release()
 			return uploaded, skipped, err
 		}
 
-		// Open just before the POST so we don't hold N file
-		// descriptors during the (sequential) loop.
-		f, oerr := os.Open(cand.LocalPath)
-		if oerr != nil {
-			if firstErr == nil {
-				firstErr = oerr
-			}
-			continue
-		}
-		res, uerr := c.Upload(ctx, opts.APIKey, f, cand.SHA256, sub)
+		res, uerr := c.Upload(ctx, opts.APIKey, bytes.NewReader(snapshot), cand.SHA256, sub)
 		lastAttempt = time.Now()
-		_ = f.Close()
+		release()
+
 		// Counted on attempt, not on acceptance: MaxUploads bounds what we send
 		// to abuse.ch, and a rejected POST was still a call we made.
 		submitted++
@@ -339,16 +329,4 @@ func buildComment(c Candidate, cls Classification, extra string) string {
 		parts = append(parts, extra)
 	}
 	return strings.Join(parts, " ")
-}
-
-// buildReferences puts the attacker-supplied URL into the abuse.ch
-// "links" key so URLhaus can correlate it later. We deliberately do
-// NOT include the source IP — abuse.ch hashes and shares uploader
-// metadata, and a stable honeypot IP could be used to derank our
-// other submissions if an analyst flagged one as low-quality.
-func buildReferences(c Candidate) map[string][]string {
-	if strings.TrimSpace(c.URL) == "" {
-		return nil
-	}
-	return map[string][]string{"links": {c.URL}}
 }

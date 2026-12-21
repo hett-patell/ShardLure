@@ -87,13 +87,13 @@ func TestResearchOutcomesHandlerCohortsAndSessionLinks(t *testing.T) {
 		t.Fatalf("summary rows = %d, want 7: %+v", len(summary.Rows), summary.Rows)
 	}
 	want := map[string]string{
-		"connected, no authentication observed":             "1",
-		"authentication attempted, no accepted login":       "1",
-		"accepted, no command, tunnel or transfer recorded": "0",
-		"accepted, tunnel only":                             "0",
-		"accepted, commands only":                           "1",
-		"accepted, transfer only":                           "0",
-		"accepted, mixed action":                            "0",
+		"connected, no authentication observed":               "1",
+		"authentication attempted, no accepted login":         "1",
+		"accepted, no command, tunnel or file event recorded": "0",
+		"accepted, tunnel only":                               "0",
+		"accepted, commands only":                             "1",
+		"accepted, file events only":                          "0",
+		"accepted, mixed action":                              "0",
 	}
 	for _, row := range summary.Rows {
 		if label, ok := want[row.Cells[0]]; ok && row.Cells[1] != label {
@@ -203,7 +203,7 @@ func TestResearchArchiveHandlerRepeatFailuresAndNoJob(t *testing.T) {
 		t.Fatalf("archive result = %#v, want 4 transfers / 2 archived / 1 distinct", got)
 	}
 
-	transfers := findResearchTable(t, resp, "Transfer events")
+	transfers := findResearchTable(t, resp, "File events")
 	if len(transfers.Rows) != 4 {
 		t.Fatalf("transfer rows = %d, want 4: %+v", len(transfers.Rows), transfers.Rows)
 	}

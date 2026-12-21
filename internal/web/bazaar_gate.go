@@ -3,8 +3,6 @@ package web
 import (
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"sort"
 	"time"
 
@@ -74,7 +72,7 @@ func (s *Server) bazaarFreshnessDaysEffective() int {
 // the upload handler submits it: the freshest successful payload row chosen by
 // GetArtifactForShareBySHA under the bazaar SharePolicy. handleBazaarUpload and
 // the panel both call this, so they judge the same row.
-func (s *Server) bazaarShareCandidate(sha string) (bazaar.Candidate, error) {
+func (s *Server) bazaarShareCandidate(ctx context.Context, sha string) (bazaar.Candidate, error) {
 	art, err := s.st.GetArtifactForShareBySHA(sha, s.bazaarSharePolicy())
 	if err != nil {
 		return bazaar.Candidate{}, err
@@ -82,9 +80,15 @@ func (s *Server) bazaarShareCandidate(sha string) (bazaar.Candidate, error) {
 	if art == nil {
 		return bazaar.Candidate{}, errors.New("artifact not found")
 	}
+	resolved, unconfirmed, err := s.st.CorroborateShareArtifact(ctx, *art, bazaar.MinSampleBytes)
+	if err != nil {
+		return bazaar.Candidate{}, err
+	}
+	art = &resolved
 	return bazaar.Candidate{
-		SHA256: art.SHA256, LocalPath: art.LocalPath, SizeBytes: art.SizeBytes,
-		URL: art.URL, CreatedAt: art.CreatedAt,
+		UnconfirmedTransfer: unconfirmed,
+		SHA256:              art.SHA256, LocalPath: art.LocalPath, SizeBytes: art.SizeBytes,
+		CreatedAt: art.CreatedAt,
 		// Freshness is measured from the last successful fetch, as in the CLI's
 		// artifactToCandidate: CreatedAt is registration time, which is "now"
 		// for a re-imported archive and would wrongly look fresh.
@@ -95,28 +99,17 @@ func (s *Server) bazaarShareCandidate(sha string) (bazaar.Candidate, error) {
 	}, nil
 }
 
-// bazaarVet is the local decision bazaar.Share makes for one candidate, in
-// Share's order: size bounds, file present, Classify, then Vet with the live
-// freshness knob. Dedup is the caller's job (the pool already excludes the
-// ledger). Classify only reads (a bounded head plus the ELF header); nothing is
-// executed. Reasons for the pre-flight steps match Share's text; Vet's reason
-// is returned verbatim, which is what the upload handler reports for a skip.
-func (s *Server) bazaarVet(c bazaar.Candidate, now time.Time) (bazaar.Classification, bool, string) {
-	maxBytes := s.bazaarMaxBytesLive()
-	if maxBytes == 0 {
-		maxBytes = 32 << 20 // bazaar.Share's default for a zero MaxBytes
-	}
-	if c.SizeBytes <= 0 || c.SizeBytes > maxBytes {
-		return bazaar.Classification{}, false, fmt.Sprintf("size %d outside (0, %d]", c.SizeBytes, maxBytes)
-	}
-	if _, err := os.Stat(c.LocalPath); err != nil {
-		return bazaar.Classification{}, false, "file gone"
-	}
-	cls, err := bazaar.Classify(c.LocalPath)
+// bazaarVet verifies the same evidence Share requires; the panel remains
+// advisory and a subsequent submission must verify the bytes again.
+func (s *Server) bazaarVet(ctx context.Context, c bazaar.Candidate, now time.Time) (bazaar.Classification, bool, string) {
+	cls, err := bazaar.VerifiedClassification(ctx, s.evidenceDir, c, s.bazaarMaxBytesLive())
 	if err != nil {
-		return bazaar.Classification{}, false, "file unreadable"
+		if ctx.Err() != nil {
+			return bazaar.Classification{}, false, "evidence verification canceled"
+		}
+		return bazaar.Classification{}, false, err.Error()
 	}
-	ok, reason := bazaar.Vet(c, cls, now, bazaar.VetOptions{FreshnessDays: s.bazaarFreshnessDaysLive()})
+	ok, reason := bazaar.Vet(c, cls, now, bazaar.VetOptions{FreshnessDays: s.bazaarFreshnessDaysEffective()})
 	return cls, ok, reason
 }
 
@@ -132,6 +125,15 @@ func (s *Server) computeBazaarCandidates(ctx context.Context) (*bazaarCandidateS
 		return nil, time.Time{}, err
 	}
 	out := &bazaarCandidateSet{Eligible: map[string]bool{}}
+	// The full file checksum is authoritative, but not an unbounded cost
+	// on a cold dashboard read. Charge each possible read pessimistically
+	// (including the extra byte used to detect a growing file).
+	const maxPreviewBytes = 64 << 20
+	remaining := int64(maxPreviewBytes)
+	maxSample := s.bazaarMaxBytesLive()
+	if maxSample <= 0 || maxSample > bazaar.MaxSnapshotBytes {
+		maxSample = bazaar.MaxSnapshotBytes
+	}
 	for _, a := range pool { // already one row per sha256
 		if ctx.Err() != nil {
 			return nil, time.Time{}, ctx.Err()
@@ -147,11 +149,21 @@ func (s *Server) computeBazaarCandidates(ctx context.Context) (*bazaarCandidateS
 		if len(out.Rows) >= maxBazaarCandidates {
 			continue // counted in Total, disclosed as truncation
 		}
-		c, err := s.bazaarShareCandidate(a.SHA256)
+		c, err := s.bazaarShareCandidate(ctx, a.SHA256)
 		if err != nil {
 			return nil, time.Time{}, err
 		}
-		cls, ok, reason := s.bazaarVet(c, now)
+		var cls bazaar.Classification
+		var ok bool
+		var reason string
+		if c.SizeBytes > 0 && c.SizeBytes <= maxSample && c.SizeBytes+1 > remaining {
+			reason = "pending verification: preview byte budget reached"
+		} else {
+			if c.SizeBytes > 0 && c.SizeBytes <= maxSample {
+				remaining -= c.SizeBytes + 1
+			}
+			cls, ok, reason = s.bazaarVet(ctx, c, now)
+		}
 		row := bazaarCandidateRow{
 			SHA256: c.SHA256, SizeBytes: c.SizeBytes, Origin: c.Origin,
 			FileKind: cls.FileKind, Family: cls.Family, Tags: cls.Tags,

@@ -5,13 +5,13 @@ set -euo pipefail
 # from GitHub releases, and sets up systemd services.
 #
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/hett-patell/ShardLure/main/scripts/install.sh | bash -s -- [options]
+#   sudo bash scripts/install.sh --tag <matching-release> [options]  # from a trusted release checkout
 #
 # Options:
 #   --tag v1            Release tag (default: latest, detected via GitHub API)
 #   --no-cowrie         Skip cowrie honeypot installation
-#   --cowrie-branch REF Explicit Cowrie branch/tag/commit override. The ref is
-#                       resolved once to a commit (default: this release's pin)
+#   --cowrie-branch REF Optional Cowrie ref. It must resolve to the commit
+#                       covered by the selected release's patch bundle.
 #   --honeypot-port 22  SSH port for the honeypot listener (default: 2222, admin SSH stays on 22)
 #   --dash-port 8080    Dashboard port (default: 8080)
 #   --data-dir /var/lib/shardlure  Data directory (default: /var/lib/shardlure)
@@ -69,27 +69,47 @@ yaml_scalar() {
   printf '"%s"' "$value"
 }
 
+release_curl() {
+  # Do not allow local curl config or redirects to downgrade release transport.
+  curl --disable --fail --silent --show-error --location --proto '=https' --proto-redir '=https' "$@"
+}
+
+stage_release_cowrie_bundle() {
+  local bundle="$COWRIE_BUNDLE_DIR/cowrie-safety.tar.gz" expected actual
+  expected=$(awk '$2=="cowrie-safety.tar.gz" {print $1}' "$DL_SUMS")
+  [[ "$expected" =~ ^[0-9a-f]{64}$ ]] || err "release lacks the Cowrie safety bundle checksum; use a matching release"
+  release_curl \
+    "https://github.com/$REPO/releases/download/$TAG/cowrie-safety.tar.gz" -o "$bundle" \
+    || err "release lacks the Cowrie safety bundle; use a matching release"
+  actual=$(sha256sum "$bundle" | awk '{print $1}')
+  [[ "$expected" == "$actual" ]] || err "Cowrie safety bundle checksum mismatch; no installation changes made"
+  (umask 077; tar -xzf "$bundle" --no-same-owner --no-same-permissions -C "$COWRIE_BUNDLE_DIR") \
+    || err "could not extract the verified Cowrie safety bundle"
+  DL_COWRIE_PIN="$COWRIE_BUNDLE_DIR/install/cowrie.commit"
+  [[ -f "$DL_COWRIE_PIN" && -f "$COWRIE_BUNDLE_DIR/install/persona/apply-patches.py" ]] \
+    || err "verified Cowrie safety bundle is incomplete"
+}
+
+read_release_cowrie_pin() {
+  local pin_lines pin_bytes pin
+  pin_lines=$(wc -l < "$DL_COWRIE_PIN")
+  pin_bytes=$(wc -c < "$DL_COWRIE_PIN")
+  pin="$(<"$DL_COWRIE_PIN")"
+  if [[ "$pin_lines" -ne 1 || "$pin_bytes" -ne 41 || ! "$pin" =~ ^[0-9a-f]{40}$ ]]; then
+    err "invalid Cowrie pin in the release bundle: expected exactly one lowercase 40-hex SHA"
+  fi
+  printf '%s\n' "$pin"
+}
+
 resolve_cowrie_commit() {
-  local pin_lines pin_bytes ref_output
+  local ref_output
   local direct_commit="" direct_ref=""
   local peeled_commit="" peeled_ref=""
-  local override_commit=""
+  local override_commit="" release_commit
 
   COWRIE_REPO="${COWRIE_REPO:-https://github.com/cowrie/cowrie.git}"
   if [[ -z "$COWRIE_BRANCH" ]]; then
-    # install.sh is commonly piped directly from GitHub, so the pin cannot
-    # be read from a local checkout. Fetch it from the exact ShardLure release
-    # selected above; never fall back to Cowrie's moving HEAD/main/master.
-    COWRIE_PIN_URL="https://raw.githubusercontent.com/$REPO/$TAG/install/cowrie.commit"
-    if ! curl -fsSL "$COWRIE_PIN_URL" -o "$DL_COWRIE_PIN"; then
-      err "could not download the Cowrie pin for ShardLure $TAG from $COWRIE_PIN_URL"
-    fi
-    pin_lines=$(wc -l < "$DL_COWRIE_PIN")
-    pin_bytes=$(wc -c < "$DL_COWRIE_PIN")
-    COWRIE_COMMIT="$(<"$DL_COWRIE_PIN")"
-    if [[ "$pin_lines" -ne 1 || "$pin_bytes" -ne 41 || ! "$COWRIE_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-      err "invalid Cowrie pin at $COWRIE_PIN_URL: expected exactly one lowercase 40-hex SHA"
-    fi
+    COWRIE_COMMIT=$(read_release_cowrie_pin) || return
     return
   fi
 
@@ -136,6 +156,9 @@ resolve_cowrie_commit() {
       err "Cowrie override '$COWRIE_BRANCH' must resolve to exactly one commit"
     fi
   fi
+  release_commit=$(read_release_cowrie_pin) || return
+  [[ "$override_commit" == "$release_commit" ]] \
+    || err "Cowrie override does not match the release patch bundle; choose a release with that pin"
   COWRIE_OVERRIDE_COMMIT="$override_commit"
   COWRIE_COMMIT="$COWRIE_OVERRIDE_COMMIT"
 }
@@ -160,6 +183,7 @@ validate_existing_cowrie_checkout() {
 }
 
 checkout_fresh_cowrie() {
+  local patch_checkout="${1:-}"
   local cowrie_parent
   local cowrie_parent_physical
   local cowrie_parent_identity
@@ -220,6 +244,10 @@ checkout_fresh_cowrie() {
     || [[ "$cowrie_parent_current_identity" != "$cowrie_parent_identity" ]]; then
     err "Cowrie target parent changed during installation; refusing to publish or delete staging checkout $cowrie_staging"
   fi
+  # A failed or incomplete patch must never be published as an existing installation.
+  if [[ -n "$patch_checkout" ]]; then
+    "$patch_checkout" "$cowrie_staging"
+  fi
   if ! mv -T --no-clobber -- "$cowrie_staging" "$cowrie_final_path"; then
     if [[ -e "$cowrie_final_path" || -L "$cowrie_final_path" ]]; then
       err "cowrie target appeared during installation: $COWRIE_HOME; refusing to overwrite it; verified staging checkout left at $cowrie_staging"
@@ -263,12 +291,11 @@ prepare_service_account() {
   installer_safety prepare
 }
 
-apply_cowrie_capture_patch() {
-  # This installer can be piped from GitHub without a local ShardLure checkout.
-  # Fetch the same scoped patch the wrapper applies, from the selected release.
-  local patch_url="https://raw.githubusercontent.com/$REPO/$TAG/install/persona/patches/sftp-capture-permissions.py"
-  curl -fsSL "$patch_url" -o "$DL_COWRIE_PATCH" || err "could not download Cowrie capture patch for $TAG"
-  python3 "$DL_COWRIE_PATCH" "$COWRIE_HOME" || err "Cowrie capture patch failed; refusing unreadable captures"
+apply_cowrie_release_patches() {
+  # Apply the exact same patch manifest as the source installer, but only
+  # to this installation's fresh checkout, never to a service-owned tree.
+  python3 -I "$COWRIE_BUNDLE_DIR/install/persona/apply-patches.py" "$1" \
+    || err "verified Cowrie patch set failed; refusing to start an incompletely patched sensor"
 }
 
 validate_existing_accounts() {
@@ -335,7 +362,7 @@ preflight_installation() {
   validate_existing_accounts
 }
 
-# The pinned Cowrie (v3.1.8) declares requires-python >=3.11 (v3.1 dropped
+# The pinned Cowrie (v3.1.12) declares requires-python >=3.11 (v3.1 dropped
 # 3.10, which Ubuntu 22.04 ships), and its venv is built from python3. Refuse
 # here, before any package, account or checkout is touched, rather than fail
 # in pip halfway through. --no-cowrie needs no such interpreter.
@@ -343,16 +370,16 @@ require_cowrie_python() {
   [[ "$COWRIE" == 1 ]] || return 0
   local version status=0
   version="$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3]); sys.exit(sys.version_info < (3, 11))')" || status=$?
-  [[ "$status" == 0 ]] || err "the pinned Cowrie (v3.1.8) needs Python 3.11 or newer, but python3 is ${version:-unknown}; Ubuntu 22.04 ships 3.10. Use Ubuntu 24.04 or newer, make python3 a 3.11+ interpreter with its venv module, or pass --no-cowrie. Nothing was changed."
+  [[ "$status" == 0 ]] || err "the pinned Cowrie (v3.1.12) needs Python 3.11 or newer, but python3 is ${version:-unknown}; Ubuntu 22.04 ships 3.10. Use Ubuntu 24.04 or newer, make python3 a 3.11+ interpreter with its venv module, or pass --no-cowrie. Nothing was changed."
 }
 
 # Per-start persona regeneration: the same two ExecStartPre= lines as
 # shardlure.py persona_regen_prestart (a test pins the text). They run as the
-# unit's User=cowrie (no +/! prefix), from the root-owned copy apply-stealth.sh
-# installs outside the Cowrie tree (PERSONA_REGEN_LIB, default
+# unit's User=cowrie (no +/! prefix), from the root-owned copy installed
+# outside the Cowrie tree (PERSONA_REGEN_LIB, default
 # /usr/local/lib/shardlure/persona, SHARDLURE_PERSONA_LIB overrides it in both
-# installers); this installer deploys no persona, so until apply-stealth.sh
-# has run the copy is absent and each line exits 0 without doing anything.
+# installers); this installer deploys no persona, so if these helpers
+# are absent each line exits 0 without doing anything.
 # The `-` prefix keeps a failed regeneration from keeping Cowrie down; see
 # PERSONA_REGEN_LIB in shardlure.py for the reasoning.
 render_persona_regen_prestart() {
@@ -546,6 +573,33 @@ WantedBy=timers.target
 TIMER
 }
 
+install_cowrie_package() {
+  # The approved pin is a Python package. Installing its dependencies alone
+  # can create twistd without installing Cowrie or generating the version
+  # module imported by the service's PYTHONPATH=<checkout>/src overlay.
+  [[ -f "$COWRIE_HOME/pyproject.toml" ]] || err "Cowrie package metadata is missing"
+  "$COWRIE_HOME/venv/bin/python" -m pip install -q -e "$COWRIE_HOME" \
+    || err "could not install the pinned Cowrie package; no services were started"
+  [[ -s "$COWRIE_HOME/src/cowrie/_version.py" ]] \
+    || err "Cowrie build did not generate src/cowrie/_version.py; no services were started"
+}
+
+require_cowrie_runtime_files() {
+  # A checkout preserved after a failed build can have twistd but no Cowrie
+  # module or sensor config. Do not run any of its Python code as root to check.
+  [[ -x "$COWRIE_HOME/venv/bin/python" && -x "$COWRIE_HOME/venv/bin/twistd" &&
+     -f "$COWRIE_HOME/src/cowrie/_version.py" && -s "$COWRIE_HOME/src/cowrie/_version.py" &&
+     -f "$COWRIE_HOME/etc/cowrie.cfg" ]] \
+    || err "Cowrie checkout or venv is incomplete; refusing to publish its service. Inspect the checkout before retrying."
+}
+
+require_active_units() {
+  local unit
+  for unit in "$@"; do
+    systemctl is-active --quiet "$unit" || err "$unit failed to activate; recovery metadata retained"
+  done
+}
+
 # Tests source the pure checkout functions above. Return before argument
 # parsing, root checks, downloads, package installation, or filesystem writes.
 if [[ "${SHARDLURE_INSTALL_SOURCE_ONLY:-0}" == "1" ]]; then
@@ -584,7 +638,7 @@ log "detected architecture: $ARCH → $BIN_NAME"
 # -- tag resolution --------------------------------------------------------
 if [[ -z "$TAG" ]]; then
   log "resolving latest release tag…"
-  TAG=$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
+  TAG=$(release_curl "https://api.github.com/repos/$REPO/releases/latest" 2>/dev/null \
     | grep -Po '"tag_name": *"\K[^"]+' || true)
   if [[ -z "$TAG" ]]; then
     err "could not resolve latest tag from GitHub API (network issue or no releases). Pass --tag explicitly."
@@ -601,8 +655,10 @@ DEST="/usr/local/bin/shardlure"
 DL_BIN="$(mktemp /tmp/shardlure-dl.XXXXXX)"
 DL_SUMS="$(mktemp /tmp/shardlure-sums.XXXXXX)"
 DL_ERR="$(mktemp /tmp/shardlure-curlerr.XXXXXX)"
-DL_COWRIE_PIN="$(mktemp /tmp/shardlure-cowrie-pin.XXXXXX)"
-DL_COWRIE_PATCH="$(mktemp /tmp/shardlure-cowrie-patch.XXXXXX)"
+COWRIE_BUNDLE_DIR=""
+if [[ "$COWRIE" == 1 ]]; then
+  COWRIE_BUNDLE_DIR="$(mktemp -d /tmp/shardlure-cowrie-bundle.XXXXXX)"
+fi
 DL_SAFETY="$(mktemp /tmp/shardlure-safety.XXXXXX)"
 DL_CONFIG="$(mktemp /tmp/shardlure-config.XXXXXX)"
 UNIT_STAGE="$(mktemp -d /tmp/shardlure-units.XXXXXX)"
@@ -616,42 +672,42 @@ cleanup_install() {
   if [[ "$INSTALL_MAINTENANCE" == 1 ]]; then
     installer_safety unseal --owner-pid "$$" || result=1
   fi
-  rm -f -- "$DL_BIN" "$DL_SUMS" "$DL_ERR" "$DL_COWRIE_PIN" "$DL_COWRIE_PATCH" "$DL_SAFETY" "$DL_CONFIG" "$DL_LIVE_UNIT" "$DL_COWRIE_UNIT" "$DL_SHARE_TARGET" "$DL_SHARE_TIMER" "$UNIT_STAGE"/shardlure-share-*.service
+  rm -f -- "$DL_BIN" "$DL_SUMS" "$DL_ERR" "$DL_SAFETY" "$DL_CONFIG" "$DL_LIVE_UNIT" "$DL_COWRIE_UNIT" "$DL_SHARE_TARGET" "$DL_SHARE_TIMER" "$UNIT_STAGE"/shardlure-share-*.service
   rmdir -- "$UNIT_STAGE" || result=1
+  if [[ -n "$COWRIE_BUNDLE_DIR" ]]; then rm -rf -- "$COWRIE_BUNDLE_DIR" || result=1; fi
   return "$result"
 }
 trap cleanup_install EXIT
 log "downloading $URL …"
 # `if !` form: under set -e a bare failing curl would abort before our
 # friendly error message could print.
-if ! curl -fsSL "$URL" -o "$DL_BIN" 2>"$DL_ERR" || [[ ! -s "$DL_BIN" ]]; then
+if ! release_curl "$URL" -o "$DL_BIN" 2>"$DL_ERR" || [[ ! -s "$DL_BIN" ]]; then
   err "download failed (URL: $URL). $(cat "$DL_ERR" 2>/dev/null || true)"
 fi
 
-# Verify both executable inputs before any installation mutation.
+# Verify executable inputs before any installation mutation.
 CHKSUM_URL="https://github.com/$REPO/releases/download/$TAG/SHA256SUMS"
-curl -fsSL "$CHKSUM_URL" -o "$DL_SUMS" 2>/dev/null || true
-if [[ -s "$DL_SUMS" ]]; then
-  # Anchor the match: line must END with two spaces + exact BIN_NAME so a
-  # release that ships e.g. shardlure-linux-arm64 alongside
-  # shardlure-linux-arm64-musl can't accidentally match the wrong row.
-  expected=$(grep -F "  $BIN_NAME" "$DL_SUMS" | awk -v b="$BIN_NAME" '$2==b {print $1}' | head -1)
-  actual=$(sha256sum "$DL_BIN" | awk '{print $1}')
-  if [[ -z "$expected" ]]; then
-    err "no checksum entry for $BIN_NAME in SHA256SUMS"
-  elif [[ "$expected" != "$actual" ]]; then
-    err "checksum mismatch for $BIN_NAME. Expected: $expected, got: $actual. Do not proceed — the binary may be tampered."
-  else
-    log "checksum verified: $BIN_NAME ($actual)"
-  fi
+release_curl "$CHKSUM_URL" -o "$DL_SUMS" \
+  || err "SHA256SUMS is required; no installation changes made"
+# Exact asset name, with one valid SHA256 entry; duplicate rows are rejected.
+expected=$(awk -v b="$BIN_NAME" '$2==b {print $1}' "$DL_SUMS")
+actual=$(sha256sum "$DL_BIN" | awk '{print $1}')
+if [[ ! "$expected" =~ ^[0-9a-f]{64}$ ]]; then
+  err "expected one checksum entry for $BIN_NAME in SHA256SUMS"
+elif [[ "$expected" != "$actual" ]]; then
+  err "checksum mismatch for $BIN_NAME. Expected: $expected, got: $actual. Do not proceed — the binary may be tampered."
 else
-  err "SHA256SUMS is required; no installation changes made"
+  log "checksum verified: $BIN_NAME ($actual)"
 fi
 
-curl -fsSL "https://github.com/$REPO/releases/download/$TAG/installer_safety.py" -o "$DL_SAFETY" || err "release lacks the safety helper; use the installer matching that release"
+release_curl "https://github.com/$REPO/releases/download/$TAG/installer_safety.py" -o "$DL_SAFETY" || err "release lacks the safety helper; use the installer matching that release"
 expected=$(awk '$2=="installer_safety.py" {print $1}' "$DL_SUMS")
 actual=$(sha256sum "$DL_SAFETY" | awk '{print $1}')
 [[ "$expected" =~ ^[0-9a-f]{64}$ && "$expected" == "$actual" ]] || err "installer safety helper checksum mismatch"
+if [[ "$COWRIE" == 1 ]]; then
+  stage_release_cowrie_bundle
+  read_release_cowrie_pin >/dev/null
+fi
 INSTALL_SAFETY_HELPER="$DL_SAFETY"
 installer_safety preflight
 
@@ -701,8 +757,8 @@ capture:
   max_bytes: 52428800
   timeout_sec: 45
 geoip:
-  enabled: true
-  insecure_http: true
+  enabled: false
+  insecure_http: false
 YAML
 installer_safety config --source "$DL_CONFIG"
 log "configuration preserved or created at $DATA_DIR/shardlure.yaml"
@@ -734,8 +790,9 @@ if [[ "$COWRIE" -eq 1 ]]; then
 
   if [[ -d "$COWRIE_HOME/.git" ]]; then
     validate_existing_cowrie_checkout
+    log "existing Cowrie source/config preserved; release patches were not applied or verified on this service-owned checkout"
   else
-    checkout_fresh_cowrie
+    checkout_fresh_cowrie apply_cowrie_release_patches
     FRESH_COWRIE=1
 
     if ! id cowrie &>/dev/null; then
@@ -745,29 +802,11 @@ if [[ "$COWRIE" -eq 1 ]]; then
     python3 -m venv "$COWRIE_HOME/venv"
     "$COWRIE_HOME/venv/bin/python" -m pip install -q --upgrade pip setuptools wheel
 
-    # Cowrie's install model changed: the modern (post-2024) layout uses
-    # 'pip install -e .' (creates a console_script at venv/bin/cowrie),
-    # while older tags ship a bin/cowrie launcher driven by
-    # 'pip install -r requirements.txt'. Prefer the modern path, fall back
-    # to the legacy one.
-    if [[ -f "$COWRIE_HOME/pyproject.toml" ]]; then
-      "$COWRIE_HOME/venv/bin/python" -m pip install -q -e "$COWRIE_HOME" \
-        || "$COWRIE_HOME/venv/bin/python" -m pip install -q -r "$COWRIE_HOME/requirements.txt"
-    else
-      "$COWRIE_HOME/venv/bin/python" -m pip install -q -r "$COWRIE_HOME/requirements.txt"
-    fi
+    install_cowrie_package
 
     # Authbind — allow cowrie user to bind to low ports
     installer_safety authbind --port "$HONEYPOT_PORT"
     log "cowrie installed at $COWRIE_HOME"
-  fi
-
-  # New SFTP captures must remain readable after the one-time account migration.
-  # Run on both fresh and matching existing checkouts; the patch is idempotent.
-  if [[ "$FRESH_COWRIE" == 1 ]]; then
-    apply_cowrie_capture_patch
-  else
-    log "existing Cowrie source/config preserved; use the dedicated patch workflow for source changes"
   fi
 
   # -- cowrie.cfg override --------------------------------------------------
@@ -789,6 +828,9 @@ $CFG_MARKER
 
 [honeypot]
 download_limit_size = 52428800
+download_idle_timeout = 60
+session_cpu_limit = 10
+interactive_timeout = 300
 # == install/persona/cowrie-stealth.cfg: a session's TTY log stops at 10 MiB
 # (Cowrie then disconnects it), and below 2 GiB free none is written.
 ttylog_limit_size = 10485760
@@ -809,6 +851,10 @@ logfile = $COWRIE_CFG_HOME/var/log/cowrie/cowrie.json
 # Cowrie's own uploader would share captures past ShardLure's bazaar.Vet.
 [output_malwarebazaar]
 enabled = false
+
+# OTX sharing is manual, through ShardLure's dashboard.
+[output_otx]
+enabled = false
 CFG
     log "cowrie.cfg written (ssh port $HONEYPOT_PORT, jsonlog enabled)"
   else
@@ -816,6 +862,8 @@ CFG
     log "  ensure it contains: [ssh] listen_endpoints = tcp:$HONEYPOT_PORT:interface=0.0.0.0"
     log "  and [output_jsonlog] logfile = $COWRIE_HOME/var/log/cowrie/cowrie.json"
     log "  and [honeypot] download_limit_size = 52428800 (bounds attacker downloads)"
+    log "  and [honeypot] download_idle_timeout = 60, session_cpu_limit = 10, interactive_timeout = 300"
+    log "  and enabled = false in both [output_malwarebazaar] and [output_otx] (no automatic sharing)"
     log "  and [honeypot] ttylog_limit_size = 10485760, ttylog_min_free = 2147483648 (bounds TTY logs)"
   fi
   if [[ "$FRESH_COWRIE" == 1 ]]; then
@@ -825,8 +873,7 @@ fi
 
 # -- write cowrie.service now that Cowrie and its venv exist ---------------
 if [[ "$COWRIE" -eq 1 ]]; then
-  [[ -x "$COWRIE_HOME/venv/bin/twistd" ]] \
-    || err "could not find $COWRIE_HOME/venv/bin/twistd; the Cowrie checkout or its venv is incomplete."
+  require_cowrie_runtime_files
   COWRIE_EXEC="$(render_cowrie_exec)" || err "could not render the cowrie.service command"
   render_cowrie_service > "$DL_COWRIE_UNIT"
   log "cowrie systemd unit written"
@@ -889,7 +936,7 @@ fi
 
 sleep 2
 echo
-systemctl is-active "${UNITS[@]}" || err "service activation failed; recovery metadata retained"
+require_active_units "${UNITS[@]}"
 echo
 log "dashboard: http://${TSIP:-127.0.0.1}:$DASH_PORT (use an SSH tunnel for loopback)"
 if [[ -n "$DASH_TOKEN" ]]; then

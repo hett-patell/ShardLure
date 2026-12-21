@@ -10,7 +10,6 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
-	"net/url"
 	"os"
 	"runtime"
 	"sort"
@@ -58,12 +57,14 @@ func logOperationError(operation string, err error, cause ...string) {
 }
 
 type Server struct {
-	originPolicy OriginPolicy
-	originError  error
-	onListening  func(net.Addr)
+	canaryEnabled bool
+	originPolicy  OriginPolicy
+	originError   error
+	onListening   func(net.Addr)
 	// testRoutes lets a test register an extra handler on the live mux that
 	// RunContext serves; nil in production.
-	testRoutes func(*http.ServeMux)
+	testRoutes           func(*http.ServeMux)
+	testFileObservations func(context.Context, []*models.Event) (map[int64]store.FileObservation, error)
 	// publicOriginHost is dashboard.public_origin's hostname (lowercase), one
 	// of the names open mode answers to (see requireKnownHost).
 	publicOriginHost string
@@ -82,6 +83,12 @@ type Server struct {
 	// without a restart. The *Default fields hold the startup-resolved
 	// fallbacks (config/Options/env) used when the keystore has no value.
 	keys *settings.Keystore
+
+	// Coordinate credential snapshots with changes to both the saved token and
+	// its session signing key. An in-flight sign-in keeps its original snapshot.
+	browserSessionMu   sync.RWMutex
+	browserSessionOnce sync.Once
+	browserSessionKey  [32]byte
 	// vt resolves captured payload hashes on VirusTotal. Built lazily (see
 	// vtResolver) because it reads the API key through the keystore at request
 	// time. vtEndpoint is a test seam.
@@ -108,8 +115,7 @@ type Server struct {
 	abuseRewindowDefault   time.Duration
 	abuseCommentDefault    string
 	abuseAdmin             *netmatch.Set
-	// cowrieUnit names the sibling systemd unit running the honeypot. Used only
-	// to read its uptime for the dashboard; never to control it.
+	// cowrieUnit names the sibling unit. Read uptime and configured ports only.
 	cowrieUnit string
 	// tailscaleMode mirrors Options.TailscaleMode so RunContext can relax
 	// the wildcard-bind security check when Tailscale is the access control.
@@ -126,6 +132,8 @@ type Server struct {
 	bazaarMu     sync.Mutex
 	lastBazaarAt time.Time
 	bazaarGate   chan struct{}
+	// Only one on-demand seven-day read snapshot at a time, across all dates.
+	weeklyYieldMu sync.Mutex
 
 	// abuseReportMu + lastAbuseReportAt throttle AbuseIPDB /report POSTs
 	// process-wide, the same defense as bazaar: the per-actor button is
@@ -184,6 +192,7 @@ type Server struct {
 	// the short dashboard TTL. Whole-table distributions and lifetime values
 	// have separate, longer-lived caches below. All three, extraCache and
 	// ratesCache serve stale-while-revalidate; see swrCache.
+	activitySummary   activitySummaryCache
 	liveStats         swrCache[*liveSummaryStats]
 	distributionStats swrCache[*distributionSummaryStats]
 	lifetimeStats     swrCache[*lifetimeSummaryStats]
@@ -237,6 +246,9 @@ type Server struct {
 	sensorBaselineEnd   time.Time
 	sensorBaselineTried time.Time
 	sensorBaselineBusy  bool
+
+	// Shared across both pages, independent of their five-second refreshes.
+	sessionPorts [len(sessionPortHours)]sessionPortCache
 
 	// Windowed per-actor attack rates; see report_candidate.go.
 	ratesCache swrCache[*recentCounts]
@@ -383,7 +395,7 @@ const lifetimeStatsTTL = 5 * time.Minute
 
 // lifetimeStamp is the cache timestamp for a value on a lifetimeStatsTTL memo.
 // A degenerate result — an empty country list, zero countries, a failed
-// session count — is stamped so it expires after statsTTL instead. On a fresh
+// geo lookup — is stamped so it expires after statsTTL instead. On a fresh
 // database or a cold start the geo table is filled ASYNCHRONOUSLY by the very
 // handler that reads these values, so caching the empty first read for five
 // minutes froze the intel page's Attack Geography at "resolving…" and the
@@ -530,13 +542,17 @@ func (s *Server) computeLifetimeSummaryStats(ctx context.Context) (*lifetimeSumm
 	if err != nil {
 		return nil, time.Time{}, err
 	}
-	// Best-effort like countries: 0 on error keeps the panel alive.
-	sessionCount, sessionsErr := s.st.CountSessionsContext(ctx)
+	// The all-time session count is a core summary metric. On failure leave
+	// the last good lifetime tier intact; zero is a valid measured count.
+	sessionCount, err := s.st.CountSessionsContext(ctx)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
 	geoSettled := countriesErr == nil && (countries > 0 || !s.geo.isEnabled())
 	return &lifetimeSummaryStats{
 		UniqueIPs: ips, Countries: countries, TopIPs: topIPs, TopUsers: topUsers,
 		TopCommands: topCommands, Sessions: sessionCount,
-	}, lifetimeStamp(geoSettled && sessionsErr == nil), nil
+	}, lifetimeStamp(geoSettled), nil
 }
 
 // summaryStatsCached combines independently cached values according to how
@@ -738,6 +754,8 @@ func (s *Server) topCountriesCached() []topCountryRow {
 }
 
 type Options struct {
+	// CanaryEnabled exposes the opt-in, operator-only sensor receipt view.
+	CanaryEnabled  bool
 	PublicOrigin   string
 	TrustedProxies []string
 	// OnListening announces successful binding before long application seeding.
@@ -756,9 +774,8 @@ type Options struct {
 	// GeoMMDB is the path to a MaxMind GeoLite2/GeoIP2 City database. When
 	// set, geolocation is resolved locally with no outbound HTTP.
 	GeoMMDB string
-	// CowrieUnit is the systemd unit running Cowrie, read ONLY to report the
-	// honeypot's uptime on the dashboard. Empty falls back to "cowrie"; a host
-	// without systemd simply reports uptime as unknown.
+	// CowrieUnit names the read-only source of uptime and configured SSH
+	// ports. Empty falls back to "cowrie". Both are optional without systemd.
 	CowrieUnit     string
 	BazaarAPIKey   string
 	BazaarEndpoint string
@@ -863,6 +880,7 @@ func New(st *store.Store, keys *settings.Keystore, addr string, opts ...Options)
 		abuseRewindow = 24 * time.Hour
 	}
 	server := &Server{
+		canaryEnabled:         firstOpt.CanaryEnabled,
 		onListening:           firstOpt.OnListening,
 		onCampaignEdit:        firstOpt.OnCampaignEdit,
 		evidenceDir:           firstOpt.EvidenceDir,
@@ -1049,8 +1067,9 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/intel", s.guardRead(s.handleIntel))
 	mux.HandleFunc("/api/intel/mitre", s.guardRead(s.handleIntelMitre))
 	mux.HandleFunc("/api/intel/sessions", s.guardRead(s.handleIntelSessions))
+	mux.HandleFunc("/api/intel/session-ports", s.guardRead(s.handleSessionPorts))
 	mux.HandleFunc("/api/intel/session", s.guardRead(s.handleIntelSession))
-	mux.HandleFunc("/api/intel/enrich", s.guardRead(s.requireQuotaHeader(s.handleIntelEnrich)))
+	mux.HandleFunc("/api/intel/enrich", s.guard(s.guardRead(s.handleIntelEnrich)))
 	mux.HandleFunc("/api/intel/ttp", s.guardRead(s.handleIntelTTP))
 	mux.HandleFunc("/api/intel/payloads", s.guardRead(s.handleIntelPayloads))
 	mux.HandleFunc("/api/intel/payload", s.guardRead(s.handleIntelPayload))
@@ -1063,10 +1082,11 @@ func (s *Server) routes() *http.ServeMux {
 	// VirusTotal payload-hash lookups. /vt is ON DEMAND (one hash, spends
 	// quota); /vt/cached is a cache-only bulk decorator safe to call from a
 	// list render. See api_vt.go for why the split exists.
-	mux.HandleFunc("/api/intel/payload/vt", s.guard(s.requireQuotaHeader(s.handleIntelPayloadVT)))
+	mux.HandleFunc("/api/intel/payload/vt", s.guard(s.guardRead(s.handleIntelPayloadVT)))
 	mux.HandleFunc("/api/intel/payloads/vt/cached", s.guardRead(s.handleIntelPayloadsVTCached))
 	mux.HandleFunc("/api/intel/urlhaus", s.guardRead(s.handleIntelURLhaus))
 	mux.HandleFunc("/api/intel/funnel", s.guardRead(s.handleIntelFunnel))
+	mux.HandleFunc("/api/intel/research/seven-day-yield", s.guard(s.guardRead(s.handleWeeklyYield)))
 	mux.HandleFunc("/api/intel/research/coverage", s.guardRead(s.handleResearchCoverage))
 	mux.HandleFunc("/api/intel/research/outcomes", s.guardRead(s.handleResearchOutcomes))
 	mux.HandleFunc("/api/intel/research/archive", s.guardRead(s.handleResearchArchive))
@@ -1171,6 +1191,10 @@ func (s *Server) routes() *http.ServeMux {
 	mux.HandleFunc("/api/", s.guardRead(s.handleAPINotFound))
 	mux.HandleFunc("/", s.handleIndex) // page route (also the 404 catch-all)
 	mux.HandleFunc("/api/dashboard", s.guardRead(s.handleDashboard))
+	if s.canaryEnabled {
+		mux.HandleFunc("/api/canaries", s.guard(s.guardRead(s.handleCanaries)))
+	}
+	mux.HandleFunc("/api/archive-signals", s.guard(s.guardRead(s.handleArchiveSignals)))
 	mux.HandleFunc("/api/capture", s.guardRead(s.handleCapture))
 
 	// Diagnostic endpoints: net/http/pprof + a small RSS/cache
@@ -1214,23 +1238,12 @@ func (s *Server) RunContext(ctx context.Context) error {
 	// debug endpoints require loopback in open mode. Keep wildcard and
 	// explicit public binds fail-closed.
 	if s.dashboardToken() == "" {
-		if host := listenHostIP(s.addr); host != nil && isPublicIP(host) {
-			return fmt.Errorf("refusing to start: dashboard would bind a PUBLIC address (%s) with no "+
-				"SHARDLURE_DASH_TOKEN set. "+
-				"Set a token, or bind to loopback/Tailscale", s.addr)
+		if s.requiresDashboardToken() {
+			return fmt.Errorf("refusing to start: dashboard bind %s requires SHARDLURE_DASH_TOKEN; use an explicit private or loopback address for tokenless viewing", s.addr)
 		}
-		// Also fail for wildcard / unresolved addresses without a token.
-		if listenHostIP(s.addr) == nil {
-			return fmt.Errorf("refusing to start: dashboard would bind a WILDCARD address (%s) with no "+
-				"SHARDLURE_DASH_TOKEN set. "+
-				"Set a token, or bind to an explicit loopback address", s.addr)
-		}
-		// Other operational data is still visible to anyone on the allowed bind.
 		fmt.Fprintln(os.Stderr,
-			"shardlure: WARNING dashboard is UNAUTHENTICATED (SHARDLURE_DASH_TOKEN unset) — "+
-				"wordlists are locked; other dashboard data is visible to anyone who can reach this port "+
-				"(/debug/* stays loopback-only). "+
-				"Keep it on Tailscale/loopback or set SHARDLURE_DASH_TOKEN.")
+			"shardlure: WARNING dashboard viewing is UNAUTHENTICATED (SHARDLURE_DASH_TOKEN unset). "+
+				"Keep the listener on a restricted network. Operator actions and credential exports require a token.")
 	}
 
 	hosts, stopHosts := s.startHostPolicy(ctx)
@@ -1319,7 +1332,14 @@ func (s *Server) handleIndex(w http.ResponseWriter, r *http.Request) {
 	if !s.applicationAvailable(w, r) {
 		return
 	}
-	s.writeDashboardHTML(w, indexHTML)
+	html := indexHTML
+	if cred := s.dashboardCredential(); cred.token != "" && (matchDashboardToken(dashboardHeaderToken(r), cred.token) || cred.hasSession(r)) {
+		html = strings.Replace(html, "<!-- archive-signals -->", archiveSignalsPanel, 1)
+		if s.canaryEnabled {
+			html = strings.Replace(html, "<!-- operator-receipts -->", canaryPanelHTML, 1)
+		}
+	}
+	s.writeDashboardHTML(w, r, html)
 }
 
 // handleAPINotFound answers unmatched /api/* paths. Registered as the "/api/"
@@ -1336,31 +1356,24 @@ func (s *Server) handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]string{"error": "no such endpoint"})
 }
 
-// tokenMatches is the constant-time token comparison shared by the API
-// (header-only) and page (header or ?token=) auth gates.
-func (s *Server) tokenMatches(token string) bool {
-	return matchDashboardToken(token, s.dashboardToken())
-}
-
 func matchDashboardToken(token, expected string) bool {
 	return subtle.ConstantTimeCompare([]byte(strings.TrimSpace(token)), []byte(expected)) == 1
 }
 
 // listenHostIP returns the parsed IP a listen address binds to, or nil when the
-// host is empty (":8080"), a wildcard ("0.0.0.0"/"::"), or a hostname — i.e.
-// the "behind a firewall / Tailscale" cases we only warn about, not the
-// explicit public-IP bind we refuse.
+// host is empty (":8080"), a wildcard ("0.0.0.0"/"::"), or a hostname.
+// All of those require a dashboard token.
 func listenHostIP(addr string) net.IP {
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
 		host = addr // addr may be a bare host with no port
 	}
 	if host == "" {
-		return nil // ":8080" — wildcard, can't tell if public; warn only
+		return nil // ":8080" — wildcard
 	}
 	ip := net.ParseIP(host)
 	if ip == nil || ip.IsUnspecified() {
-		return nil // hostname or 0.0.0.0/:: — warn only
+		return nil // hostname or 0.0.0.0/::
 	}
 	return ip
 }
@@ -1379,41 +1392,40 @@ func isPublicIP(ip net.IP) bool {
 	return true
 }
 
-// requireDashboardAuth accepts explicit credentials or the page bootstrap's
-// HttpOnly cookie. Cookie-authenticated writes must prove same-origin; explicit
-// headers remain usable by CLI clients. API query tokens are never accepted.
-// refuseTokenlessProxy reports (and answers) a token-less request whose
-// direct peer is a configured trusted reverse proxy. Open mode means "the
-// caller is on this host", but a proxy connects from this host on behalf of
-// remote clients, so it never inherits that trust: behind a proxy, set
-// SHARDLURE_DASH_TOKEN.
-func (s *Server) refuseTokenlessProxy(w http.ResponseWriter, r *http.Request) bool {
-	if s.originPolicy.IsTrustedPeer(r.RemoteAddr) {
-		http.Error(w, "a dashboard token is required behind a reverse proxy", http.StatusForbidden)
+// requiresDashboardToken is the shared startup and runtime bind policy.
+func (s *Server) requiresDashboardToken() bool {
+	host := listenHostIP(s.addr)
+	return host == nil || isPublicIP(host)
+}
+
+// refuseUnauthenticatedDashboard checks the live bind policy before allowing
+// any tokenless page or API. Configured reverse proxies never inherit local trust.
+func (s *Server) refuseUnauthenticatedDashboard(w http.ResponseWriter, r *http.Request) bool {
+	if s.requiresDashboardToken() || s.originPolicy.IsTrustedPeer(r.RemoteAddr) {
+		http.Error(w, "a dashboard token is required for this listener or proxy", http.StatusForbidden)
 		return true
 	}
 	return false
 }
 
+// requireDashboardAuth accepts explicit credentials or an HttpOnly cookie.
+// Cookie-authenticated writes must prove same-origin. API query credentials
+// are never accepted.
 func (s *Server) requireDashboardAuth(w http.ResponseWriter, r *http.Request) bool {
-	expected := s.dashboardToken()
-	if expected == "" {
-		return !s.refuseTokenlessProxy(w, r)
+	expected := s.dashboardCredential()
+	if expected.token == "" {
+		return !s.refuseUnauthenticatedDashboard(w, r)
 	}
 	return s.requireDashboardToken(w, r, expected)
 }
 
 // requireDashboardToken checks a nonempty token snapshot so a concurrent
 // rotation or removal cannot turn a mandatory token check into open mode.
-func (s *Server) requireDashboardToken(w http.ResponseWriter, r *http.Request, expected string) bool {
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if strings.TrimSpace(token) == "" {
-		token = r.Header.Get("X-ShardLure-Token")
-	}
-	if matchDashboardToken(token, expected) {
+func (s *Server) requireDashboardToken(w http.ResponseWriter, r *http.Request, expected dashboardCredential) bool {
+	if matchDashboardToken(dashboardHeaderToken(r), expected.token) {
 		return true
 	}
-	if ck, err := r.Cookie("shardlure_session"); err == nil && matchDashboardToken(ck.Value, expected) {
+	if expected.hasSession(r) {
 		if r.Header.Get("Sec-Fetch-Site") == "cross-site" ||
 			(r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions && !s.sameOriginRequest(r)) {
 			http.Error(w, "same-origin request required", http.StatusForbidden)
@@ -1443,78 +1455,9 @@ func securityHeaders(next http.Handler) http.Handler {
 		// that was designed and tested. unsafe-inline is required for the
 		// inline <script>/<style> blocks in index.html / intel.html and
 		// Cobe's dynamic style injection.
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
-}
-
-// requirePageAuth gates the two HTML page routes (/ and /intel). Unlike the API
-// gate it ALSO accepts a ?token= query param and a shardlure_session cookie.
-//
-// Cookie bootstrap: a valid ?token= on a page GET sets an HttpOnly,
-// SameSite=Strict session cookie and 302-redirects to the same path without
-// the token, so the bearer never persists in browser history, referrer
-// headers, or server access logs. Subsequent page loads authenticate via
-// the cookie alone.
-//
-// API routes also accept this cookie, with a same-origin gate on writes.
-func (s *Server) requirePageAuth(w http.ResponseWriter, r *http.Request) bool {
-	if s.dashboardToken() == "" {
-		return !s.refuseTokenlessProxy(w, r)
-	}
-
-	// 1. Check Bearer / X-ShardLure-Token header (preferred).
-	token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	if strings.TrimSpace(token) == "" {
-		token = r.Header.Get("X-ShardLure-Token")
-	}
-	if s.tokenMatches(token) {
-		return true
-	}
-
-	// 2. Check the HttpOnly session cookie.
-	if ck, err := r.Cookie("shardlure_session"); err == nil && s.tokenMatches(ck.Value) {
-		return true
-	}
-
-	// 3. Check ?token= query param (bootstrap only). On success, set cookie
-	//    and redirect to the same URL without the token so it leaves history.
-	if qt := r.URL.Query().Get("token"); s.tokenMatches(qt) {
-		_, secure, err := s.originPolicy.Expected(r)
-		if err != nil {
-			http.Error(w, "invalid request origin", http.StatusForbidden)
-			return false
-		}
-		http.SetCookie(w, &http.Cookie{
-			Name:     "shardlure_session",
-			Value:    qt,
-			Path:     "/",
-			HttpOnly: true,
-			SameSite: http.SameSiteStrictMode,
-			Secure:   secure,
-			MaxAge:   0, // session cookie - expires when the browser closes
-		})
-		// Strip token from the URL and redirect. Only the path and query are
-		// kept: an absolute-form request target ("GET http://evil.example/")
-		// leaves its scheme and host in r.URL, and redirecting to that sent
-		// the browser off-site.
-		q := r.URL.Query()
-		q.Del("token")
-		clean := url.URL{Path: r.URL.Path, RawPath: r.URL.RawPath, RawQuery: q.Encode()}
-		target := clean.String()
-		// Browsers read both "//host" and "/\host" as protocol-relative. The
-		// URL encoder already escapes a backslash to %5C; this check must not
-		// depend on that.
-		if !strings.HasPrefix(target, "/") || strings.HasPrefix(target, "//") || strings.HasPrefix(target, "/\\") {
-			target = "/"
-		}
-		http.Redirect(w, r, target, http.StatusFound)
-		return false // redirect; don't serve the page
-	}
-
-	w.Header().Set("WWW-Authenticate", `Bearer realm="shardlure-dashboard"`)
-	http.Error(w, "unauthorized", http.StatusUnauthorized)
-	return false
 }
 
 type dashboardResponse struct {
@@ -1669,45 +1612,35 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "server", err, http.StatusInternalServerError)
 		return
 	}
-	// Both the 72h hourly scan and the 24h shell-session GROUP BY were full-window
-	// queries on the 5s poll path; served from a statsTTL cache now (see
-	// dashExtraCachedValues). They no longer fail the request — a transient DB
-	// error serves last-good rather than 500ing the whole dashboard.
+	// An expired tier serves its last good sample. An error here means there
+	// has never been a complete summary, not that the honeypot saw no activity.
+	stats, err := s.summaryStatsCached()
+	if err != nil {
+		httpError(w, "dashboard summary", err, http.StatusServiceUnavailable)
+		return
+	}
 	hourly, shellSessions := s.dashExtraCachedValues()
-	var ec, ac, uniqueIPs, countries, fingerprinted, fingerprintTotal, sessionCount int
-	cowrieUptime := int64(-1) // -1 = unknown; never silently render 0
-	var topIPs, topUsers, topCommands []store.CountRow
-	var intentCounts, kindCounts []labelCountRow
-	sensorActivity := s.sensorActivityCached(true)
-	if stats, err := s.summaryStatsCached(); err == nil {
-		ec, ac, uniqueIPs, countries = stats.Events, stats.Actors, stats.UniqueIPs, stats.Countries
-		topIPs, topUsers, topCommands = stats.TopIPs, stats.TopUsers, stats.TopCommands
-		fingerprinted, fingerprintTotal = stats.Fingerprinted, stats.FingerprintTotal
-		sessionCount = stats.Sessions
-		if stats.CowrieUp {
-			cowrieUptime = int64(stats.CowrieUptime.Seconds())
-		}
-		// Already computed and cached by summaryStatsCached — no extra query.
-		// These drive the intent/kind bar charts. They no longer feed the threat
-		// gauge: it is scored server-side over a window (see threat.go).
-		for _, k := range stats.IntentCounts {
-			intentCounts = append(intentCounts, labelCountRow{Label: k.Label, Hits: k.Hits})
-		}
-		for _, k := range stats.KindCounts {
-			kindCounts = append(kindCounts, labelCountRow{Label: k.Label, Hits: k.Hits})
-		}
+	topIPs, topUsers, topCommands := stats.TopIPs, stats.TopUsers, stats.TopCommands
+	cowrieUptime := int64(-1)
+	if stats.CowrieUp {
+		cowrieUptime = int64(stats.CowrieUptime.Seconds())
 	}
 
 	resp := dashboardResponse{
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
 		Summary: summaryBlock{
-			EventCount: ec,
-			ActorCount: ac,
+			EventCount: stats.Events, ActorCount: stats.Actors, UniqueIPs: stats.UniqueIPs,
+			SessionCount: stats.Sessions, CowrieUptimeSeconds: cowrieUptime,
+			Fingerprinted: stats.Fingerprinted, FingerprintTotal: stats.FingerprintTotal,
 		},
-		IntentCounts:   intentCounts,
-		KindCounts:     kindCounts,
-		SensorActivity: sensorActivity,
+		SensorActivity: s.sensorActivityCached(true),
 		Home:           s.homeLive(),
+	}
+	for _, k := range stats.IntentCounts {
+		resp.IntentCounts = append(resp.IntentCounts, labelCountRow{Label: k.Label, Hits: k.Hits})
+	}
+	for _, k := range stats.KindCounts {
+		resp.KindCounts = append(resp.KindCounts, labelCountRow{Label: k.Label, Hits: k.Hits})
 	}
 
 	countryStats := map[string]*topCountryRow{}
@@ -1809,23 +1742,14 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 			resp.TopCountries = resp.TopCountries[:12]
 		}
 	}
-	resp.Summary.UniqueIPs = uniqueIPs
-	// Identity-over-IP coverage: actors keyed by HASSH vs. all actors. Read
-	// from the shared stats cache (summaryStatsCached already ran
-	// HASSHCoverage) rather than querying directly — this was the last
-	// uncached full scan (SCAN actors) on the 5s dashboard poll path.
-	resp.Summary.Fingerprinted = fingerprinted
-	resp.Summary.FingerprintTotal = fingerprintTotal
-	resp.Summary.SessionCount = sessionCount
-	resp.Summary.CowrieUptimeSeconds = cowrieUptime
 	// Countries: distinct CCs across the WHOLE geo cache, not just the top-25
 	// IPs that feed the topCountries chart — otherwise a 2600-IP dataset
 	// spanning 20+ countries reported ~7. This value comes from the shared
 	// stats cache (summaryStatsCached already ran DistinctGeoCountryCount), so
 	// we don't re-run that whole-geo-cache JSON scan a second time per poll.
 	// Fall back to the top-25-derived count (minus the "??" bucket) if it was 0.
-	if countries > 0 {
-		resp.Summary.Countries = countries
+	if stats.Countries > 0 {
+		resp.Summary.Countries = stats.Countries
 	} else {
 		resp.Summary.Countries = len(countryStats)
 		if _, hasUnknown := countryStats["??"]; hasUnknown {
@@ -1875,20 +1799,11 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(resp)
 }
 
-// guard wraps an HTTP handler with the dashboard auth check. Used
-// for diagnostic endpoints (pprof, runtime stats) so they share the
-// exact same token check as /api/* without each handler having to
-// re-implement the auth boilerplate.
-// guardRead is guard for endpoints that only ever read. It rejects anything but
-// GET/HEAD.
-//
-// Not a CSRF fix - requireDashboardAuth reads the token from headers only, never
-// a cookie or query param, so a cross-site POST cannot authenticate in the first
-// place. It is method hygiene: a read endpoint answering POST 200 invites a
-// caller to believe the verb carries meaning, and every write endpoint here
-// already rejects the wrong verb, so the two halves of the API should agree.
+// guardRead protects the read-only half of the dashboard. These endpoints
+// can serve tokenless viewing on a restricted private listener.
 func (s *Server) guardRead(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		if !s.requireDashboardAuth(w, r) {
 			return
 		}
@@ -1921,16 +1836,24 @@ func (s *Server) registerCampaignRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/api/intel/campaign/otx/reconcile", s.guard(s.handleCampaignOTXReconcile))
 }
 
+// guard is the operator boundary, including quota-spending lookups. An
+// unauthenticated viewer may never provision credentials through the HTTP API.
 func (s *Server) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !s.requireDashboardAuth(w, r) {
+		w.Header().Set("Cache-Control", "no-store")
+		expected := s.dashboardCredential()
+		if expected.token == "" {
+			http.Error(w, "operator actions require a configured dashboard token", http.StatusForbidden)
 			return
 		}
-		// Every guard route mutates state or spends a third-party quota; in
-		// open mode nothing else stops a foreign page driving it (see
-		// refuseCrossSiteBrowser). Checked for every method, not just POST:
-		// the VirusTotal lookup spends quota on GET.
-		if s.dashboardToken() == "" && s.refuseCrossSiteBrowser(w, r) {
+		if !s.requireDashboardToken(w, r, expected) {
+			return
+		}
+		// Cookies alone do not authorize quota-spending GETs: a browser
+		// from another origin cannot add this header without a CORS preflight.
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+			!matchDashboardToken(dashboardHeaderToken(r), expected.token) && r.Header.Get(dashboardLookupHeader) != "1" {
+			http.Error(w, "same-origin lookup request required", http.StatusForbidden)
 			return
 		}
 		if !s.applicationAvailable(w, r) {

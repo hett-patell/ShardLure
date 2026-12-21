@@ -9,33 +9,43 @@ import (
 // ArchiveSample is a Cowrie archive record, not a verdict about the bytes.
 // The reader opens only the canonical content-addressed file under its root.
 type ArchiveSample struct {
-	SHA256   string
-	Size     int64
-	Archived time.Time
-	Upload   bool // an exact retained upload event, not protocol attribution
-	Download bool
+	SHA256    string
+	Size      int64
+	Archived  time.Time
+	Direction PayloadTransferDirection // exact retained event links, not protocol attribution
 }
 
-const researchArchivePredicate = `origin='cowrie_file_download' AND status='fetched'
+// The file-inspection sample is event-origin history, not the first-retained
+// yield metric below. Its linked directions are intentionally event-scoped.
+const researchSampleArchivePredicate = `origin='cowrie_file_download' AND status='fetched'
 AND local_path<>'' AND length(sha256)=64 AND sha256 NOT GLOB '*[^0-9a-f]*'`
 
 // ResearchArchiveSamples returns newest distinct Cowrie archive hashes by
 // archive time. One extra result lets the caller report a bounded sample.
 func (s *Store) ResearchArchiveSamples(ctx context.Context, since, until time.Time, limit int) ([]ArchiveSample, error) {
-	rows, err := s.db.QueryContext(ctx, `WITH eligible AS (
+	// Limit the sample before consulting events.raw. Include every exact
+	// link in the archive window for those hashes, not just the newest row.
+	rows, err := s.db.QueryContext(ctx, `WITH eligible AS MATERIALIZED (
   SELECT id,sha256,size_bytes,created_at,url
-  FROM artifacts WHERE created_at>=? AND created_at<? AND `+researchArchivePredicate+`
+  FROM artifacts INDEXED BY idx_artifacts_created
+  WHERE created_at>=? AND created_at<? AND `+researchSampleArchivePredicate+`
 ), recent AS (
-  SELECT a.sha256,a.size_bytes,a.created_at,a.id,
-    MAX(CASE WHEN e.kind='file_upload' THEN 1 ELSE 0 END) OVER (PARTITION BY a.sha256) AS upload,
-    MAX(CASE WHEN e.kind='file_download' THEN 1 ELSE 0 END) OVER (PARTITION BY a.sha256) AS download,
-    ROW_NUMBER() OVER (PARTITION BY a.sha256 ORDER BY a.created_at DESC,a.id DESC) AS rank
+  SELECT sha256,size_bytes,created_at,id,
+    ROW_NUMBER() OVER (PARTITION BY sha256 ORDER BY created_at DESC,id DESC) AS rank
+  FROM eligible
+), sample AS MATERIALIZED (
+  SELECT sha256,size_bytes,created_at,id FROM recent
+  WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?
+), linked AS MATERIALIZED (
+  SELECT a.sha256,`+fileActivityKindSQL+` AS activity
   FROM eligible a LEFT JOIN events e
     ON a.url GLOB 'cowrie-event:*' AND e.id=CAST(substr(a.url,14) AS INTEGER)
-    AND a.url='cowrie-event:'||e.id AND e.source='cowrie'
+    AND a.url='cowrie-event:'||e.id
+  WHERE a.sha256 IN (SELECT sha256 FROM sample)
 )
-SELECT sha256,size_bytes,created_at,upload,download FROM recent
-WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?`, captureTime(since), captureTime(until), limit)
+SELECT s.sha256,s.size_bytes,s.created_at,`+payloadActivityCountsSQL+`
+FROM sample s JOIN linked l ON l.sha256=s.sha256
+GROUP BY s.sha256 ORDER BY s.created_at DESC,s.id DESC`, captureTime(since), captureTime(until), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +54,8 @@ WHERE rank=1 ORDER BY created_at DESC,id DESC LIMIT ?`, captureTime(since), capt
 	for rows.Next() {
 		var row ArchiveSample
 		var raw string
-		if err := rows.Scan(&row.SHA256, &row.Size, &raw, &row.Upload, &row.Download); err != nil {
+		d := &row.Direction
+		if err := rows.Scan(&row.SHA256, &row.Size, &raw, &d.Uploads, &d.Downloads, &d.Redirects, &d.Stdin); err != nil {
 			return nil, err
 		}
 		if row.Archived, err = parseTime(raw); err != nil {
@@ -66,23 +77,8 @@ type ResearchUploadCount struct {
 // ResearchUploadDiagnostics groups the exact half-open window by UTC day.
 // Zero observations produce no row; this is not a collection coverage claim.
 func (s *Store) ResearchUploadDiagnostics(ctx context.Context, since, until time.Time) ([]ResearchUploadCount, error) {
-	uploads, args := globalEventTimeBranches("id", &since, "+source='cowrie' AND +kind='file_upload'", nil)
-	args = append(args, formatFixedUTC(until), formatFixedUTC(since), formatFixedUTC(until))
-	rows, err := s.db.QueryContext(ctx, `WITH uploads AS (`+uploads+`)
-SELECT substr(exact_ts,1,10) AS day, '' AS protocol,
-  COALESCE(j.state,CASE WHEN d.event_id IS NULL THEN 'no job' ELSE 'discovery rejected' END) AS state,
-  COALESCE(j.reason,d.reason,'') AS reason, COUNT(*)
-FROM uploads u
-LEFT JOIN capture_file_jobs j ON j.event_id=u.id
-LEFT JOIN capture_discovery_errors d ON d.event_id=u.id
-WHERE exact_ts<?
-GROUP BY 1,3,4
-UNION ALL
-SELECT substr(ts,1,10), value, `+researchTransferDisplayOutcome+`, '', COUNT(*)
-FROM research_sensor_evidence
-WHERE ts>=? AND ts<? AND kind='transfer'
-GROUP BY substr(ts,1,10),value,`+researchTransferDisplayOutcome+`
-ORDER BY 1 DESC,2,3,4`, args...)
+	query, args := researchUploadDiagnosticsQuery(since, until)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -96,6 +92,30 @@ ORDER BY 1 DESC,2,3,4`, args...)
 		out = append(out, count)
 	}
 	return out, rows.Err()
+}
+
+func researchUploadDiagnosticsQuery(since, until time.Time) (string, []any) {
+	// A report week can contain tens of thousands of ordinary login events but
+	// only a handful of uploads. Keep kind indexable so the native branch
+	// seeks (file_upload, time range); the legacy branch still uses its
+	// partial index and exact timestamp parser.
+	uploads, args := globalEventTimeBranches("id", &since, "+source='cowrie' AND kind='file_upload'", nil)
+	args = append(args, formatFixedUTC(until), formatFixedUTC(since), formatFixedUTC(until))
+	return `WITH uploads AS (` + uploads + `)
+SELECT substr(exact_ts,1,10) AS day, '' AS protocol,
+  COALESCE(j.state,CASE WHEN d.event_id IS NULL THEN 'no job' ELSE 'discovery rejected' END) AS state,
+  COALESCE(j.reason,d.reason,'') AS reason, COUNT(*)
+FROM uploads u
+LEFT JOIN capture_file_jobs j ON j.event_id=u.id
+LEFT JOIN capture_discovery_errors d ON d.event_id=u.id
+WHERE exact_ts<?
+GROUP BY 1,3,4
+UNION ALL
+SELECT substr(ts,1,10), value, ` + researchTransferDisplayOutcome + `, '', COUNT(*)
+FROM research_sensor_evidence
+WHERE ts>=? AND ts<? AND kind='transfer'
+GROUP BY substr(ts,1,10),value,` + researchTransferDisplayOutcome + `
+ORDER BY 1 DESC,2,3,4`, args
 }
 
 // ResearchHourYield contains aggregate evidence counts, never identifiers.
@@ -114,13 +134,8 @@ func (s *Store) ResearchHourYieldBetween(ctx context.Context, since, until time.
 	if !until.After(since) || until.Sub(since) > ResearchCoverageMaxWindow {
 		return nil, ErrResearchCoverageWindow
 	}
-	archive := `SELECT substr(first_archive,1,13) AS hour,COUNT(*) AS new_archive,0 AS bazaar,0 AS urlhaus,0 AS threatfox FROM (
-  SELECT sha256, MIN(created_at) AS first_archive
-  FROM artifacts WHERE created_at>=?1 AND created_at<?2 AND ` + researchArchivePredicate + `
-  GROUP BY sha256
-) a WHERE NOT EXISTS (
- SELECT 1 FROM artifacts WHERE sha256=a.sha256 AND created_at<?1 AND ` + researchArchivePredicate + `
-) GROUP BY hour`
+	archive := `SELECT substr(first_at,1,13) AS hour,COUNT(*) AS new_archive,0 AS bazaar,0 AS urlhaus,0 AS threatfox
+ FROM (` + firstRetainedCowrieArchivesSQL + `) GROUP BY hour`
 	ledger := func(id submissionLedger, verdict, fields string) string {
 		d := submissionLedgers[id]
 		return `SELECT substr(mark,1,13),` + fields + ` FROM (
@@ -133,7 +148,7 @@ func (s *Store) ResearchHourYieldBetween(ctx context.Context, since, until time.
 		` UNION ALL `+ledger(bazaarLedger, `response_status='inserted'`, `0,COUNT(*),0,0`)+
 		` UNION ALL `+ledger(urlhausLedger, `status IN ('ok','submitted')`, `0,0,COUNT(*),0`)+
 		` UNION ALL `+ledger(threatfoxLedger, `status IN ('ok','submitted')`, `0,0,0,COUNT(*)`)+
-		`) GROUP BY hour ORDER BY hour`, captureTime(since), captureTime(until))
+		`) GROUP BY hour ORDER BY hour`, firstRetainedArchiveArgs(since, until)...)
 	if err != nil {
 		return nil, err
 	}

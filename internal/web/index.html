@@ -27,7 +27,7 @@
 <!-- Typography is self-hosted (internal/web/fonts, see its README): no egress,
      no third-party host in the CSP, identical rendering on an air-gapped box. -->
 <link rel="stylesheet" href="/fonts/fonts.css?v=3">
-<link rel="stylesheet" href="/themes.css?v=42" />
+<link rel="stylesheet" href="/themes.css?v=44" />
 <style>
   /* Pre-theme fallback: Obsidian's values, so the page stays legible if
      themes.css ever fails to load. themes.css's [data-theme] blocks win. */
@@ -56,7 +56,7 @@
 
   /* ── Watch floor ──
      The globe owns the stage and the feed runs beside it; the strip and the
-     three readouts sit below. Grid areas, never inline templates, so every
+     four readouts sit below. Grid areas, never inline templates, so every
      breakpoint can rearrange them. */
   .watch {
     display: grid;
@@ -64,7 +64,7 @@
     grid-template-areas:
       "stage stage stage stage stage stage stage stage feed feed feed feed"
       "spark spark spark spark spark spark spark spark spark spark spark spark"
-      "sources sources sources sources sources health health health threat threat threat threat";
+      "sources sources sources sources health health threat threat threat ports ports ports";
     gap: 16px;
     max-width: 1600px;
     margin: 0 auto;
@@ -83,6 +83,7 @@
   .rail-topips { grid-area: sources; }
   .landing-health { grid-area: health; }
   .landing-threat { grid-area: threat; }
+  .session-ports { grid-area: ports; }
 
   /* Identity before infrastructure: actors first, addresses second. */
   .landing-summary { padding: 2px 2px 0; }
@@ -103,7 +104,7 @@
      custom property, not a container query: Chromium resolved 100cqh to 0
      inside this grid and drew the globe at zero size. */
   .globe-area {
-    --globe-h: clamp(400px, calc(100vh - 250px), 780px);
+    --globe-h: clamp(270px, 42vh, 480px);
     position: relative;
     min-height: var(--globe-h);
   }
@@ -217,7 +218,7 @@
 
   .hp-grid { margin: 0; }
   .hp-row {
-    display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 2px 8px;
     padding: 7px 0; border-bottom: 1px solid var(--line-soft);
   }
   .hp-row:last-child { border-bottom: 0; }
@@ -259,19 +260,19 @@
         "stage stage stage stage stage stage stage stage stage stage stage stage"
         "feed feed feed feed feed feed sources sources sources sources sources sources"
         "spark spark spark spark spark spark spark spark spark spark spark spark"
-        "health health health health health health threat threat threat threat threat threat";
+        "health health health health threat threat threat threat ports ports ports ports";
     }
-    .globe-area { --globe-h: clamp(380px, 62vh, 640px); }
+    .globe-area { --globe-h: clamp(250px, 38vh, 400px); }
     .rail.right { min-height: 360px; }
   }
-  /* ── Phone ── one scrolling column: summary, globe, caption, feed, rest.
+  /* ── Phone ── live feed and sensor status before the globe.
      The globe stops taking pointer input so a finger on it scrolls the page. */
   @media (max-width: 760px) {
     .topbar .where { margin-left: 0; order: 3; width: 100%; }
     .topbar .tools { margin-left: auto; }
     .watch {
       grid-template-columns: minmax(0, 1fr);
-      grid-template-areas: "stage" "feed" "spark" "sources" "threat" "health";
+      grid-template-areas: "feed" "health" "threat" "ports" "stage" "spark" "sources";
       gap: 12px;
       padding: 12px 12px 40px;
     }
@@ -299,6 +300,7 @@
     <span>Updated <time id="gen-at">—</time></span>
   </p>
   <div class="tools">
+    <!-- dashboard-session -->
     <button type="button" id="reset-widgets" hidden>Reset layout</button>
     <button type="button" id="density-toggle" aria-pressed="false" title="Denser text and tables">Compact</button>
   </div>
@@ -379,6 +381,16 @@
       <p class="sensor-footer">Host SSH acceptances (separate): <strong id="sensor-journal">—</strong> · as of <time id="sensor-as-of">—</time></p>
     </div>
   </section>
+
+  <section class="panel session-ports" aria-labelledby="ports-title">
+    <div class="panel-head"><h2 id="ports-title">Sessions per port</h2><span class="meta" id="ports-window">Last 24h</span></div>
+    <div class="ports-scroll telemetry-scroll" role="region" aria-label="Listener session counts" tabindex="0"><dl id="port-list"></dl></div>
+    <p class="sensor-footer telemetry-state" id="ports-note" role="status" aria-atomic="true" data-state="loading">Loading session counts…</p>
+    <p class="sensor-footer port-summary" id="ports-summary" hidden></p>
+    <time id="ports-as-of" class="telemetry-sample" hidden></time>
+  </section>
+  <!-- archive-signals -->
+  <!-- operator-receipts -->
 </main>
 <!-- geoip-attribution -->
 
@@ -443,58 +455,8 @@ try {
   }
 } catch (e) {}
 
-// Forward the dashboard auth token (?token=… in the page URL) on every /api/
-// fetch when SHARDLURE_DASH_TOKEN is set server-side. Without this the globe
-// loads but /api/dashboard and /api/capture 401. No token => no-op.
-const DASH_TOKEN = (function () {
-  try {
-    var t = new URLSearchParams(location.search).get('token');
-    if (t) { sessionStorage.setItem('shardlure_token', t); return t; }
-    return sessionStorage.getItem('shardlure_token') || '';
-  } catch (_) { return ''; }
-})();
-(function () {
-  if (!DASH_TOKEN) return;
-  var _fetch = window.fetch.bind(window);
-  window.fetch = function (input, init) {
-    try {
-      var url = (typeof input === 'string') ? input : (input && input.url) || '';
-      if (url.indexOf('/api/') === 0) {
-        init = init || {};
-        var h = new Headers(init.headers || {});
-        if (!h.has('Authorization')) h.set('Authorization', 'Bearer ' + DASH_TOKEN);
-        init.headers = h;
-      }
-    } catch (_) {}
-    return _fetch(input, init);
-  };
-})();
-// Inserts ?token=… into a same-origin URL, before any #fragment, without
-// duplicating an existing token param.
-function withToken(url) {
-  if (!DASH_TOKEN) return url;
-  var hash = '', u = String(url);
-  var hi = u.indexOf('#');
-  if (hi >= 0) { hash = u.slice(hi); u = u.slice(0, hi); }
-  if (/[?&]token=/.test(u)) return u + hash;
-  return u + (u.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(DASH_TOKEN) + hash;
-}
-// Rewrite internal page links (the header "/" and "/intel" nav) so a fresh
-// navigation carries the token — otherwise clicking "Intel" lands on an
-// unauthenticated page. Runs on DOM ready and re-applies if links are added.
-function patchNavLinks() {
-  if (!DASH_TOKEN) return;
-  document.querySelectorAll('a[href^="/"]').forEach(function (a) {
-    var href = a.getAttribute('href');
-    // Only same-origin page routes (skip /api downloads — those use fetch/their
-    // own withToken, and skip anything already carrying a token).
-    if (!href || href.indexOf('/api/') === 0 || /[?&]token=/.test(href)) return;
-    a.setAttribute('href', withToken(href));
-  });
-}
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', patchNavLinks);
-} else { patchNavLinks(); }
+// Remove any old bearer value left by dashboard versions before cookie sign-in.
+try { sessionStorage.removeItem('shardlure_token'); } catch (_) {}
 
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = function(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return ESC_MAP[c]; }); };
@@ -622,7 +584,7 @@ const scheduleWidgetLayout = (() => {
   const panelNames = new Map([
     ['.rail-feed', 'Live feed'], ['.sparkline', 'Events per hour'],
     ['.rail-topips', 'Top source addresses'], ['.landing-health', 'Honeypot'],
-    ['.landing-threat', 'Sensor activity'],
+    ['.landing-threat', 'Sensor activity'], ['.session-ports', 'Sessions per port'],
   ]);
   const reset = document.getElementById('reset-widgets');
   const status = document.getElementById('widget-move-status');
@@ -1061,13 +1023,18 @@ async function refresh() {
 })();
 
 refresh();
+refreshSessionPorts('24h');
 // Skip ticks while the tab is hidden (a background tab polled the slowest
 // endpoint for nobody) and refresh immediately when it becomes visible again.
 setInterval(function () { if (!document.hidden) refresh(); }, 5000);
+setInterval(function () { if (!document.hidden) refreshSessionPorts('24h'); }, 15000);
 // Half a period since the last run, or a rapid hide/show toggle would fire
 // overlapping bursts of the slowest endpoint.
 document.addEventListener('visibilitychange', function () {
-  if (!document.hidden && Date.now() - _lastRefreshAt > 2500) refresh();
+  if (!document.hidden && Date.now() - _lastRefreshAt > 2500) {
+    refresh();
+    refreshSessionPorts('24h');
+  }
 });
 window.addEventListener('resize', function() { drawSpark(sparkData); });
 </script>

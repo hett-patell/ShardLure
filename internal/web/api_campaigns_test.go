@@ -18,6 +18,7 @@ import (
 func campaignServer(t *testing.T) (*Server, *http.ServeMux) {
 	t.Helper()
 	s, st := hasshTestServer(t)
+	setOperatorTestToken(t, s)
 	mux := http.NewServeMux()
 	s.registerCampaignRoutes(mux)
 	row := store.CampaignRow{ID: "c-0123456789ab", Actors: 2, Members: []store.CampaignMemberRow{{ActorID: "cowrie:a", Reasons: "[]"}, {ActorID: "cowrie:b", Reasons: "[]"}}}
@@ -31,18 +32,18 @@ func TestCampaignRoutesMethods(t *testing.T) {
 	_, mux := campaignServer(t)
 	for _, p := range []string{"/api/intel/campaigns", "/api/intel/scripts", "/api/intel/campaign?id=c-0123456789ab", "/api/intel/behavior-leads"} {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, p, nil))
+		mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodPost, p, nil)))
 		if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") == "" {
 			t.Errorf("POST %s = %d", p, rec.Code)
 		}
 		rec = httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodGet, p, nil)))
 		if rec.Code != http.StatusOK {
 			t.Errorf("GET %s = %d", p, rec.Code)
 		}
 	}
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intel/campaign/edit", nil))
+	mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodGet, "/api/intel/campaign/edit", nil)))
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
 		t.Errorf("GET edit = %d allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
@@ -71,6 +72,9 @@ func TestCampaignRoutesRequireTokenWhenSet(t *testing.T) {
 
 func TestCampaignCorroborationObservedLinksJSON(t *testing.T) {
 	s, mux := campaignServer(t)
+	if err := s.keys.Clear(settings.KeyDashToken); err != nil {
+		t.Fatal(err)
+	}
 	const id = "c-0123456789ab"
 	rows := []store.CampaignRow{{ID: id, AnchorKind: "ssh_key", AnchorValue: "presentation-only", Actors: 2,
 		Members: []store.CampaignMemberRow{
@@ -116,7 +120,7 @@ VALUES('s1','cowrie:a','203.0.113.1',?1,?1,?1,?1,?2),('s2','cowrie:a','203.0.113
 		t.Fatal(err)
 	}
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/intel/behavior-leads?window=1h&limit=1", nil))
+	mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodGet, "/api/intel/behavior-leads?window=1h&limit=1", nil)))
 	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), command) {
 		t.Fatalf("behavior leads = %d %s", rec.Code, rec.Body)
 	}
@@ -140,7 +144,7 @@ func postCampaignEdit(mux *http.ServeMux, form url.Values) *httptest.ResponseRec
 	r := httptest.NewRequest(http.MethodPost, "/api/intel/campaign/edit", strings.NewReader(form.Encode()))
 	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, r)
+	mux.ServeHTTP(rec, operatorTestRequest(r))
 	return rec
 }
 
@@ -215,6 +219,7 @@ func TestCampaignEditValidatesAndWakes(t *testing.T) {
 // permanent merge into B. Aliases only count as existence.
 func TestCampaignEditMergeRecordsLiteralIDs(t *testing.T) {
 	s, st := hasshTestServer(t)
+	setOperatorTestToken(t, s)
 	mux := http.NewServeMux()
 	s.registerCampaignRoutes(mux)
 	const a, b, t0 = "c-000000000001", "c-aaaaaaaaaaaa", "c-bbbbbbbbbbbb" // a is bridge-aliased into b
@@ -258,7 +263,7 @@ func TestCampaignDetailContractAndAmbiguity(t *testing.T) {
 	}
 	get := func(p string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodGet, p, nil)))
 		return rec
 	}
 	// The refusal names every matching ID so the operator can pick one.
@@ -319,7 +324,7 @@ func TestScriptRoutesContract(t *testing.T) {
 	_, mux := campaignServer(t)
 	get := func(p string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, p, nil))
+		mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodGet, p, nil)))
 		return rec
 	}
 	if c := get("/api/intel/script?fp=nothex").Code; c != http.StatusBadRequest {

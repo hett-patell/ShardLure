@@ -101,7 +101,7 @@ func otxTestSeed(t *testing.T) (*Server, *http.ServeMux, string) {
 func otxRequest(t *testing.T, mux *http.ServeMux, method, route, input string, want int) campaignOTXResponse {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(method, route+"?id="+otxTestID, strings.NewReader(input)))
+	mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(method, route+"?id="+otxTestID, strings.NewReader(input))))
 	if rec.Code != want {
 		t.Fatalf("%s %s: got %d want %d: %s", method, route, rec.Code, want, rec.Body.String())
 	}
@@ -168,7 +168,7 @@ func TestCampaignOTXReviewedPublicationAndLateRecovery(t *testing.T) {
 	completed := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		rec := httptest.NewRecorder()
-		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, url+"?id="+otxTestID, strings.NewReader(approval)))
+		mux.ServeHTTP(rec, operatorTestRequest(httptest.NewRequest(http.MethodPost, url+"?id="+otxTestID, strings.NewReader(approval))))
 		completed <- rec
 	}()
 	select {
@@ -349,6 +349,7 @@ func TestCampaignOTXChangedArchiveCannotBeApproved(t *testing.T) {
 	base := otxTestCampaign + "/submit?id=" + otxTestID
 	bad := httptest.NewRequest(http.MethodPost, base, strings.NewReader(body))
 	bad.Header.Set("Sec-Fetch-Site", "cross-site")
+	bad.AddCookie(&http.Cookie{Name: "shardlure_session", Value: s.dashboardSessionValue(operatorTestToken)})
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, bad)
 	if w.Code != http.StatusForbidden {

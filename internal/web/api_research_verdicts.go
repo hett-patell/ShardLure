@@ -24,15 +24,15 @@ func (s *Server) handleResearchVerdicts(w http.ResponseWriter, r *http.Request) 
 	// read and shown only for a request that proved a configured token. A
 	// concurrent rotation can only hide claims, never expose them to a
 	// tokenless caller.
-	tokenSnapshot := s.dashboardToken()
-	if tokenSnapshot == "" {
+	tokenSnapshot := s.dashboardCredential()
+	if tokenSnapshot.token == "" {
 		if !s.requireDashboardAuth(w, r) {
 			return
 		}
 	} else if !s.requireDashboardToken(w, r, tokenSnapshot) {
 		return
 	}
-	claimsVisible := tokenSnapshot != ""
+	claimsVisible := tokenSnapshot.token != ""
 
 	sha := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("sha")))
 	if !verdictResearchSHA256(sha) {

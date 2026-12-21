@@ -310,14 +310,14 @@ func runRuntime(ctx context.Context, st *store.Store, keys *settings.Keystore, c
 			// only in live mode: web mode has no poll/follower evidence, so its
 			// coverage stays unknown instead of being synthesized.
 			start(func() { coverage.Run(ctx) })
+			if cfg.Observability.ListenerHealth {
+				listeners := newListenerHealthRecorder(st, coverage, cfg)
+				start(func() { listeners.Run(ctx) })
+			}
 			start(func() {
 				runPeriodicWorker(ctx, m, observability.CowrieIngest, opts.Interval, 2*time.Minute, func(ctx context.Context) error {
 					res, ingestErr := cowrie.IngestFileAppendContext(ctx, st, opts.CowriePath, cfg.AdminIPs)
-					skipped := 0
-					if res != nil {
-						skipped = res.Skipped
-					}
-					coverage.observeCowrie(ctx, ingestErr, skipped)
+					coverage.observeCowrie(ctx, res, ingestErr)
 					_, captureErr := runner.Poll(ctx)
 					return errors.Join(ingestErr, captureErr)
 				})

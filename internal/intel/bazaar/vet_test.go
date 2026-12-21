@@ -56,22 +56,24 @@ func TestVet(t *testing.T) {
 			wantSub: "incomplete sample",
 		},
 		{
-			name:   "fresh NOVEL ELF fetched in session accepts (provenance)",
-			cand:   Candidate{SizeBytes: 1_500_000, Origin: "cowrie_download", ObservedAt: fresh},
-			cls:    Classification{FileKind: "ELF", Tags: []string{"elf", "aarch64", "linux"}},
-			wantOK: true,
+			name:    "fresh unconfirmed ELF rejected even with fetch provenance",
+			cand:    Candidate{SizeBytes: 1_500_000, Origin: "cowrie_download", ObservedAt: fresh},
+			cls:     Classification{FileKind: "ELF", Tags: []string{"elf", "aarch64", "linux"}},
+			wantOK:  false,
+			wantSub: "unconfirmed",
 		},
 		{
-			name:   "fresh manual known-family sample accepts (family)",
-			cand:   Candidate{SizeBytes: 4096, Origin: "manual", ObservedAt: fresh},
+			name:   "fresh fetched known-family sample accepts (family)",
+			cand:   Candidate{SizeBytes: 4096, Origin: "cowrie_download", ObservedAt: fresh},
 			cls:    Classification{FileKind: "Shell script", Family: "RedTail", Tags: []string{"bash", "script", "linux"}},
 			wantOK: true,
 		},
 		{
-			name:   "fresh NOVEL script fetched in session accepts (behavioural)",
-			cand:   Candidate{SizeBytes: 2048, Origin: "cowrie_download", ObservedAt: fresh},
-			cls:    Classification{FileKind: "Shell script", Tags: []string{"bash", "script", "linux"}}, // no family, no malware tag
-			wantOK: true,
+			name:    "fresh unconfirmed script rejected even with fetch provenance",
+			cand:    Candidate{SizeBytes: 2048, Origin: "cowrie_download", ObservedAt: fresh},
+			cls:     Classification{FileKind: "Shell script", Tags: []string{"bash", "script", "linux"}}, // no family, no malware tag
+			wantOK:  false,
+			wantSub: "unconfirmed",
 		},
 		{
 			name:    "stale ELF rejects (10-day policy) — the archive case",
@@ -146,10 +148,11 @@ func TestVet(t *testing.T) {
 			wantSub: "stale",
 		},
 		{
-			name:   "depth 0 quarantine fetch keeps the provenance accept",
-			cand:   Candidate{SizeBytes: 1_500_000, Origin: "quarantine_fetch", ObservedAt: fresh, Depth: 0},
-			cls:    Classification{FileKind: "ELF", Tags: []string{"elf", "x86-64", "linux"}},
-			wantOK: true,
+			name:    "depth 0 quarantine fetch still requires a malware signal",
+			cand:    Candidate{SizeBytes: 1_500_000, Origin: "quarantine_fetch", ObservedAt: fresh, Depth: 0},
+			cls:     Classification{FileKind: "ELF", Tags: []string{"elf", "x86-64", "linux"}},
+			wantOK:  false,
+			wantSub: "unconfirmed",
 		},
 		{
 			name:    "unknown ObservedAt treated as stale (fail-safe)",
@@ -180,7 +183,7 @@ func TestVetFreshnessDaysOverride(t *testing.T) {
 	twelveDaysAgo := now.Add(-12 * 24 * time.Hour)
 
 	freshELF := Candidate{SizeBytes: 100_000, Origin: "cowrie_download", ObservedAt: fourDaysAgo}
-	cls := Classification{FileKind: "ELF", Tags: []string{"elf"}}
+	cls := Classification{FileKind: "ELF", Family: "XMRig", Tags: []string{"elf"}}
 
 	// 4-day-old sample with FreshnessDays=3 should be rejected as stale
 	ok, reason := Vet(freshELF, cls, now, VetOptions{FreshnessDays: 3})
@@ -223,4 +226,13 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestVetDoesNotTreatProvenanceAloneAsMalwareEvidence(t *testing.T) {
+	now := time.Now()
+	ok, reason := Vet(Candidate{Origin: "quarantine_fetch", SizeBytes: 4096, ObservedAt: now},
+		Classification{FileKind: "Shell script", Tags: []string{"bash", "script"}}, now)
+	if ok || !contains(reason, "unconfirmed") {
+		t.Fatalf("plain script from a logged transfer: accepted=%v reason=%q", ok, reason)
+	}
 }

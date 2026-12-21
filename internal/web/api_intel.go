@@ -232,16 +232,17 @@ func (s *Server) handleIntelSessions(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionDetailResponse struct {
-	ID         string             `json:"id"`
-	IP         string             `json:"ip"`
-	User       string             `json:"user,omitempty"`
-	Arch       string             `json:"arch,omitempty"`
-	DurMillis  int64              `json:"durMs,omitempty"`
-	DurExact   bool               `json:"durExact,omitempty"`
-	Start      string             `json:"start"`
-	End        string             `json:"end"`
-	Lines      []sessionEventRow  `json:"lines"`
-	Transcript *sessionTranscript `json:"transcript,omitempty"`
+	ID                      string             `json:"id"`
+	IP                      string             `json:"ip"`
+	User                    string             `json:"user,omitempty"`
+	Arch                    string             `json:"arch,omitempty"`
+	DurMillis               int64              `json:"durMs,omitempty"`
+	DurExact                bool               `json:"durExact,omitempty"`
+	Start                   string             `json:"start"`
+	End                     string             `json:"end"`
+	Lines                   []sessionEventRow  `json:"lines"`
+	Transcript              *sessionTranscript `json:"transcript,omitempty"`
+	FileActivityUnavailable bool               `json:"fileActivityUnavailable,omitempty"`
 }
 
 // sessionTranscript is the decoded cowrie ttylog for the session, if
@@ -256,13 +257,15 @@ type sessionTranscript struct {
 }
 
 type sessionEventRow struct {
-	TS       string `json:"ts"`
-	OffsetMs int64  `json:"offsetMs"`
-	Kind     string `json:"kind"`
-	User     string `json:"user,omitempty"`
-	Command  string `json:"command,omitempty"`
-	SHA256   string `json:"sha256,omitempty"`
-	Filename string `json:"filename,omitempty"`
+	Activity        string `json:"activity,omitempty"`
+	SFTPCloseReason string `json:"sftpCloseReason,omitempty"`
+	TS              string `json:"ts"`
+	OffsetMs        int64  `json:"offsetMs"`
+	Kind            string `json:"kind"`
+	User            string `json:"user,omitempty"`
+	Command         string `json:"command,omitempty"`
+	SHA256          string `json:"sha256,omitempty"`
+	Filename        string `json:"filename,omitempty"`
 	// Dst is the proxy/pivot destination (host:port) on tunnel lines, so the
 	// timeline shows where the attacker forwarded to. Empty on other kinds.
 	Dst   string   `json:"dst,omitempty"`
@@ -325,17 +328,21 @@ func (s *Server) handleIntelSession(w http.ResponseWriter, r *http.Request) {
 			resp.DurMillis = d
 		}
 	}
+	files, unavailable := s.fileObservationsForView(r.Context(), events)
+	resp.FileActivityUnavailable = unavailable
 	t0 := events[0].TS
 	for _, e := range events {
 		row := sessionEventRow{
-			TS:       e.TS.UTC().Format(time.RFC3339),
-			OffsetMs: e.TS.Sub(t0).Milliseconds(),
-			Kind:     string(e.Kind),
-			User:     e.Username,
-			Command:  e.Command,
-			SHA256:   e.SHA256,
-			Filename: e.Filename,
-			Techs:    mitre.ClassifyOne(e),
+			Activity:        files[e.ID].Activity,
+			SFTPCloseReason: files[e.ID].SFTPCloseReason,
+			TS:              e.TS.UTC().Format(time.RFC3339),
+			OffsetMs:        e.TS.Sub(t0).Milliseconds(),
+			Kind:            string(e.Kind),
+			User:            e.Username,
+			Command:         e.Command,
+			SHA256:          e.SHA256,
+			Filename:        e.Filename,
+			Techs:           mitre.ClassifyOne(e),
 		}
 		if e.Kind == models.KindTunnel && e.DstIP != "" {
 			row.Dst = e.DstIP
@@ -421,7 +428,8 @@ func (s *Server) handleIntelTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	windowHours := windowHoursFromQuery(r.URL.Query().Get("window"), 168) // default 7d for TTP
-	events, evTotal, err := s.eventsForWindowCached(windowHours)
+	since := time.Now().Add(-time.Duration(windowHours) * time.Hour)
+	events, evTotal, err := s.st.CommandWindow(r.Context(), since, 0)
 	if err != nil {
 		httpError(w, "api_intel", err, http.StatusInternalServerError)
 		return
@@ -696,12 +704,12 @@ type wordlistResponse struct {
 
 func (s *Server) handleIntelWordlist(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
-	token := s.dashboardToken()
-	if token == "" {
+	cred := s.dashboardCredential()
+	if cred.token == "" {
 		http.Error(w, "credential wordlists require a dashboard token; set one in Settings", http.StatusForbidden)
 		return
 	}
-	if !s.requireDashboardToken(w, r, token) {
+	if !s.requireDashboardToken(w, r, cred) {
 		return
 	}
 	kind := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("kind")))
@@ -1370,7 +1378,7 @@ func (s *Server) handleBazaarUpload(w http.ResponseWriter, r *http.Request) {
 	// Same builder the panel's eligibility uses (bazaar_gate.go), so the row
 	// the panel judged is the row submitted here. Share below still re-runs
 	// Vet: the panel is advisory, this is the gate.
-	cand, err := s.bazaarShareCandidate(sha)
+	cand, err := s.bazaarShareCandidate(r.Context(), sha)
 	if err != nil {
 		w.WriteHeader(http.StatusNotFound)
 		json.NewEncoder(w).Encode(map[string]string{"status": "error", "error": "artifact not found"})
@@ -1380,6 +1388,7 @@ func (s *Server) handleBazaarUpload(w http.ResponseWriter, r *http.Request) {
 	var result *bazaar.Result
 	var skipReason string
 	opts := bazaar.Options{
+		EvidenceDir:   s.evidenceDir,
 		APIKey:        bzKey,
 		Endpoint:      s.bazaarEndpointLive(),
 		ExtraTags:     s.bazaarTagsLive(),
@@ -1911,15 +1920,19 @@ func (s *Server) handleIntelTimeline(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	files, unavailable := s.fileObservationsForView(r.Context(), events)
+
 	type timelineEvent struct {
-		TS       string `json:"ts"`
-		Kind     string `json:"kind"`
-		SrcIP    string `json:"srcIp"`
-		Username string `json:"username,omitempty"`
-		Command  string `json:"command,omitempty"`
-		Session  string `json:"session,omitempty"`
-		Actor    string `json:"actor,omitempty"`
-		Source   string `json:"source"`
+		TS              string `json:"ts"`
+		Activity        string `json:"activity,omitempty"`
+		SFTPCloseReason string `json:"sftpCloseReason,omitempty"`
+		Kind            string `json:"kind"`
+		SrcIP           string `json:"srcIp"`
+		Username        string `json:"username,omitempty"`
+		Command         string `json:"command,omitempty"`
+		Session         string `json:"session,omitempty"`
+		Actor           string `json:"actor,omitempty"`
+		Source          string `json:"source"`
 	}
 	rows := make([]timelineEvent, 0, len(events))
 	for _, e := range events {
@@ -1927,23 +1940,44 @@ func (s *Server) handleIntelTimeline(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		rows = append(rows, timelineEvent{
-			TS:       e.TS.UTC().Format(time.RFC3339),
-			Kind:     string(e.Kind),
-			SrcIP:    e.SrcIP,
-			Username: e.Username,
-			Command:  e.Command,
-			Session:  e.SessionID,
-			Actor:    actor.TrimActorPrefix(e.ActorID),
-			Source:   string(e.Source),
+			Activity:        files[e.ID].Activity,
+			SFTPCloseReason: files[e.ID].SFTPCloseReason,
+			TS:              e.TS.UTC().Format(time.RFC3339),
+			Kind:            string(e.Kind),
+			SrcIP:           e.SrcIP,
+			Username:        e.Username,
+			Command:         e.Command,
+			Session:         e.SessionID,
+			Actor:           actor.TrimActorPrefix(e.ActorID),
+			Source:          string(e.Source),
 		})
 	}
 	resp := struct {
-		GeneratedAt string          `json:"generatedAt"`
-		Events      []timelineEvent `json:"events"`
+		GeneratedAt             string          `json:"generatedAt"`
+		Events                  []timelineEvent `json:"events"`
+		FileActivityUnavailable bool            `json:"fileActivityUnavailable,omitempty"`
 	}{
-		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
-		Events:      rows,
+		GeneratedAt:             time.Now().UTC().Format(time.RFC3339),
+		Events:                  rows,
+		FileActivityUnavailable: unavailable,
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(resp)
+}
+
+// File labels are optional decorations; a read failure must not suppress the
+// session or timeline rows that were already read successfully.
+func (s *Server) fileObservationsForView(ctx context.Context, events []*models.Event) (map[int64]store.FileObservation, bool) {
+	read := s.st.FileObservations
+	if s.testFileObservations != nil {
+		read = s.testFileObservations
+	}
+	rows, err := read(ctx, events)
+	if err != nil {
+		if ctx.Err() == nil {
+			logOperationError("file activity annotations", err)
+		}
+		return nil, true
+	}
+	return rows, false
 }

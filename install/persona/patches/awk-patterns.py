@@ -76,7 +76,7 @@ NEW = r'''        code = []
     # awk's numeric-string test (mawk): optional blanks and sign, digits with
     # an optional fraction and exponent. Not Python's float(), which also
     # takes nan, inf and 1_000.
-    _SHARDLURE_NUMBER = re.compile(r"[ \t\n]*[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?[ \t\n]*")
+    _SHARDLURE_NUMBER = re.compile(r"[ \t\n]*[-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?[ \t\n]*")
 
     def _shardlure_value(self, token: str, line: str, fields: list[str]):
         """(number or None, string) for an awk operand. Constants keep their
@@ -131,9 +131,11 @@ OLD_LOOP = r'''        for inputline in inputlines:
             fields = self.split_fields(inputline)
             for c in self.code:
                 try:
-                    if c["regex"] and not re.search(c["regex"], inputline):
+                    if c["regex"] and not self.budget.compile(c["regex"]).search(
+                        inputline
+                    ):
                         continue
-                except re.error:
+                except matching.error:
                     continue
 '''
 
@@ -144,9 +146,11 @@ NEW_LOOP = r'''        for inputline in inputlines:
             fields = self.split_fields(inputline)
             for c in self.code:
                 try:
-                    if c["regex"] and not re.search(c["regex"], inputline):
+                    if c["regex"] and not self.budget.compile(c["regex"]).search(
+                        inputline
+                    ):
                         continue
-                except re.error:
+                except matching.error:
                     continue
                 if c.get("expr") and not self._shardlure_compare(c["expr"], inputline, fields):
                     continue

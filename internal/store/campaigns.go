@@ -205,9 +205,18 @@ func (s *Store) CampaignEvidenceRows(ctx context.Context) ([]EvidenceRow, error)
 	if err := s.ensureArtifactsTable(); err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT e.kind, e.value, e.label, e.session_id, e.actor_id, e.src_ip, e.first_seen, e.last_seen, COALESCE(a.size, -1)
+	return campaignEvidenceRowsIn(ctx, s.db, time.Time{})
+}
+
+func campaignEvidenceRowsIn(ctx context.Context, q campaignReader, since time.Time) ([]EvidenceRow, error) {
+	window, args := "", []any{}
+	if !since.IsZero() {
+		window = " AND e.last_seen>=?"
+		args = append(args, formatFixedUTC(since))
+	}
+	rows, err := q.QueryContext(ctx, `SELECT e.kind, e.value, e.label, e.session_id, e.actor_id, e.src_ip, e.first_seen, e.last_seen, COALESCE(a.size, -1)
 FROM campaign_evidence e LEFT JOIN (SELECT sha256, MAX(size_bytes) AS size FROM artifacts GROUP BY sha256) a ON e.kind='payload' AND a.sha256=e.value
-WHERE e.actor_id<>'' ORDER BY e.kind, e.value, e.session_id`)
+WHERE e.actor_id<>''`+window+` ORDER BY e.kind, e.value, e.session_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -226,9 +235,18 @@ WHERE e.actor_id<>'' ORDER BY e.kind, e.value, e.session_id`)
 }
 
 func (s *Store) SettledScriptRows(ctx context.Context) ([]ScriptOccRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT ss.fingerprint, ss.session_id, ss.actor_id, ss.src_ip, ss.first_seen, ss.last_seen, sc.distinctive
+	return settledScriptRowsIn(ctx, s.db, time.Time{})
+}
+
+func settledScriptRowsIn(ctx context.Context, q campaignReader, since time.Time) ([]ScriptOccRow, error) {
+	window, args := "", []any{}
+	if !since.IsZero() {
+		window = " AND ss.last_seen>=?"
+		args = append(args, formatFixedUTC(since))
+	}
+	rows, err := q.QueryContext(ctx, `SELECT ss.fingerprint, ss.session_id, ss.actor_id, ss.src_ip, ss.first_seen, ss.last_seen, sc.distinctive
 FROM session_scripts ss JOIN scripts sc ON sc.fingerprint=ss.fingerprint
-WHERE ss.fingerprint<>'' AND ss.actor_id<>'' ORDER BY ss.fingerprint, ss.session_id`)
+WHERE ss.fingerprint<>'' AND ss.actor_id<>''`+window+` ORDER BY ss.fingerprint, ss.session_id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -251,12 +269,16 @@ WHERE ss.fingerprint<>'' AND ss.actor_id<>'' ORDER BY ss.fingerprint, ss.session
 // actors.last_seen is fixed-width formatFixedUTC text, so the bound uses the
 // same format and the string comparison is exact.
 func (s *Store) CowrieActorPopulation(ctx context.Context, since time.Time) (int, error) {
+	return cowrieActorPopulationIn(ctx, s.db, since)
+}
+
+func cowrieActorPopulationIn(ctx context.Context, q campaignReader, since time.Time) (int, error) {
 	var n int
 	var err error
 	if since.IsZero() {
-		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM actors WHERE source='cowrie'`).Scan(&n)
+		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM actors WHERE source='cowrie'`).Scan(&n)
 	} else {
-		err = s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM actors WHERE source='cowrie' AND last_seen >= ?`, formatFixedUTC(since)).Scan(&n)
+		err = q.QueryRowContext(ctx, `SELECT COUNT(*) FROM actors WHERE source='cowrie' AND last_seen >= ?`, formatFixedUTC(since)).Scan(&n)
 	}
 	return n, err
 }
@@ -265,11 +287,15 @@ func (s *Store) CowrieActorPopulation(ctx context.Context, since time.Time) (int
 // the next grouping. Rows with an empty ID are skipped: SaveGrouping never
 // writes them, and one fed back would make the grouping emit campaign "".
 func (s *Store) CampaignIdentity(ctx context.Context) ([]CampaignAssignmentRow, map[string]string, error) {
-	assign, err := s.campaignAssignments(ctx)
+	return campaignIdentityIn(ctx, s.db)
+}
+
+func campaignIdentityIn(ctx context.Context, q campaignReader) ([]CampaignAssignmentRow, map[string]string, error) {
+	assign, err := campaignAssignmentsIn(ctx, q)
 	if err != nil {
 		return nil, nil, err
 	}
-	aliases, err := s.CampaignAliases(ctx)
+	aliases, err := campaignAliasesIn(ctx, q)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -307,8 +333,8 @@ func campaignAliasesIn(ctx context.Context, q campaignReader) (map[string]string
 	return aliases, rows.Err()
 }
 
-func (s *Store) campaignAssignments(ctx context.Context) ([]CampaignAssignmentRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT kind, value, campaign_id, seq FROM campaign_ids
+func campaignAssignmentsIn(ctx context.Context, q campaignReader) ([]CampaignAssignmentRow, error) {
+	rows, err := q.QueryContext(ctx, `SELECT kind, value, campaign_id, seq FROM campaign_ids
 WHERE campaign_id<>'' AND kind<>'' AND value<>'' ORDER BY seq`)
 	if err != nil {
 		return nil, err
@@ -326,7 +352,11 @@ WHERE campaign_id<>'' AND kind<>'' AND value<>'' ORDER BY seq`)
 }
 
 func (s *Store) CampaignEdits(ctx context.Context) ([]CampaignEditRow, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, campaign_id, action, arg, who, created_at FROM campaign_edits ORDER BY id`)
+	return campaignEditsIn(ctx, s.db)
+}
+
+func campaignEditsIn(ctx context.Context, q campaignReader) ([]CampaignEditRow, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id, campaign_id, action, arg, who, created_at FROM campaign_edits ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -342,6 +372,48 @@ func (s *Store) CampaignEdits(ctx context.Context) ([]CampaignEditRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+type CampaignGroupingInputs struct {
+	Population  int
+	Edits       []CampaignEditRow
+	Evidence    []EvidenceRow
+	Scripts     []ScriptOccRow
+	Assignments []CampaignAssignmentRow
+	Aliases     map[string]string
+}
+
+// ReadCampaignGroupingInputs takes one read snapshot for the numerator and
+// denominator of evidence commonness, with the same retention cutoff for
+// both. The cutoff applies to the last sighting, matching the whole-session
+// retention rule. Capture file reads and grouping itself happen after the
+// snapshot closes, so they do not pin a WAL reader.
+func (s *Store) ReadCampaignGroupingInputs(ctx context.Context, since time.Time) (CampaignGroupingInputs, error) {
+	var out CampaignGroupingInputs
+	if err := s.ensureArtifactsTable(); err != nil {
+		return out, err
+	}
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	if out.Population, err = cowrieActorPopulationIn(ctx, tx, since); err != nil {
+		return out, err
+	}
+	if out.Edits, err = campaignEditsIn(ctx, tx); err != nil {
+		return out, err
+	}
+	if out.Evidence, err = campaignEvidenceRowsIn(ctx, tx, since); err != nil {
+		return out, err
+	}
+	if out.Scripts, err = settledScriptRowsIn(ctx, tx, since); err != nil {
+		return out, err
+	}
+	if out.Assignments, out.Aliases, err = campaignIdentityIn(ctx, tx); err != nil {
+		return out, err
+	}
+	return out, tx.Commit()
 }
 
 // LatestCampaignEditID is the largest edit ID recorded (0 when none): one

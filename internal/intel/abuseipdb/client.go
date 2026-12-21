@@ -18,6 +18,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/networkshard/shardlure/internal/intel/intelutil"
 	"github.com/networkshard/shardlure/internal/observability"
 	"io"
 	"net/http"
@@ -106,7 +107,7 @@ func (c *Client) Submit(ctx context.Context, authKey string, rep Submission) (re
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
 	observability.StartHTTP(ctx)
-	resp, err := c.hc.Do(req)
+	resp, err := intelutil.DoProviderRequest(c.hc, req)
 	observability.HTTPResult(ctx, resp, err)
 	if err != nil {
 		return nil, safeRequestError("post", err)

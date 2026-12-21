@@ -38,7 +38,7 @@ jobs:
         run: python3 -m unittest discover -s install/geoip -v
 
       - name: Test Cowrie behavioural harness logic
-        run: python3 -m unittest scripts/test_cowrie_behaviour.py -v
+        run: python3 -m unittest scripts/test_cowrie_behaviour.py scripts/test_sensor_health.py -v
 
       - name: Test Cowrie patch compatibility
         run: bash scripts/check-cowrie-patches.sh
@@ -189,6 +189,7 @@ jobs:
           git fetch --force origin \
             "+refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
           test "$(git cat-file -t "refs/tags/${GITHUB_REF_NAME}")" = tag
+          test "$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")" = "$GITHUB_SHA"
 
       - name: Download all artifacts
         uses: actions/download-artifact@v4
@@ -200,8 +201,11 @@ jobs:
           mkdir -p release
           find artifacts -type f -name 'shardlure-linux-*' -exec cp {} release/ \;
           cp scripts/installer_safety.py release/installer_safety.py
-          # Generate SHA256 checksums so install.sh can verify integrity.
-          (cd release && sha256sum shardlure-linux-* installer_safety.py > SHA256SUMS)
+          # Package only tracked inputs at the same commit as the release.
+          git archive --format=tar.gz --output=release/cowrie-safety.tar.gz HEAD -- \
+            install/cowrie.commit install/persona/apply-patches.py install/persona/patches
+          # Generate SHA256 checksums so install.sh verifies the bundle before extracting it.
+          (cd release && sha256sum shardlure-linux-* installer_safety.py cowrie-safety.tar.gz > SHA256SUMS)
           ls -lh release/
 
       - name: Publish GitHub release

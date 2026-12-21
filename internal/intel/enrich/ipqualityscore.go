@@ -36,7 +36,7 @@ var ipqsSpec = providerSpec{
 	// other providers the key unavoidably appears in the request URL. Keep
 	// access logs for this host restricted accordingly.
 	buildReq: func(ip, key string) (string, map[string]string) {
-		return "https://ipqualityscore.com/api/json/ip/" + key + "/" + urlpkg.PathEscape(ip) + "?strictness=1",
+		return "https://ipqualityscore.com/api/json/ip/" + urlpkg.PathEscape(key) + "/" + urlpkg.PathEscape(ip) + "?strictness=1",
 			map[string]string{"Accept": "application/json"}
 	},
 	parse: parseIPQS,

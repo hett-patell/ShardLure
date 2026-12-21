@@ -40,14 +40,14 @@ func (s *Server) handleResearchArchiveIntegrity(w http.ResponseWriter, r *http.R
 			defer root.Close()
 		}
 	}
-	counts := make(map[string][4]int)
+	counts := make(map[string][len(archiveDirections)]int)
 	samples := researchTable{Title: "Archive sample", Columns: []string{"SHA-256", "Recorded bytes", "Archive time (UTC)", "ELF check", "Linked events"}}
 	for _, row := range rows {
 		if r.Context().Err() != nil {
 			return
 		}
 		status := researchArchiveIntegrity(root, row)
-		direction := archiveDirection(row)
+		direction := archiveDirection(row.Direction.Label())
 		n := counts[status]
 		n[direction]++
 		counts[status] = n
@@ -55,11 +55,16 @@ func (s *Server) handleResearchArchiveIntegrity(w http.ResponseWriter, r *http.R
 			row.SHA256, strconv.FormatInt(row.Size, 10), researchTimeCell(row.Archived), status, archiveDirections[direction],
 		}})
 	}
-	summary := researchTable{Title: "File completeness in this sample", Columns: []string{"Result", "Distinct hashes", "Upload only", "Download only", "Both", "Unknown"}}
+	summary := researchTable{Title: "File completeness in this sample", Columns: append([]string{"Result", "Distinct hashes"}, archiveDirections[:]...)}
 	for _, state := range []string{"Truncated ELF", "ELF: no truncation detected", "ELF: unreadable structure", "Not ELF", "File unavailable", "Archived size differs", "Outside inspection size limit"} {
-		n := counts[state]
-		summary.Rows = append(summary.Rows, researchRow{Cells: []string{state, strconv.Itoa(n[0] + n[1] + n[2] + n[3]),
-			strconv.Itoa(n[0]), strconv.Itoa(n[1]), strconv.Itoa(n[2]), strconv.Itoa(n[3])}})
+		cells := make([]string, len(summary.Columns))
+		total := 0
+		for i, n := range counts[state] {
+			total += n
+			cells[i+2] = strconv.Itoa(n)
+		}
+		cells[0], cells[1] = state, strconv.Itoa(total)
+		summary.Rows = append(summary.Rows, researchRow{Cells: cells})
 	}
 	wire := researchTable{Title: "Observed upload outcomes by day", Columns: []string{"Day (UTC)", "Protocol", "Outcome", "Observations"}}
 	jobs := researchTable{Title: "Archive jobs for upload events by day", Columns: []string{"Event day (UTC)", "Job state", "Reason", "Upload events"}}
@@ -72,7 +77,7 @@ func (s *Server) handleResearchArchiveIntegrity(w http.ResponseWriter, r *http.R
 	}
 	note := "Wire outcomes count only explicit observations, by UTC day (first and last day may be partial). No observation does not mean no transfer. SFTP close does not prove completion; quota and write errors are local observations, not evidence of sender disconnect. Archive jobs show current states for recorded upload events, not a join to wire outcomes."
 	if len(rows) != 0 {
-		note += fmt.Sprintf(" ELF checks cover the newest %d distinct Cowrie archive hashes in the selected window, not transfer success, hash integrity, or share eligibility. Direction comes only from exact retained event links in that sample's archive window; otherwise it is unknown.", len(rows))
+		note += fmt.Sprintf(" ELF checks cover the newest %d distinct Cowrie archive hashes in the selected window, not transfer success, hash integrity, or share eligibility. Only exact retained event links in this archive window count. Both means upload and download; Mixed includes local writes alongside another activity. Failed download attempts do not establish a source for archived bytes.", len(rows))
 	} else {
 		note += " No Cowrie archives were recorded in the selected window."
 	}
@@ -82,18 +87,24 @@ func (s *Server) handleResearchArchiveIntegrity(w http.ResponseWriter, r *http.R
 	writeResearch(w, researchResponse{Note: note, Tables: []researchTable{wire, jobs, summary, samples}})
 }
 
-var archiveDirections = [...]string{"Upload only", "Download only", "Both", "Unknown"}
+var archiveDirections = [...]string{"Upload only", "Download only", "Both", "Redirect", "Stdin", "Mixed", "Unknown"}
 
-func archiveDirection(row store.ArchiveSample) int {
-	switch {
-	case row.Upload && row.Download:
-		return 2
-	case row.Upload:
+func archiveDirection(activity string) int {
+	switch activity {
+	case "upload":
 		return 0
-	case row.Download:
+	case "download":
 		return 1
-	default:
+	case "both":
+		return 2
+	case "redirect":
 		return 3
+	case "stdin":
+		return 4
+	case "mixed":
+		return 5
+	default:
+		return 6
 	}
 }
 
@@ -123,13 +134,11 @@ func researchArchiveIntegrity(root *safefile.Root, row store.ArchiveSample) stri
 		}
 		return "Not ELF"
 	}
-	cls, err := bazaar.ClassifyFile(f)
+	truncated, malformed := bazaar.ELFStructure(f, row.Size)
 	switch {
-	case err != nil:
-		return "File unavailable"
-	case cls.Truncated:
+	case truncated:
 		return "Truncated ELF"
-	case cls.HeaderMalformed:
+	case malformed:
 		return "ELF: unreadable structure"
 	default:
 		return "ELF: no truncation detected"

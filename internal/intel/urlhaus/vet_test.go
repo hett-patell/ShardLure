@@ -12,13 +12,14 @@ var vetNow = time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
 // canonical accept case. Tests mutate one field at a time from here.
 func goodCandidate() Candidate {
 	return Candidate{
-		URL:       "http://185.7.214.3/bins/x86",
-		SHA256:    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-		SizeBytes: 45000,
-		Origin:    "quarantine_fetch",
-		Status:    "fetched",
-		FetchedAt: vetNow.Add(-1 * time.Hour),
-		FileKind:  "ELF",
+		URL:           "http://185.7.214.3/bins/x86",
+		SHA256:        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		SizeBytes:     45000,
+		Origin:        "quarantine_fetch",
+		Status:        "fetched",
+		FetchedAt:     vetNow.Add(-1 * time.Hour),
+		FileKind:      "ELF",
+		MalwareSignal: true,
 	}
 }
 
@@ -177,5 +178,16 @@ func TestSanitiseTags(t *testing.T) {
 		if got[i] != want[i] {
 			t.Errorf("tag[%d] = %q, want %q", i, got[i], want[i])
 		}
+	}
+}
+
+func TestVetRequiresMoreThanFileShape(t *testing.T) {
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	candidate := Candidate{
+		URL: "https://example.com/dummy", SHA256: strings.Repeat("a", 64), SizeBytes: 256,
+		Origin: "quarantine_fetch", Status: "fetched", FetchedAt: now.Add(-time.Hour), FileKind: "Shell script",
+	}
+	if ok, reason := Vet(candidate, now); ok || !strings.Contains(reason, "unconfirmed") {
+		t.Fatalf("known format only: eligible=%v reason=%q", ok, reason)
 	}
 }

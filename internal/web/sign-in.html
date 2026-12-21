@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en" data-theme="{{.Theme}}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in · ShardLure</title>
+<link rel="icon" href="/favicon.ico" sizes="any">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/fonts/fonts.css?v=3">
+<link rel="stylesheet" href="/themes.css?v=44">
+<style>
+  body {
+    min-height: 100vh;
+    min-height: 100svh;
+    display: grid;
+    grid-template: auto 1fr / minmax(0, 1fr);
+  }
+  .console-label {
+    margin-inline-start: auto;
+    color: var(--dim);
+    font-size: var(--fs-sm);
+  }
+  .sign-in-stage {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    place-items: center;
+    padding: clamp(1rem, 5vw, 3rem);
+    background: radial-gradient(ellipse 35rem 25rem at center, var(--stage-glow), transparent);
+  }
+  .sign-in-panel {
+    width: min(100%, 27rem);
+    padding: clamp(1.25rem, 5vw, 2rem);
+  }
+  .sign-in-heading {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+  }
+  .sign-in-heading h1 {
+    margin: 0;
+    font: 650 var(--fs-2xl)/1.15 var(--sans);
+    letter-spacing: -0.025em;
+  }
+  .sign-in-heading svg { flex: none; color: var(--dim); }
+  .sign-in-panel p {
+    margin: 6px 0 0;
+    color: var(--dim);
+    font-size: var(--fs-md);
+  }
+  .sign-in-panel form {
+    margin-top: 22px;
+    padding-top: 20px;
+    border-top: 1px solid var(--line);
+  }
+  .sign-in-panel label {
+    display: block;
+    margin-bottom: 6px;
+    font-weight: 600;
+  }
+  .sign-in-panel input, .sign-in-panel button {
+    width: 100%;
+    min-width: 0;
+    min-height: 44px;
+    padding: 9px 12px;
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+  }
+  .sign-in-panel input {
+    background: var(--bg);
+    color: var(--text);
+    font: 1rem/1.4 var(--mono);
+  }
+  .sign-in-panel button {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-top: 16px;
+    background: var(--text);
+    border-color: var(--text);
+    color: var(--bg);
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sign-in-panel button:hover {
+    background: color-mix(in srgb, var(--text) 86%, var(--bg));
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <span class="brand">
+    <svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M32 4 L54 19 L48 45 L32 60 L16 45 L10 19 Z" fill="currentColor"/><path d="M32 4 L32 60 L16 45 L10 19 Z" fill="#000" opacity="0.30"/><path d="M32 4 L10 19 L16 45 Z" fill="#000" opacity="0.16"/></svg>
+    ShardLure
+  </span>
+  <span class="console-label">Operator console</span>
+</header>
+<main class="sign-in-stage">
+  <section class="panel sign-in-panel" aria-labelledby="sign-in-title">
+    <div class="sign-in-heading">
+      <h1 id="sign-in-title">Sign in</h1>
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true" focusable="false"><rect x="5.5" y="10.5" width="13" height="10" rx="2"/><path d="M8 10.5V7a4 4 0 0 1 8 0v3.5M12 14.5v2"/></svg>
+    </div>
+    <p>Use your dashboard token to open the console.</p>
+    <form method="post" action="{{.Action}}">
+      <label for="dashboard-token">Dashboard token</label>
+      <input id="dashboard-token" name="token" type="password" autocomplete="current-password" required>
+      <button type="submit">Sign in
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M4 12h15m-6-6 6 6-6 6"/></svg>
+      </button>
+    </form>
+    {{if .Rejected}}<p role="alert">Dashboard token not accepted. Check the token and try again.</p>{{end}}
+  </section>
+</main>
+</body>
+</html>

@@ -22,10 +22,8 @@ import (
 func TestShareableOriginsMatchesVet(t *testing.T) {
 	now := time.Date(2026, 8, 12, 12, 0, 0, 0, time.UTC)
 	fresh := now.Add(-2 * 24 * time.Hour)
-	// A file with no recognised family and no malware behaviour tag: the ONLY
-	// thing that can accept it is provenance, so Vet's answer isolates exactly
-	// the origin question.
-	novel := Classification{FileKind: "Shell script", Tags: []string{"bash", "script"}}
+	// Supply a known classification to isolate the permitted origins.
+	sample := Classification{FileKind: "Shell script", Family: "RedTail"}
 
 	shareable := map[string]bool{}
 	for _, o := range ShareableOrigins() {
@@ -53,7 +51,7 @@ func TestShareableOriginsMatchesVet(t *testing.T) {
 		"quarantine_fetch", "cowrie_download", "cowrie_file_download",
 		"cowrie_tty", "manual", "", "download_something_else",
 	} {
-		accepts, reason := Vet(Candidate{SizeBytes: 4096, Origin: o, ObservedAt: fresh}, novel, now)
+		accepts, reason := Vet(Candidate{SizeBytes: 4096, Origin: o, ObservedAt: fresh}, sample, now)
 		if accepts != shareable[o] {
 			t.Errorf("origin %q: Vet accepts=%v (reason=%q) but ShareableOrigins says %v — "+
 				"a selection query built from this set would %s", o, accepts, reason, shareable[o],

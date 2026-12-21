@@ -23,7 +23,7 @@ type lookupServer struct {
 func newLookupServer(t *testing.T, reply string) *lookupServer {
 	t.Helper()
 	ls := &lookupServer{status: http.StatusOK, reply: reply}
-	ls.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	ls.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ls.hits++
 		ls.method = r.Method
 		ls.authKey = r.Header.Get("Auth-Key")

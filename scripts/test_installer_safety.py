@@ -240,7 +240,7 @@ class InstallerSafetyTests(unittest.TestCase):
                          "var/lib/cowrie/ssh_host_ed25519_key": "fresh key", "var/lib/cowrie/fs.pickle": "new"})
         inode = (old / "var/log/cowrie/cowrie.json").stat().st_ino
         moved = []
-        safety.carry_cowrie_state(old, new, user, moved)
+        safety.carry_cowrie_state(old, new, user, moved, identities=(old.stat(), new.stat()))
         self.assertEqual((new / "var/log/cowrie/cowrie.json").stat().st_ino, inode)
         carried = {rel: (new / rel).read_text() for rel in (
             "var/log/cowrie/cowrie.json.2026-11-25", "var/lib/cowrie/downloads/sample", "var/lib/cowrie/tty/t1",
@@ -252,7 +252,7 @@ class InstallerSafetyTests(unittest.TestCase):
             "var/lib/cowrie/ssh_host_ed25519_key": "old key",
             # Not state: the new tree's own placeholder, config and filesystem stay.
             "var/log/cowrie/.gitignore": "new", "etc/cowrie.cfg": "new", "var/lib/cowrie/fs.pickle": "new"})
-        safety.return_cowrie_state(old, new, user, moved)
+        safety.return_cowrie_state(old, new, user, moved, identities=(old.stat(), new.stat()))
         self.assertEqual(moved, [])
         self.assertEqual((old / "var/log/cowrie/cowrie.json").stat().st_ino, inode)
         self.assertEqual((old / "var/lib/cowrie/ssh_host_ed25519_key").read_text(), "old key")
@@ -266,12 +266,12 @@ class InstallerSafetyTests(unittest.TestCase):
         (old / "etc").mkdir(parents=True)
         (old / "etc/userdb.txt").symlink_to(outside / "shadow")
         new.mkdir()
-        safety.carry_cowrie_state(old, new, user, [])
+        safety.carry_cowrie_state(old, new, user, [], identities=(old.stat(), new.stat()))
         self.assertFalse((new / "etc/userdb.txt").exists())
         (old / "var/log").mkdir(parents=True)
         (old / "var/log/cowrie").symlink_to(outside, target_is_directory=True)
         with self.assertRaises(OSError):
-            safety.carry_cowrie_state(old, new, user, [])
+            safety.carry_cowrie_state(old, new, user, [], identities=(old.stat(), new.stat()))
         self.assertEqual(sorted(p.name for p in outside.iterdir()), ["shadow"])
         self.assertFalse((new / "var/log/cowrie/shadow").exists())
 

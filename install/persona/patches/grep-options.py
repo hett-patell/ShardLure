@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-r"""Patch cowrie/commands/fs.py: GNU grep options, pattern dialects, exit status
+r"""Patch cowrie/commands/grep.py: GNU grep options, pattern dialects, exit status
 and a regex time budget.
 
 WHY (payload-yield Phase B Task 4; factsheet-phaseB 2 ARCH/CPUS/GPU, 3 #19):
@@ -10,17 +10,13 @@ arch fallback and `grep -c "^processor"` for its cpus fallback; each answer
 was a cheap honeypot tell. (History: this patch superseded
 grep-case-insensitive.py, whose anchor v3.1.1 refactored away.)
 
-The pinned v3.1.8 fixed those three (-i 05d8fbb1, -c fad93f32, -q and exit
-status 2 9388a335), but its grep still
-  - compiles the pattern as Python re after os.path.basename() and dropping
+Cowrie v3.1.8 fixed those three (-i 05d8fbb1, -c fad93f32, -q and exit
+status 2 9388a335). v3.1.12 bounds regex work but still
+  - compiles the pattern after os.path.basename() and dropping
     every '"': no BRE (`grep "model name\|Hardware"` matches nothing), no -E
     or -F dialect;
   - ignores -v -l -L -o -n -w -x -H -s -e -f, and takes -h as "print usage";
-  - answers usage errors with a BSD usage text;
-  - has no time budget: `printf 'a...a!\n' | grep -E '(a+)+$'` (40 `a`s) held
-    stock v3.1.8's single reactor thread at 100 % CPU for more than 13
-    minutes, freezing every session, until the process was killed.
-So the patch is an availability fix as much as a fidelity one.
+  - answers usage errors with a BSD usage text.
 
 It replaces the whole Command_grep class (plus a pattern translator and the
 budget ahead of it) with one that follows GNU grep 3.7 (ubuntu:22.04),
@@ -38,7 +34,7 @@ checked line by line against the real binary:
   exit status 0 selected / 1 none / 2 on any error, unless -q selected a line
   GNU's usage errors on stderr with exit 2
 Pattern dialects: the default BRE (`\|` `\(` `\{` `\+` `\?` are operators,
-the bare forms literals), -E ERE, -F fixed strings, -P as Python re. POSIX
+the bare forms literals), -E ERE, -F fixed strings, -P as raw regex. POSIX
 bracket classes, `\<` `\>` `\w` `\s` and back-references are translated, and
 invalid patterns get regcomp's messages ("Unmatched ( or \(",
 "Trailing backslash", ...).
@@ -51,16 +47,15 @@ long options and the stdin path (lines through lineReceived, then the exec
 channel's stdin log via stdin_log_contents() at EOF). Not emulated: -r,
 -A/-B/-C context, -NUM, -z, binary-file detection, colour output, egrep and
 fgrep as -E/-F (Cowrie registers both names on this class and does not pass
-the invoked name). Matching is still Python's backtracking re, not GNU's DFA,
-so each grep gets GREP_BUDGET_SECONDS of matching under SIGALRM and then
-finishes as if nothing more was selected. Nothing attacker-supplied is
-executed; the pattern only ever reaches re.compile.
+the invoked name). All dialects share Cowrie v3.1.12's MatchBudget (pattern
+length, repeat expansion and matching time). A separate SIGALRM also bounds
+translation, compilation and scanning where available.
 """
 
 import sys
 from pathlib import Path
 
-# v3.1.8's Command_grep, from the class line to its first registration.
+# v3.1.12's Command_grep, from the class line to its first registration.
 OLD = r'''class Command_grep(HoneyPotCommand):
     """
     grep command
@@ -103,12 +98,12 @@ OLD = r'''class Command_grep(HoneyPotCommand):
         else:
             self.write(f"{count}\n")
 
-    def compile_match(self, match: str) -> re.Pattern[bytes]:
+    def compile_match(self, match: str) -> matching.Pattern[bytes]:
         bmatch = os.path.basename(match).replace('"', "").encode("utf8")
-        flags = re.NOFLAG
+        flags = 0
         if self.ignore_case:
-            flags = re.IGNORECASE
-        return re.compile(bmatch, flags)
+            flags = matching.IGNORECASE
+        return self.budget.compile(bmatch, flags)
 
     def grep_application(self, contents: bytes, match: str) -> int:
         """Print the lines of contents that match; return how many matched."""
@@ -142,6 +137,7 @@ OLD = r'''class Command_grep(HoneyPotCommand):
         self.writeBytes(b"\t[--null] [pattern] [file ...]\n")
 
     def start(self) -> None:
+        self.budget = matching.MatchBudget()
         if not self.args:
             self.help()
             self.exit(2)
@@ -200,7 +196,7 @@ OLD = r'''class Command_grep(HoneyPotCommand):
         # one is reported once rather than per file or per line of stdin.
         try:
             self.compile_match(self.match)
-        except re.error:
+        except matching.error:
             self.errorWrite("grep: Invalid regular expression\n")
             self.exit(2)
             return
@@ -260,15 +256,13 @@ OLD = r'''class Command_grep(HoneyPotCommand):
 commands["/bin/grep"] = Command_grep
 '''
 
-NEW = r'''import signal as _grep_signal
+NEW = r'''import re
+import signal as _grep_signal
 import threading as _grep_threading
 import time as _grep_time
 
-# ShardLure persona (grep-options.py): a time budget per grep. Python's re
-# backtracks; GNU grep's DFA does not. `printf 'aaa...a!' | grep -E '(a+)+$'`
-# (40 bytes) would otherwise hold Cowrie's single reactor thread for hours:
-# every session, and the JSON log ShardLure ingests, would freeze. CPython's
-# sre checks for pending signals while it matches, so a SIGALRM interrupts it.
+# ShardLure persona (grep-options.py): bound translation and scanning too.
+# Cowrie's MatchBudget always applies, even if SIGALRM is unavailable.
 # The rule is upstream's bashparse _parse_alarm: only on the main thread, only
 # while SIGALRM has its default handler and no real-time alarm is pending,
 # always disarmed and the handler restored before returning.
@@ -418,7 +412,7 @@ def grep_translate(pattern: str, extended: bool, group_base: int = 0) -> tuple[s
         if end < 0:
             return None, i
         body = pattern[i:end]
-        m = re.fullmatch(r"(\d*)(,?)(\d*)", body)
+        m = re.fullmatch(r"(\d*)(?:(,)(\d*))?", body)
         if not m or (not m.group(1) and not m.group(3) and not m.group(2)):
             return None, i
         lo = int(m.group(1) or 0)
@@ -680,11 +674,9 @@ class Command_grep(HoneyPotCommand):
     grep command
 
     ShardLure persona (grep-options.py): GNU grep 3.7's options, pattern
-    dialects (BRE, -E, -F, -P as Python re), exit status (0 selected, 1
-    none, 2 error unless -q selected a line), usage errors and a matching
-    time budget. Stock v3.1.8 honours -i -q -c but compiles every pattern
-    as Python re, ignores -v -l -o -n -w -x -H -e -f, and lets one
-    backtracking pattern freeze the reactor.
+    dialects (BRE, -E, -F, -P as raw regex), exit status (0 selected, 1
+    none, 2 error unless -q selected a line) and usage errors. Preserve
+    Cowrie's shared compilation and matching limits across all inputs.
     """
 
     consumes_stdin = True
@@ -727,11 +719,12 @@ class Command_grep(HoneyPotCommand):
         if not self.no_messages:
             self.errorWrite(message)
 
-    def compile_match(self, match: str) -> re.Pattern[bytes]:
-        """The selected dialect, translated to Python re; raises
-        GrepPatternError (GNU's message) or re.error."""
+    def compile_match(self, match: str) -> matching.Pattern[bytes]:
+        """Bound both the raw patterns and the translated expression."""
         if self.match_nothing:
-            return re.compile(b"(?!)")
+            return self.budget.compile(b"(?!)")
+        if len(match) > self.budget.characters:
+            raise GrepPatternError(matching.TOO_BIG)
         parts: list[str] = []
         groups = 0
         # PATTERNS can hold several patterns separated by newlines (repeated
@@ -750,7 +743,8 @@ class Command_grep(HoneyPotCommand):
             regex = f"^(?:{regex})$"
         elif self.whole == "-w":
             regex = rf"(?<!\w)(?:{regex})(?!\w)"
-        return re.compile(regex.encode("utf8"), re.IGNORECASE if self.ignore_case else 0)
+        flags = matching.IGNORECASE if self.ignore_case else 0
+        return self.budget.compile(regex.encode("utf8", "surrogateescape"), flags)
 
     def grep_application(self, contents: bytes, match: str, label: str | None = None) -> None:
         """One whole input: its lines, then its -c count or -L name."""
@@ -764,7 +758,7 @@ class Command_grep(HoneyPotCommand):
         if self.timed_out:
             return False
         if not grep_alarm_usable():
-            fn()  # another component owns SIGALRM: unbounded, as upstream
+            fn()  # Cowrie's MatchBudget still applies
             return True
         if self.budget_left <= 0:
             return self.grep_timeout()
@@ -798,11 +792,6 @@ class Command_grep(HoneyPotCommand):
     def grep_lines(self, contents: bytes, match: str, label: str) -> None:
         if (self.quiet and self.matched) or self.timed_out:
             return
-        if getattr(self, "matcher", None) is None:
-            compiled: list[re.Pattern[bytes]] = []
-            if not self.grep_bounded(lambda: compiled.append(self.compile_match(match))):
-                return
-            self.matcher = compiled[0]
         lines = contents.split(b"\n")
         if lines[-1] == b"":
             # The newline ends the last line; it does not start an empty one
@@ -824,7 +813,12 @@ class Command_grep(HoneyPotCommand):
                 break
             if self.max_count is not None and self.match_count >= self.max_count:
                 break
-            if bool(matcher.search(line)) == self.invert:
+            found = matcher.search(line)
+            if found is None and self.budget.remaining <= 0:
+                # Exhaustion is not a negative match for -v.
+                self.timed_out = True
+                break
+            if bool(found) == self.invert:
                 continue
             self.matched = True
             self.match_count += 1
@@ -911,6 +905,7 @@ class Command_grep(HoneyPotCommand):
         return out
 
     def start(self) -> None:
+        self.budget = matching.MatchBudget()
         if not self.args:
             self.help()
             self.exit(2)
@@ -931,6 +926,7 @@ class Command_grep(HoneyPotCommand):
         with_filename: bool | None = None
         patterns: list[str] = []
         from_file = False
+        pattern_bytes = 0
         for opt, arg in optlist:
             if opt.startswith("--"):
                 opt = GREP_LONGOPTS.get(opt[2:] + "=", GREP_LONGOPTS.get(opt[2:], opt))
@@ -943,7 +939,7 @@ class Command_grep(HoneyPotCommand):
                 try:
                     if self.fs.isdir(path):
                         raise IsADirectoryError
-                    text = self.fs.file_contents(path).decode("utf8", "surrogateescape")
+                    data = self.fs.file_contents(path)
                 except IsADirectoryError:
                     self.errorWrite(f"grep: {arg}: Is a directory\n")
                     self.exit(2)
@@ -952,9 +948,16 @@ class Command_grep(HoneyPotCommand):
                     self.errorWrite(f"grep: {arg}: No such file or directory\n")
                     self.exit(2)
                     return
+                # Bound repeated -f reads before decoding or splitting into
+                # potentially millions of empty patterns.
+                pattern_bytes += len(data) - int(data.endswith(b"\n"))
+                if pattern_bytes > self.budget.characters:
+                    self.errorWrite(f"grep: {matching.TOO_BIG}\n")
+                    self.exit(2)
+                    return
                 from_file = True
-                patterns.extend(text[:-1].split("\n") if text.endswith("\n") else
-                                text.split("\n") if text else [])
+                if data:
+                    patterns.append(data.removesuffix(b"\n").decode("utf8", "surrogateescape"))
             elif opt in ("-E", "-F", "-G", "-P"):
                 self.dialect = opt
             elif opt in ("-w", "-x"):
@@ -1028,20 +1031,21 @@ class Command_grep(HoneyPotCommand):
 
         # grep validates the pattern before it reads any input, so a malformed
         # one is reported once rather than per file or per line of stdin.
+        def prepare_matcher() -> None:
+            self.matcher = self.compile_match(self.match)
+
         try:
-            compiled: list[re.Pattern[bytes]] = []
-            if not self.grep_bounded(lambda: compiled.append(self.compile_match(self.match))):
+            if not self.grep_bounded(prepare_matcher):
                 # Only a pathological pattern gets here; GNU's own answer to
                 # a regex it cannot build is this message.
                 self.errorWrite("grep: memory exhausted\n")
                 self.exit(2)
                 return
-            self.matcher = compiled[0]
         except GrepPatternError as err:
             self.errorWrite(f"grep: {err}\n")
             self.exit(2)
             return
-        except (re.error, RecursionError, OverflowError):
+        except (matching.error, RecursionError, OverflowError, ValueError):
             self.errorWrite("grep: Invalid regular expression\n")
             self.exit(2)
             return
@@ -1103,7 +1107,7 @@ def main() -> int:
             or (len(args) == 2 and args[1] != "--check")):
         print(f"usage: {Path(sys.argv[0]).name} COWRIE_HOME [--check]", file=sys.stderr)
         return 2
-    path = Path(args[0]) / "src/cowrie/commands/fs.py"
+    path = Path(args[0]) / "src/cowrie/commands/grep.py"
     content = path.read_text(encoding="utf-8")
     old, new = content.count(OLD), content.count(NEW)
     if (old, new) == (0, 1):

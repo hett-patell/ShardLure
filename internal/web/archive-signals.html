@@ -1,0 +1,49 @@
+<details class="panel" id="archive-signals-panel" style="grid-column:1/-1;overflow-wrap:anywhere">
+  <summary>Local archive alerts</summary>
+  <p>Up to 20 alerts from the latest 256 verified Cowrie archives. First hash means the earliest record for those bytes in the retained Cowrie archive, not a malware verdict. A normal SFTP close with archived bytes does not establish the sender’s intended file length.</p>
+  <button type="button" id="archive-alert-refresh">Refresh alerts</button>
+  <p id="archive-alert-state" role="status" aria-atomic="true">Open to load alerts. No external notifications are sent.</p>
+  <ol id="archive-alert-list"></ol>
+</details>
+<script>
+(() => {
+  const panel = document.getElementById('archive-signals-panel');
+  const state = document.getElementById('archive-alert-state');
+  const list = document.getElementById('archive-alert-list');
+  const button = document.getElementById('archive-alert-refresh');
+  let busy = false;
+  async function refresh() {
+    if (!panel.open || busy) return;
+    busy = true;
+    button.disabled = true;
+    state.textContent = 'Loading archive alerts…';
+    try {
+      const res = await fetch('/api/archive-signals', {credentials:'same-origin',cache:'no-store',
+        headers:{'X-ShardLure-Request':'1'},signal:AbortSignal.timeout(10000)});
+      if ([401,403,404].includes(res.status)) {
+        list.replaceChildren(); state.textContent = 'Archive alerts are unavailable.'; panel.hidden = true; return;
+      }
+      if (!res.ok) throw new Error();
+      const data = await res.json();
+      const items = data.signals.map(row => {
+        const li = document.createElement('li');
+        const tags = [];
+        if (row.closedSftp) tags.push('SFTP handle closed · bytes archived');
+        if (row.firstHash) tags.push('First archived hash');
+        li.textContent = tags.join(' / ') + ' · ' + new Date(row.archivedAt).toISOString() +
+          ' · ' + row.sizeBytes + ' bytes · SHA-256 ' + row.sha256;
+        return li;
+      });
+      list.replaceChildren(...items);
+      state.textContent = items.length ? 'Updated ' + new Date().toISOString() : 'No alerts in the recent archive window.';
+    } catch {
+      list.replaceChildren();
+      state.textContent = 'Could not load alerts. Try Refresh.';
+    } finally {
+      button.disabled = false; busy = false;
+    }
+  }
+  panel.addEventListener('toggle', refresh);
+  button.addEventListener('click', refresh);
+})();
+</script>

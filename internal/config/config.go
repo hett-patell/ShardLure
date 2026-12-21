@@ -13,6 +13,9 @@ import (
 type Config struct {
 	Observability struct {
 		MinFreeBytes int64 `yaml:"min_free_bytes"`
+		// ListenerHealth is opt-in; only live ingesters on managed Linux
+		// hosts sample local Cowrie binds. No network probes or elevation.
+		ListenerHealth bool `yaml:"listener_health"`
 	} `yaml:"observability"`
 	DataDir string `yaml:"data_dir"`
 
@@ -41,13 +44,26 @@ type Config struct {
 	Cowrie struct {
 		Home    string `yaml:"home"`
 		JSONLog string `yaml:"json_log"`
-		// Unit is the systemd unit running Cowrie. Read-only: it is used solely
-		// to report the honeypot's uptime on the dashboard (systemctl show
-		// ActiveEnterTimestamp). ShardLure never starts/stops/reconfigures it —
-		// the two units stay independent, with the JSON log as their only data
-		// contract. Empty disables the uptime readout.
+		// Unit names the sibling Cowrie service for read-only uptime, configured
+		// listeners, and optional listener-health observations. It is never
+		// started, stopped, or reconfigured. An empty name disables these reads.
 		Unit string `yaml:"unit"`
 	} `yaml:"cowrie"`
+
+	// A single opt-in defensive tripwire. Labels are local display text;
+	// the provider token ID and separate receipt secret never enter YAML.
+	Canary struct {
+		Enabled bool   `yaml:"enabled"`
+		Kind    string `yaml:"kind"` // omitted is the original HTTP token
+		Sensor  string `yaml:"sensor"`
+		Decoy   string `yaml:"decoy"`
+	} `yaml:"canary"`
+
+	DecoyAI struct {
+		Enabled bool   `yaml:"enabled"`
+		Sensor  string `yaml:"sensor"`
+		Decoy   string `yaml:"decoy"`
+	} `yaml:"decoy_ai"`
 
 	Capture struct {
 		Enabled         bool   `yaml:"enabled"`

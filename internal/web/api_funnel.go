@@ -27,8 +27,16 @@ type funnelDirectionJSON struct {
 }
 
 type funnelTransferJSON struct {
-	Uploads   funnelDirectionJSON `json:"uploads"`
-	Downloads funnelDirectionJSON `json:"downloads"`
+	Uploads         funnelDirectionJSON `json:"uploads"`
+	Downloads       funnelDirectionJSON `json:"downloads"`
+	FailedDownloads int64               `json:"failedDownloads"` // subset of downloads.events, not archive failures
+}
+
+type funnelFileJSON struct {
+	Redirects     int64 `json:"redirects"`
+	Stdin         int64 `json:"stdin"`
+	Unknown       int64 `json:"unknown"`
+	TTYRecordings int64 `json:"ttyRecordings"`
 }
 
 // funnelActivityJSON counts session activity separately from the funnel
@@ -47,14 +55,16 @@ type funnelActivityJSON struct {
 type funnelTelemetryJSON struct {
 	Activity  funnelActivityJSON `json:"activity"`
 	Transfers funnelTransferJSON `json:"transfers"`
+	Files     funnelFileJSON     `json:"files"`
 }
 
 type funnelJSON struct {
-	Available bool                `json:"available"`
-	At        string              `json:"at,omitempty"`
-	Stages    []funnelStageJSON   `json:"stages"`
-	Day       funnelTelemetryJSON `json:"day"`
-	Week      funnelTelemetryJSON `json:"week"`
+	Available      bool                `json:"available"`
+	At             string              `json:"at,omitempty"`
+	Stages         []funnelStageJSON   `json:"stages"`
+	TransferSignal *funnelStageJSON    `json:"transferSignal,omitempty"`
+	Day            funnelTelemetryJSON `json:"day"`
+	Week           funnelTelemetryJSON `json:"week"`
 }
 
 func funnelTelemetry(w observability.FunnelWindow) funnelTelemetryJSON {
@@ -81,6 +91,13 @@ func funnelTelemetry(w observability.FunnelWindow) funnelTelemetryJSON {
 				Rejected:       w.DownloadRejected,
 				ArchivedHashes: w.DownloadHashes,
 			},
+			FailedDownloads: w.FailedDownloads,
+		},
+		Files: funnelFileJSON{
+			Redirects:     w.RedirectEvents,
+			Stdin:         w.StdinEvents,
+			Unknown:       w.UnknownFileEvents,
+			TTYRecordings: w.TTYRecordings,
 		},
 	}
 }
@@ -101,11 +118,24 @@ func (s *Server) handleIntelFunnel(w http.ResponseWriter, r *http.Request) {
 			out.Available = f.Available(snap.At)
 			out.At = f.At.UTC().Format(time.RFC3339)
 			out.Day, out.Week = funnelTelemetry(f.Day), funnelTelemetry(f.Week)
-			day, week := f.Day.Stages(), f.Week.Stages()
-			for i := range day {
-				out.Stages = append(out.Stages, funnelStageJSON{Stage: day[i].Name, Day: day[i].N, Week: week[i].N})
-			}
+			out.Stages, out.TransferSignal = splitFunnelStages(f.Day.Stages(), f.Week.Stages())
 		}
 	}
 	_ = json.NewEncoder(w).Encode(out)
+}
+
+// Preserve the historical HTTP stages contract; this classifier is new
+// telemetry rather than a replacement for download_attempt's old meaning.
+func splitFunnelStages(day, week []observability.FunnelStage) ([]funnelStageJSON, *funnelStageJSON) {
+	out := make([]funnelStageJSON, 0, len(day))
+	var signal *funnelStageJSON
+	for i := range day {
+		stage := funnelStageJSON{Stage: day[i].Name, Day: day[i].N, Week: week[i].N}
+		if stage.Stage == "transfer_signal" {
+			signal = &stage
+			continue
+		}
+		out = append(out, stage)
+	}
+	return out, signal
 }

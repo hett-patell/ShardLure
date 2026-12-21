@@ -25,7 +25,7 @@ func TestUploadSuccess(t *testing.T) {
 		gotFile     []byte
 		gotJSONBlob map[string]interface{}
 	)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Auth-Key")
 		gotMethod = r.Method
 		mt, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -98,7 +98,7 @@ func TestUploadSuccess(t *testing.T) {
 // classified as accepted (so the caller records the upload and stops
 // retrying it).
 func TestUploadDuplicate(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(`{"query_status": "file_already_known"}`))
 	}))
 	defer srv.Close()
@@ -137,7 +137,7 @@ func TestUploadSemanticStatuses(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_ = json.NewEncoder(w).Encode(map[string]string{"query_status": tt.status})
 			}))
 			defer srv.Close()
@@ -185,7 +185,7 @@ func TestUploadSemanticStatuses(t *testing.T) {
 // httptest server is fine — it should never receive the request.
 func TestUploadNoAPIKey(t *testing.T) {
 	got := false
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = true
 	}))
 	defer srv.Close()
@@ -203,7 +203,7 @@ func TestUploadNoAPIKey(t *testing.T) {
 // swallowing them. abuse.ch returns 200 for semantic errors so 5xx
 // is unambiguous: their endpoint is down or rate-limiting us.
 func TestUploadHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "provider-token-secret", http.StatusServiceUnavailable)
 	}))
 	defer srv.Close()
@@ -221,7 +221,7 @@ func TestUploadHTTPError(t *testing.T) {
 }
 
 func TestUploadRejectsMalformedSuccessResponseWithoutBody(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("provider-token-secret"))
 	}))
 	defer srv.Close()
@@ -239,7 +239,7 @@ func TestUploadRejectsMalformedSuccessResponseWithoutBody(t *testing.T) {
 }
 
 func TestUploadSanitizesUnknownSemanticStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("{\"query_status\":\"future_status_with_token-secret\"}"))
 	}))
 	defer srv.Close()
@@ -286,7 +286,7 @@ func TestUploadResponseSizeBoundary(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			body := valid + strings.Repeat(" ", tc.size-len(valid))
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte(body))
 			}))
 			defer srv.Close()

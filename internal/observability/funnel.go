@@ -14,18 +14,22 @@ import (
 // stays unchanged.
 type FunnelWindow struct {
 	Connected, AuthFailed, LoggedIn, RanCommands, Tunnel, DownloadAttempt int64
+	TransferSignals                                                       int64
 	Captured, NewPayloads                                                 int64
 	SharedBazaar, SharedURLhaus, SharedThreatFox                          int64
 
 	// Cowrie file events in the window, classified by direction and capture
 	// outcome. Pending includes untracked events (no capture job) plus
 	// pending/retry/leased jobs; Rejected groups rejected and failed jobs.
-	UploadEvents, DownloadEvents                        int64
+	UploadEvents, DownloadEvents, FailedDownloads       int64
 	UploadArchived, UploadPending, UploadRejected       int64
 	DownloadArchived, DownloadPending, DownloadRejected int64
 
 	// Distinct non-empty actual result hashes among archived jobs only.
 	UploadHashes, DownloadHashes int64
+
+	// File events without a network transfer and archived TTY recordings.
+	RedirectEvents, StdinEvents, UnknownFileEvents, TTYRecordings int64
 }
 
 // FunnelStage is one fixed, ordered stage name and its count. Names are
@@ -41,6 +45,7 @@ func (w FunnelWindow) Stages() []FunnelStage {
 		{"connected", w.Connected}, {"logged_in", w.LoggedIn}, {"ran_commands", w.RanCommands},
 		{"download_attempt", w.DownloadAttempt}, {"captured", w.Captured}, {"new_payloads", w.NewPayloads},
 		{"shared_bazaar", w.SharedBazaar}, {"shared_urlhaus", w.SharedURLhaus}, {"shared_threatfox", w.SharedThreatFox},
+		{"transfer_signal", w.TransferSignals},
 	}
 }
 

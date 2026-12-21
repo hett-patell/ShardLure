@@ -19,13 +19,7 @@ import (
 	"github.com/networkshard/shardlure/pkg/models"
 )
 
-func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing.T) {
-	s := newIntelTestServer(t, nil)
-	s.evidenceDir = t.TempDir()
-	dir := filepath.Join(s.evidenceDir, "cowrie")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
+func archiveELFFixture() []byte {
 	header := make([]byte, 256)
 	copy(header, []byte{0x7f, 'E', 'L', 'F', 2, 1, 1})
 	binary.LittleEndian.PutUint16(header[16:], 2)
@@ -38,6 +32,17 @@ func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing
 	binary.LittleEndian.PutUint32(header[64:], 1) // PT_LOAD
 	binary.LittleEndian.PutUint64(header[96:], 256)
 	binary.LittleEndian.PutUint64(header[104:], 256)
+	return header
+}
+
+func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing.T) {
+	s := newIntelTestServer(t, nil)
+	s.evidenceDir = t.TempDir()
+	dir := filepath.Join(s.evidenceDir, "cowrie")
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	header := archiveELFFixture()
 
 	hash := func(char string) string { return strings.Repeat(char, 64) }
 	put := func(name string, blob []byte) {
@@ -54,16 +59,21 @@ func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing
 		t.Fatal(err)
 	}
 	now := time.Now().UTC()
-	recordEvent := func(kind models.EventKind) int64 {
+	recordEvent := func(kind models.EventKind, raw string) int64 {
 		t.Helper()
-		e := &models.Event{TS: now, Source: models.SourceCowrie, Kind: kind, SessionID: "same-session"}
+		e := &models.Event{TS: now, Source: models.SourceCowrie, Kind: kind, SessionID: "same-session", Raw: raw}
 		if err := s.st.InsertEvent(e); err != nil {
 			t.Fatal(err)
 		}
 		return e.ID
 	}
-	up, down := recordEvent(models.KindFileUp), recordEvent(models.KindFileDown)
-	upOnly, downOnly := recordEvent(models.KindFileUp), recordEvent(models.KindFileDown)
+	const upload = `{"eventid":"cowrie.session.file_upload","filename":"sample","url":"/tmp/sample"}`
+	const download = `{"eventid":"cowrie.session.file_download","url":"http://files.invalid/sample"}`
+	const redirect = `{"eventid":"cowrie.session.file_download","message":"Saved redir contents with SHA-256: abcd","destfile":"/tmp/sample"}`
+	const stdin = `{"eventid":"cowrie.session.file_download","message":"Saved stdin contents with SHA-256: abcd","destfile":""}`
+	const failed = `{"eventid":"cowrie.session.file_download.failed","url":"http://files.invalid/missing"}`
+	up, down := recordEvent(models.KindFileUp, upload), recordEvent(models.KindFileDown, download)
+	upOnly, downOnly := recordEvent(models.KindFileUp, upload), recordEvent(models.KindFileDown, download)
 	for _, input := range []struct {
 		key, url string
 		size     int64
@@ -75,6 +85,12 @@ func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing
 		{"d", fmt.Sprintf("cowrie-event:%d-extra", up), 200},
 		{"e", "cowrie-event:999", 256},
 		{"f", "cowrie-event:1000", 256},
+		{"0", fmt.Sprintf("cowrie-event:%d", recordEvent(models.KindFileDown, redirect)), 256},
+		{"1", fmt.Sprintf("cowrie-event:%d", recordEvent(models.KindFileDown, stdin)), 256},
+		{"2", fmt.Sprintf("cowrie-event:%d", recordEvent(models.KindFileDown, redirect)), 256},
+		{"2", fmt.Sprintf("cowrie-event:%d", recordEvent(models.KindFileUp, upload)), 256},
+		{"3", fmt.Sprintf("cowrie-event:%d", recordEvent(models.KindFileDown, failed)), 256},
+		{"4", fmt.Sprintf("cowrie-event:%d", recordEvent(models.KindFileDown, `{"eventid":`)), 256},
 	} {
 		if err := s.st.RecordArtifact(store.Artifact{URL: input.url, SHA256: hash(input.key), LocalPath: "/must/not/echo/this", SizeBytes: input.size, Origin: "cowrie_file_download", Status: "fetched"}); err != nil {
 			t.Fatal(err)
@@ -85,8 +101,9 @@ func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || strings.Contains(rec.Body.String(), "/must/not") {
 		t.Fatalf("response: %d %s", rec.Code, rec.Body)
 	}
-	audit := findResearchTable(t, decodeResearch(t, rec), "Archive sample")
-	if len(audit.Rows) != 6 {
+	data := decodeResearch(t, rec)
+	audit := findResearchTable(t, data, "Archive sample")
+	if len(audit.Rows) != 11 {
 		t.Fatalf("archive sample counted duplicate or skipped records: %+v", audit.Rows)
 	}
 	got := map[string][2]string{}
@@ -100,10 +117,30 @@ func TestResearchArchiveIntegrityDeduplicatesAndDoesNotFollowSymlinks(t *testing
 		"d": {"Archived size differs", "Unknown"},
 		"e": {"File unavailable", "Unknown"},
 		"f": {"File unavailable", "Unknown"},
+		"0": {"File unavailable", "Redirect"},
+		"1": {"File unavailable", "Stdin"},
+		"2": {"File unavailable", "Mixed"},
+		"3": {"File unavailable", "Unknown"},
+		"4": {"File unavailable", "Unknown"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("archive classifications and links = %v, want %v", got, want)
 	}
+	summary := findResearchTable(t, data, "File completeness in this sample")
+	for _, row := range summary.Rows {
+		if row.Cells[0] == "File unavailable" {
+			counts := map[string]string{}
+			for i, col := range summary.Columns[1:] {
+				counts[col] = row.Cells[i+1]
+			}
+			want := map[string]string{"Distinct hashes": "7", "Upload only": "0", "Download only": "0", "Both": "0", "Redirect": "1", "Stdin": "1", "Mixed": "1", "Unknown": "4"}
+			if !reflect.DeepEqual(counts, want) {
+				t.Fatalf("archive summary = %v, want %v", counts, want)
+			}
+			return
+		}
+	}
+	t.Fatal("missing File unavailable row")
 }
 
 func TestResearchSensorVariantsCompareVettedYieldOnlyForMeasuredOverlap(t *testing.T) {

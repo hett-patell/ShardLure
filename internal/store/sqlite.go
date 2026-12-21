@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/networkshard/shardlure/pkg/models"
@@ -57,24 +58,25 @@ type Store struct {
 	// research_coverage is a small optional operational series, created on the
 	// first recorder write rather than by a migration rung: an unchanged
 	// deployment never pays DDL on Open, and old snapshots stay valid.
-	onceResearchCoverage sync.Once
+	researchCoverageReady atomic.Bool // cache only a successful, committed schema
+	listenerHealthReady   atomic.Bool
 	// Decoy evidence is an optional side channel installed only with the
 	// explicit Cowrie instrumentation; create its table on first use too.
-	onceDecoy sync.Once
+	onceDecoy        sync.Once
+	canaryTableReady atomic.Bool // true only after a committed schema is visible
 	// errs from the once-bodies, so a failed creation still surfaces.
-	errArtifacts        error
-	errEnrich           error
-	errBazaar           error
-	errTTY              error
-	errSessHASSH        error
-	errSessMeta         error
-	errAbuseReport      error
-	errURLhaus          error
-	errThreatFox        error
-	errPayloadIntel     error
-	errFileCapture      error
-	errResearchCoverage error
-	errDecoy            error
+	errArtifacts    error
+	errEnrich       error
+	errBazaar       error
+	errTTY          error
+	errSessHASSH    error
+	errSessMeta     error
+	errAbuseReport  error
+	errURLhaus      error
+	errThreatFox    error
+	errPayloadIntel error
+	errFileCapture  error
+	errDecoy        error
 
 	// getCampaignAfterSummary, when set (tests only, on the test's own
 	// Store), runs between GetCampaign's summary read and its member reads,
@@ -99,6 +101,12 @@ type sqlQueryer interface {
 	Query(query string, args ...any) (*sql.Rows, error)
 }
 
+// latestSchemaVersion is the newest migration supported by the live store and
+// by portable snapshots. Advance both together by updating this constant.
+const latestSchemaVersion = 31
+
+var ErrDatabaseSchema = errors.New("database schema is newer than this binary; use a compatible binary or restore a pre-upgrade backup")
+
 func Open(path string) (*Store, error) {
 	return openWithOwnerCheck(path, CheckDatabaseOwner)
 }
@@ -116,6 +124,12 @@ func openWithOwnerCheck(path string, checkOwner func(string) error) (*Store, err
 		return nil, ErrDatabaseAccess
 	}
 	if err := checkOwner(path); err != nil {
+		return nil, err
+	}
+	// Do this on a read-only connection before switching journal modes, running
+	// DDL or chmodding paths. A normal read sees committed schema stamps in WAL;
+	// an immutable open must not be used here because it ignores live WAL.
+	if err := checkLiveSchemaVersion(path); err != nil {
 		return nil, err
 	}
 	dsn, err := sqliteFileURI(path, url.Values{"_pragma": []string{"journal_mode(WAL)", "busy_timeout(5000)"}})
@@ -170,6 +184,38 @@ func openWithOwnerCheck(path string, checkOwner func(string) error) (*Store, err
 		}
 	}
 	return s, nil
+}
+
+func checkLiveSchemaVersion(path string) error {
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return ErrDatabaseAccess
+	}
+	dsn, err := sqliteFileURI(path, url.Values{"mode": {"ro"}, "_pragma": {"busy_timeout(5000)", "query_only(ON)", "trusted_schema(OFF)"}})
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return ErrDatabaseAccess
+	}
+	defer db.Close()
+	var migrations bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='schema_migrations')").Scan(&migrations); err != nil {
+		return ErrDatabaseAccess
+	}
+	if !migrations { // New/legacy stores need to build the base schema.
+		return nil
+	}
+	var version int64
+	if err := db.QueryRow("SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&version); err != nil {
+		return ErrDatabaseAccess
+	}
+	if version > latestSchemaVersion {
+		return fmt.Errorf("%w (found %d, supported through %d)", ErrDatabaseSchema, version, latestSchemaVersion)
+	}
+	return nil
 }
 
 func (s *Store) Close() error {
@@ -855,6 +901,19 @@ CREATE INDEX IF NOT EXISTS idx_cowrie_session_meta_observed_at ON cowrie_session
 				return err
 			}
 			_, err := tx.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(30,?)`, now)
+			return err
+		}); err != nil {
+			return err
+		}
+	}
+	// v31 keeps a retry intent when evidence metadata expires, so a failed or
+	// interrupted filesystem cleanup does not strand private evidence bytes.
+	if current < 31 {
+		if err := s.WithTx(func(tx *sql.Tx) error {
+			if _, err := tx.Exec(evidenceRetentionSchema); err != nil {
+				return err
+			}
+			_, err := tx.Exec(`INSERT OR IGNORE INTO schema_migrations(version,applied_at) VALUES(31,?)`, now)
 			return err
 		}); err != nil {
 			return err
@@ -1625,8 +1684,11 @@ func (s *Store) MaintenancePurgeContext(ctx context.Context, retentionDays int) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := s.purgeArtifacts(cutoffTime); err != nil {
-		return err
+	if err := s.purgeArtifacts(ctx, cutoffTime); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		defer func() { retErr = errors.Join(retErr, err) }()
 	}
 	// Finished re-fetch schedules age out with the artifacts they served.
 	// refetch_schedule is created by the v27 rung, so no ensure* is needed.
@@ -1818,7 +1880,17 @@ WHERE COALESCE(campaigns,'')=''
 		return err
 	}
 
-	if err := s.purgeCaptureDiagnostics(cutoffTime); err != nil {
+	if err := s.purgeCaptureDiagnostics(ctx, cutoffTime); err != nil {
+		return err
+	}
+
+	if err := s.drainEvidenceRetention(ctx); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		defer func() { retErr = errors.Join(retErr, err) }()
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 

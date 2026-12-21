@@ -2,8 +2,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# Cowrie v3.1.8 (lightweight tag; `git ls-remote ... refs/tags/v3.1.8`).
-EXPECTED_PIN="183a3b1bc361bb941e1d54874922399baac42af0"
+# Cowrie v3.1.12 (git ls-remote ... refs/tags/v3.1.12).
+EXPECTED_PIN="484021d30e339b248421a1d68073534256a218c6"
 PIN_FILE="$ROOT/install/cowrie.commit"
 ORCHESTRATOR="$ROOT/install/persona/apply-patches.py"
 
@@ -27,7 +27,6 @@ fi
 cowrie="$tmp_root/cowrie"
 drifted="$tmp_root/cowrie-drifted"
 args_checkout="$tmp_root/cowrie-args"
-partial_passwd="$tmp_root/cowrie-partial-passwd"
 partial_builtins="$tmp_root/cowrie-partial-builtins"
 partial_exec="$tmp_root/cowrie-partial-exec"
 partial_capture="$tmp_root/cowrie-partial-capture"
@@ -40,9 +39,8 @@ partial_free="$tmp_root/cowrie-partial-free"
 partial_uname="$tmp_root/cowrie-partial-uname"
 partial_last="$tmp_root/cowrie-partial-last"
 partial_uptime="$tmp_root/cowrie-partial-uptime"
-partial_which_first="$tmp_root/cowrie-partial-which-first"
-partial_usr_bin_aliases="$tmp_root/cowrie-partial-usr-bin-aliases"
-partial_cat_exit="$tmp_root/cowrie-partial-cat-exit"
+partial_which="$tmp_root/cowrie-partial-which"
+partial_absent_tools="$tmp_root/cowrie-partial-absent-tools"
 partial_crontab_list="$tmp_root/cowrie-partial-crontab-list"
 partial_ls_human_size="$tmp_root/cowrie-partial-ls-human-size"
 partial_who_persona="$tmp_root/cowrie-partial-who-persona"
@@ -50,6 +48,7 @@ partial_awk_patterns="$tmp_root/cowrie-partial-awk-patterns"
 partial_python3_emulation="$tmp_root/cowrie-partial-python3-emulation"
 partial_shell_parse_bounds="$tmp_root/cowrie-partial-shell-parse-bounds"
 partial_collection="$tmp_root/cowrie-partial-collection"
+partial_sftp_deadline="$tmp_root/cowrie-partial-sftp-deadline"
 git init -q "$cowrie"
 git -C "$cowrie" remote add origin https://github.com/cowrie/cowrie.git
 git -C "$cowrie" fetch -q --depth 1 origin "$EXPECTED_PIN"
@@ -60,7 +59,6 @@ if [[ "$(git -C "$cowrie" rev-parse HEAD)" != "$EXPECTED_PIN" ]]; then
 fi
 cp -a "$cowrie" "$drifted"
 cp -a "$cowrie" "$args_checkout"
-cp -a "$cowrie" "$partial_passwd"
 cp -a "$cowrie" "$partial_builtins"
 cp -a "$cowrie" "$partial_exec"
 cp -a "$cowrie" "$partial_capture"
@@ -73,9 +71,8 @@ cp -a "$cowrie" "$partial_free"
 cp -a "$cowrie" "$partial_uname"
 cp -a "$cowrie" "$partial_last"
 cp -a "$cowrie" "$partial_uptime"
-cp -a "$cowrie" "$partial_which_first"
-cp -a "$cowrie" "$partial_usr_bin_aliases"
-cp -a "$cowrie" "$partial_cat_exit"
+cp -a "$cowrie" "$partial_which"
+cp -a "$cowrie" "$partial_absent_tools"
 cp -a "$cowrie" "$partial_crontab_list"
 cp -a "$cowrie" "$partial_ls_human_size"
 cp -a "$cowrie" "$partial_who_persona"
@@ -83,57 +80,35 @@ cp -a "$cowrie" "$partial_awk_patterns"
 cp -a "$cowrie" "$partial_python3_emulation"
 cp -a "$cowrie" "$partial_shell_parse_bounds"
 cp -a "$cowrie" "$partial_collection"
+cp -a "$cowrie" "$partial_sftp_deadline"
 
 # Build exact incomplete states from the patch scripts' literal blocks:
-# passwd has the piped-stdin branch without its early return, and builtins
-# registers `command` but not `type`, so neither OLD nor NEW is present in
-# either; exec has its new branch but not the helper it calls (NEW + OLD_DEF);
-# capture has a chmod at the right location but the wrong permissions;
-# sharedfs has its session.py half but not its filetransfer.py half; scp
-# remembers the -t target but still names the file after the C-record; ls
-# has the GNU recent form but keeps the ISO form for old files; grep has the
-# new class but still ignores -i; lspci lists the persona with one device
-# misnamed and leaves busybox.py pristine; free computes used the procps
-# 4.0.2 way (total - available), as stock v3.1.8 does; uname has its new
-# flags dict (platform preset to True) beside the old flag row and output;
-# last puts a pty caller on the admin's own pts/0; uptime has its uptime.py
-# half but not its base.py (w) half. Task 7: which prints every match again
-# without -a.
-# Task 7: usr-bin-aliases aliases /bin but not /sbin.
-# Task 7: cat -n writes the TAB but left-aligns the number.
-# Task 7: crontab's usage error goes to stderr but "no crontab" still to stdout.
-# Task 7: ls -h never prints a decimal.
-# Task 7: who lists an exec caller again.
-# Task 7: awk parses comparison patterns but never applies them.
-# Task 7: python3 is emulated but not registered under its bare name.
-# Task 8b: the nesting bound is added but the parser never consults it.
-# The bashparse and honeypot fixtures went with the patches upstream made
-# redundant.
+# Exercise each patch with one missing, incomplete or incorrect block.
+# The command/type patch spans two files; cover both independently.
 python3 - \
   "$ROOT" \
-  "$partial_passwd/src/cowrie/commands/base.py" \
-  "$partial_builtins/src/cowrie/commands/which.py" \
+  "$partial_builtins/src/cowrie/commands/command.py" \
   "$partial_exec/src/cowrie/shell/script.py" \
   "$partial_capture/src/cowrie/shell/fs.py" \
-  "$partial_sharedfs/src/cowrie/shell/session.py" \
+  "$partial_sharedfs/src/cowrie/shell/fs.py" \
   "$partial_scp/src/cowrie/commands/scp.py" \
   "$partial_ls/src/cowrie/commands/ls.py" \
-  "$partial_grep/src/cowrie/commands/fs.py" \
+  "$partial_grep/src/cowrie/commands/grep.py" \
   "$partial_lspci/src/cowrie/commands/lspci.py" \
   "$partial_free/src/cowrie/commands/free.py" \
   "$partial_uname/src/cowrie/commands/uname.py" \
   "$partial_last/src/cowrie/commands/last.py" \
   "$partial_uptime/src/cowrie/commands/uptime.py" \
-  "$partial_which_first/src/cowrie/commands/which.py" \
-  "$partial_usr_bin_aliases/src/cowrie/shell/protocol.py" \
-  "$partial_cat_exit/src/cowrie/commands/cat.py" \
+  "$partial_which/src/cowrie/commands/which.py" \
+  "$partial_absent_tools/src/cowrie/shell/protocol.py" \
   "$partial_crontab_list/src/cowrie/commands/crontab.py" \
   "$partial_ls_human_size/src/cowrie/commands/ls.py" \
   "$partial_who_persona/src/cowrie/commands/base.py" \
   "$partial_awk_patterns/src/cowrie/commands/awk.py" \
   "$partial_python3_emulation/src/cowrie/commands/python.py" \
   "$partial_shell_parse_bounds/src/cowrie/shell/bashparse.py" \
-  "$partial_collection/src/cowrie/ssh/session.py" <<'PY'
+  "$partial_collection/src/cowrie/ssh/session.py" \
+  "$partial_sftp_deadline/src/cowrie/ssh/transport.py" <<'PY'
 import ast
 import sys
 from pathlib import Path
@@ -162,43 +137,19 @@ def replace_once(path: Path, old: str, new: str, label: str) -> str:
 
 
 root = Path(sys.argv[1])
-passwd_path = Path(sys.argv[2])
-builtins_path = Path(sys.argv[3])
-exec_path = Path(sys.argv[4])
-capture_path = Path(sys.argv[5])
-sharedfs_path = Path(sys.argv[6])
-scp_path = Path(sys.argv[7])
-ls_path = Path(sys.argv[8])
-grep_path = Path(sys.argv[9])
-lspci_path = Path(sys.argv[10])
-free_path = Path(sys.argv[11])
-uname_path = Path(sys.argv[12])
-last_path = Path(sys.argv[13])
-uptime_path = Path(sys.argv[14])
-which_first_path = Path(sys.argv[15])
-usr_bin_aliases_path = Path(sys.argv[16])
-cat_exit_path = Path(sys.argv[17])
-crontab_list_path = Path(sys.argv[18])
-ls_human_size_path = Path(sys.argv[19])
-who_persona_path = Path(sys.argv[20])
-awk_patterns_path = Path(sys.argv[21])
-python3_emulation_path = Path(sys.argv[22])
-shell_parse_bounds_path = Path(sys.argv[23])
-
-passwd = string_constants(root / "install/persona/patches/passwd-stdin.py")
-early_return = "            return\n"
-if passwd["NEW"].count(early_return) != 1:
-    raise SystemExit("passwd NEW block does not contain the expected early return")
-partial = passwd["NEW"].replace(early_return, "", 1)
-content = replace_once(passwd_path, passwd["OLD"], partial, "passwd partial")
-if content.count(passwd["OLD"]) != 0 or content.count(passwd["NEW"]) != 0:
-    raise SystemExit(f"passwd partial fixture unexpectedly contains a complete block in {passwd_path}")
+(
+    builtins_path, exec_path, capture_path, sharedfs_path, scp_path, ls_path,
+    grep_path, lspci_path, free_path, uname_path, last_path, uptime_path,
+    which_path, absent_tools_path, crontab_list_path, ls_human_size_path,
+    who_persona_path, awk_patterns_path, python3_emulation_path,
+    shell_parse_bounds_path, collection_path, deadline_path,
+) = map(Path, sys.argv[2:])
 
 builtins = string_constants(root / "install/persona/patches/command-type-builtins.py")
 type_registration = 'commands["type"] = Command_type\n'
 if builtins["NEW"].count(type_registration) != 1:
     raise SystemExit("builtins NEW block does not contain the expected type registration")
-partial = builtins["NEW"].replace(type_registration, "", 1)
+partial = builtins["NEW"].replace(type_registration, 'commands["type"] = Command_command\n', 1)
 content = replace_once(builtins_path, builtins["OLD"], partial, "builtins partial")
 if content.count(builtins["OLD"]) != 0 or content.count(builtins["NEW"]) != 0:
     raise SystemExit(f"builtins partial fixture unexpectedly contains a complete block in {builtins_path}")
@@ -217,13 +168,14 @@ if content.count(capture["OLD"]) != 0 or content.count(capture["NEW"]) != 0:
 
 sharedfs = string_constants(root / "install/persona/patches/connection-shared-fs.py")
 replace_once(sharedfs_path, sharedfs["OLD"], sharedfs["NEW"], "sharedfs partial")
-sftp = sharedfs_path.parent / "filetransfer.py"
-if sftp.read_text(encoding="utf-8").count(sharedfs["OLD_SFTP"]) != 1:
-    raise SystemExit(f"sharedfs partial fixture lost its pristine half in {sftp}")
+protocol = sharedfs_path.parent / "protocol.py"
+if protocol.read_text(encoding="utf-8").count(sharedfs["OLD_UPTIME"]) != 1:
+    raise SystemExit(f"sharedfs partial fixture lost its pristine half in {protocol}")
 
 scp = string_constants(root / "install/persona/patches/scp-sink-target.py")
-content = replace_once(scp_path, scp["OLD"], scp["NEW"], "scp partial")
-expected = {"OLD": 0, "NEW": 1, "OLD_NAME": 1, "NEW_NAME": 0}
+partial = scp["NEW"].replace('return b""', 'return data', 1)
+content = replace_once(scp_path, scp["OLD"], partial, "scp partial")
+expected = {"OLD": 0, "NEW": 0}
 if any(content.count(scp[name]) != count for name, count in expected.items()):
     raise SystemExit(f"scp partial fixture has unexpected block counts in {scp_path}")
 
@@ -237,7 +189,7 @@ if content.count(ls["OLD"]) != 0 or content.count(ls["NEW"]) != 0:
     raise SystemExit(f"ls partial fixture unexpectedly contains a complete block in {ls_path}")
 
 grep = string_constants(root / "install/persona/patches/grep-options.py")
-ignore_case = 're.IGNORECASE if self.ignore_case else 0'
+ignore_case = 'matching.IGNORECASE if self.ignore_case else 0'
 if grep["NEW"].count(ignore_case) != 1:
     raise SystemExit("grep NEW block does not contain the expected IGNORECASE flag")
 partial = grep["NEW"].replace(ignore_case, "0", 1)
@@ -284,31 +236,14 @@ base = uptime_path.parent / "base.py"
 if base.read_text(encoding="utf-8").count(uptime["OLD"]) != 1:
     raise SystemExit(f"uptime partial fixture lost its pristine w half in {base}")
 
-which = string_constants(root / "install/persona/patches/which-first.py")
-if which["NEW"].count("if not all_matches:") != 1:
-    raise SystemExit("which NEW block does not contain the expected fixture anchor")
-partial = which["NEW"].replace("if not all_matches:", "if all_matches:", 1)
-content = replace_once(which_first_path, which["OLD"], partial, "which partial")
-if content.count(which["OLD"]) != 0 or content.count(which["NEW"]) != 0:
-    raise SystemExit(f"which partial fixture unexpectedly contains a complete block in {which_first_path}")
+# which has the helper but still tests only isfile at both call sites.
+replace_once(which_path, builtins["OLD_WHICH"], builtins["NEW_WHICH"], "which partial")
 
-aliases = string_constants(root / "install/persona/patches/usr-bin-aliases.py")
-pairs = '(("/bin/", "/usr/bin/"), ("/sbin/", "/usr/sbin/"))'
-if aliases["NEW"].count(pairs) != 1:
-    raise SystemExit("usr-bin-aliases NEW block does not contain the expected fixture anchor")
-partial = aliases["NEW"].replace(pairs, '(("/bin/", "/usr/bin/"),)', 1)
-content = replace_once(usr_bin_aliases_path, aliases["OLD"], partial, "usr-bin-aliases partial")
-if content.count(aliases["OLD"]) != 0 or content.count(aliases["NEW"]) != 0:
-    raise SystemExit(f"usr-bin-aliases partial fixture unexpectedly contains a complete block in {usr_bin_aliases_path}")
-
-cat = string_constants(root / "install/persona/patches/cat-exit.py")
-tab_column = '{self.linenumber:>6}\\t'
-if cat["NEW"].count(tab_column) != 1:
-    raise SystemExit("cat NEW block does not contain the expected fixture anchor")
-partial = cat["NEW"].replace(tab_column, '{self.linenumber:<6}\\t', 1)
-content = replace_once(cat_exit_path, cat["OLD"], partial, "cat partial")
-if content.count(cat["OLD"]) != 0 or content.count(cat["NEW"]) != 0:
-    raise SystemExit(f"cat partial fixture unexpectedly contains a complete block in {cat_exit_path}")
+absent = string_constants(root / "install/persona/patches/absent-tools.py")
+partial = absent["NEW"].replace(', "yum"', "", 1)
+content = replace_once(absent_tools_path, absent["OLD"], partial, "absent tools partial")
+if absent["OLD"] in content or absent["NEW"] in content:
+    raise SystemExit(f"absent tools partial fixture contains a complete block in {absent_tools_path}")
 
 crontab = string_constants(root / "install/persona/patches/crontab-list.py")
 content = replace_once(crontab_list_path, crontab["OLD"], crontab["NEW"], "crontab partial")
@@ -349,22 +284,25 @@ if content.count(py3["OLD"]) != 0 or content.count(py3["NEW"]) != 0:
 
 bounds = string_constants(root / "install/persona/patches/shell-parse-bounds.py")
 content = replace_once(shell_parse_bounds_path, bounds["OLD_LIMITS"], bounds["NEW_LIMITS"], "shell-parse-bounds partial")
-expected = {"OLD_LIMITS": 0, "NEW_LIMITS": 1, "OLD": 1, "NEW": 0}
+expected = {"OLD_LIMITS": 0, "NEW_LIMITS": 1, "OLD": 1, "NEW": 0,
+            "OLD_NEGATION": 1, "NEW_NEGATION": 0}
 if any(content.count(bounds[name]) != count for name, count in expected.items()):
     raise SystemExit(f"shell-parse-bounds partial fixture has unexpected block counts in {shell_parse_bounds_path}")
 
 # Only the SSH channel has its new hooks; transfer methods are still pristine.
 collection = string_constants(root / "install/persona/patches/collection-observations.py")
-replace_once(Path(sys.argv[24]), collection["OLD"], collection["NEW"], "collection partial")
+replace_once(collection_path, collection["OLD"], collection["NEW"], "collection partial")
+
+# Patch just the transport's loss handler. This literal pair is enough to
+# construct a mixed state; the full NEW block is computed, not an AST literal.
+deadline = string_constants(root / "install/persona/patches/sftp-upload-deadline.py")
+replace_once(deadline_path, deadline["OLD_LOST"], deadline["NEW_LOST"], "SFTP deadline partial")
 PY
 
 # Every entry point must reject extra or misplaced arguments rather than
 # silently applying a patch under a misspelled mode flag.
-# Only the patches active on the pin are listed (see PATCHES in
-# apply-patches.py); Tasks 3-4 of payload-yield Phase B add the ported ones back.
 for patch in \
   "$ROOT/install/persona/patches/command-type-builtins.py" \
-  "$ROOT/install/persona/patches/passwd-stdin.py" \
   "$ROOT/install/persona/patches/exec-emulation.py" \
   "$ROOT/install/persona/patches/connection-shared-fs.py" \
   "$ROOT/install/persona/patches/scp-sink-target.py" \
@@ -375,9 +313,7 @@ for patch in \
   "$ROOT/install/persona/patches/uname-a.py" \
   "$ROOT/install/persona/patches/last-persona.py" \
   "$ROOT/install/persona/patches/uptime-loadavg.py" \
-  "$ROOT/install/persona/patches/which-first.py" \
-  "$ROOT/install/persona/patches/usr-bin-aliases.py" \
-  "$ROOT/install/persona/patches/cat-exit.py" \
+  "$ROOT/install/persona/patches/absent-tools.py" \
   "$ROOT/install/persona/patches/crontab-list.py" \
   "$ROOT/install/persona/patches/ls-human-size.py" \
   "$ROOT/install/persona/patches/who-persona.py" \
@@ -385,7 +321,8 @@ for patch in \
   "$ROOT/install/persona/patches/python3-emulation.py" \
   "$ROOT/install/persona/patches/shell-parse-bounds.py" \
   "$ROOT/install/persona/patches/sftp-capture-permissions.py" \
-  "$ROOT/install/persona/patches/collection-observations.py"; do
+  "$ROOT/install/persona/patches/collection-observations.py" \
+  "$ROOT/install/persona/patches/sftp-upload-deadline.py"; do
   if python3 "$patch" "$args_checkout" --unexpected; then
     echo "[cowrie-patches] $(basename "$patch") accepted an unexpected argument" >&2
     exit 1
@@ -444,6 +381,7 @@ PY
 }
 
 partial_failures=0
+partial_checks=0
 assert_partial_rejected_unchanged() {
   local fixture_name="$1"
   local fixture="$2"
@@ -454,6 +392,7 @@ assert_partial_rejected_unchanged() {
   local after
   local -a command
 
+  ((++partial_checks))
   cp -a "$fixture" "$checkout"
   before="$(working_tree_hash "$checkout")"
   case "$mode" in
@@ -487,11 +426,6 @@ assert_partial_rejected_unchanged() {
 }
 
 for mode in individual-check individual-apply orchestrator-check orchestrator-apply; do
-  assert_partial_rejected_unchanged \
-    "passwd" \
-    "$partial_passwd" \
-    "$ROOT/install/persona/patches/passwd-stdin.py" \
-    "$mode"
   assert_partial_rejected_unchanged \
     "builtins" \
     "$partial_builtins" \
@@ -553,19 +487,14 @@ for mode in individual-check individual-apply orchestrator-check orchestrator-ap
     "$ROOT/install/persona/patches/uptime-loadavg.py" \
     "$mode"
   assert_partial_rejected_unchanged \
-    "which-first" \
-    "$partial_which_first" \
-    "$ROOT/install/persona/patches/which-first.py" \
+    "which" \
+    "$partial_which" \
+    "$ROOT/install/persona/patches/command-type-builtins.py" \
     "$mode"
   assert_partial_rejected_unchanged \
-    "usr-bin-aliases" \
-    "$partial_usr_bin_aliases" \
-    "$ROOT/install/persona/patches/usr-bin-aliases.py" \
-    "$mode"
-  assert_partial_rejected_unchanged \
-    "cat-exit" \
-    "$partial_cat_exit" \
-    "$ROOT/install/persona/patches/cat-exit.py" \
+    "absent-tools" \
+    "$partial_absent_tools" \
+    "$ROOT/install/persona/patches/absent-tools.py" \
     "$mode"
   assert_partial_rejected_unchanged \
     "crontab-list" \
@@ -602,6 +531,11 @@ for mode in individual-check individual-apply orchestrator-check orchestrator-ap
     "$partial_collection" \
     "$ROOT/install/persona/patches/collection-observations.py" \
     "$mode"
+  assert_partial_rejected_unchanged \
+    "sftp-upload-deadline" \
+    "$partial_sftp_deadline" \
+    "$ROOT/install/persona/patches/sftp-upload-deadline.py" \
+    "$mode"
 done
 if ((partial_failures != 0)); then
   exit 1
@@ -617,17 +551,15 @@ fi
 # Apply, verify every expected target changed, then prove check mode and normal
 # reapplication leave the complete patch set byte-for-byte unchanged. The list is
 # git-diff --name-only order (alphabetical by path); keep it sorted.
-# shell/bashparse.py and shell/honeypot.py left with the patches upstream made
-# redundant.
 python3 "$ORCHESTRATOR" "$cowrie"
 expected_changed=(
   "src/cowrie/commands/awk.py"
   "src/cowrie/commands/base.py"
   "src/cowrie/commands/busybox.py"
-  "src/cowrie/commands/cat.py"
+  "src/cowrie/commands/command.py"
   "src/cowrie/commands/crontab.py"
   "src/cowrie/commands/free.py"
-  "src/cowrie/commands/fs.py"
+  "src/cowrie/commands/grep.py"
   "src/cowrie/commands/last.py"
   "src/cowrie/commands/ls.py"
   "src/cowrie/commands/lspci.py"
@@ -636,15 +568,13 @@ expected_changed=(
   "src/cowrie/commands/uname.py"
   "src/cowrie/commands/uptime.py"
   "src/cowrie/commands/which.py"
-  "src/cowrie/insults/insults.py"
   "src/cowrie/shell/bashparse.py"
   "src/cowrie/shell/filetransfer.py"
   "src/cowrie/shell/fs.py"
-  "src/cowrie/shell/pipe.py"
   "src/cowrie/shell/protocol.py"
   "src/cowrie/shell/script.py"
-  "src/cowrie/shell/session.py"
   "src/cowrie/ssh/session.py"
+  "src/cowrie/ssh/transport.py"
 )
 mapfile -t actual_changed < <(git -C "$cowrie" diff --name-only --)
 if [[ "${actual_changed[*]}" != "${expected_changed[*]}" ]]; then
@@ -653,6 +583,18 @@ if [[ "${actual_changed[*]}" != "${expected_changed[*]}" ]]; then
   printf '  actual:   %s\n' "${actual_changed[*]}" >&2
   exit 1
 fi
+# The same-pin upgrade verifies these exact bytes without running code from
+# a service-owned checkout. Keep its trusted release manifest exhaustive.
+PYTHONPATH="$ROOT" python3 - "$ROOT/install/cowrie-patched.json" "$cowrie" "$pin" "${actual_changed[@]}" <<'PY_CHECK'
+import json
+import sys
+from pathlib import Path
+from scripts.installer_safety import verify_cowrie_patches
+manifest, home, pin, *changed = sys.argv[1:]
+if sorted(json.loads(Path(manifest).read_bytes())["files"]) != sorted(changed):
+    raise SystemExit("same-pin manifest does not cover exactly the patched files")
+verify_cowrie_patches(Path(home), pin, Path(manifest), set())
+PY_CHECK
 patched_diff_hash="$(git -C "$cowrie" diff --binary -- | git -C "$cowrie" hash-object --stdin)"
 python3 "$ORCHESTRATOR" "$cowrie" --check
 checked_diff_hash="$(git -C "$cowrie" diff --binary -- | git -C "$cowrie" hash-object --stdin)"
@@ -668,26 +610,29 @@ if [[ "$reapplied_diff_hash" != "$patched_diff_hash" ]]; then
 fi
 git -C "$cowrie" diff --check
 
-# scripts/install.sh fetches some patches from the release tag and runs each
-# one ALONE against a fresh pin checkout. Prove each applies that way too, so a
-# tag can never ship a patch install.sh fetches but the pin rejects (Task 2 of
-# payload-yield Phase B parked one and nothing noticed). test_release_contracts
-# keeps this list equal to what install.sh fetches.
-install_sh_patches=(
-  "sftp-capture-permissions.py"
-)
-for name in "${install_sh_patches[@]}"; do
-  standalone="$tmp_root/standalone-${name%.py}"
-  cp -a "$cowrie" "$standalone"
-  git -C "$standalone" checkout -q -- .
-  python3 "$ROOT/install/persona/patches/$name" "$standalone" --check
-  python3 "$ROOT/install/persona/patches/$name" "$standalone"
-  python3 "$ROOT/install/persona/patches/$name" "$standalone"
-  if git -C "$standalone" diff --quiet --; then
-    echo "[cowrie-patches] install.sh patch $name changed nothing on the pin" >&2
-    exit 1
-  fi
+# A working transport without the corresponding close reason on file_upload
+# is still an incomplete patch. Upgrades across pins use a fresh checkout.
+partial_sftp_reason="$tmp_root/cowrie-partial-sftp-reason"
+deadline="$ROOT/install/persona/patches/sftp-upload-deadline.py"
+cp -a "$cowrie" "$partial_sftp_reason"
+python3 - "$deadline" "$partial_sftp_reason" <<'PY'
+import runpy
+import sys
+from pathlib import Path
+
+patch = runpy.run_path(sys.argv[1])
+path = Path(sys.argv[2]) / "src/cowrie/shell/fs.py"
+text = path.read_text(encoding="utf-8")
+if text.count(patch["NEW_EVENT"]) != 1 or patch["OLD_EVENT"] in text:
+    raise SystemExit(f"cannot isolate missing SFTP event reason in {path}")
+path.write_text(text.replace(patch["NEW_EVENT"], patch["OLD_EVENT"], 1), encoding="utf-8")
+PY
+for mode in individual-check individual-apply orchestrator-check orchestrator-apply; do
+  assert_partial_rejected_unchanged "sftp-close-reason" "$partial_sftp_reason" "$deadline" "$mode"
 done
+if ((partial_failures != 0)); then
+  exit 1
+fi
 
 # Run the real pinned, patched SFTP methods against inert local files, including
 # SHA-dedup destinations and publication-time permissions. No Twisted/network.
@@ -785,4 +730,4 @@ if [[ "$drifted_after" != "$drifted_before" ]]; then
   exit 1
 fi
 
-echo "[cowrie-patches] pin, 92 partial-state rejections, idempotence, install.sh standalone patches, capture, scp-target, collection observations, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"
+echo "[cowrie-patches] pin, $partial_checks partial-state rejections, idempotence, capture, scp-target, collection observations, SFTP upload deadline and close reason, shared-fs backing and time-persona and python3 never-executes behavior, shell parse bounds, restricted fs.pickle loading, and atomic preflight checks passed"

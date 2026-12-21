@@ -35,7 +35,7 @@ globalThis.document = {
   getElementById(id) { return (els[id] ||= el(id)); },
   querySelector(sel) { return (els[sel] ||= el(sel)); },
 };
-globalThis.window = { confirm: () => true };
+globalThis.confirmAction = async () => true;
 globalThis.setTimeout = fn => { fn(); return 0; };
 const posts = [];
 globalThis.fetch = (url, opts) => {

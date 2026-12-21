@@ -72,7 +72,7 @@ type captureServer struct {
 func newCaptureServer(t *testing.T) *captureServer {
 	t.Helper()
 	cs := &captureServer{status: http.StatusOK, reply: `{"query_status":"ok"}`, listed: map[string]bool{}}
-	cs.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	cs.Server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cs.mu.Lock()
 		defer cs.mu.Unlock()
 		if r.URL.Path == "/lookup" {
@@ -691,7 +691,7 @@ func TestShareBatchesLargeSets(t *testing.T) {
 func TestSharePacesAfterFailedBatch(t *testing.T) {
 	var mu sync.Mutex
 	var attempts []time.Time
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/lookup" {
 			_, _ = w.Write([]byte("{\"query_status\":\"no_results\"}"))
 			return

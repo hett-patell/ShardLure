@@ -16,10 +16,12 @@ import (
 func funnelWindow(c store.FunnelCounts) observability.FunnelWindow {
 	return observability.FunnelWindow{
 		Connected: c.Connected, AuthFailed: c.AuthFailed, LoggedIn: c.LoggedIn,
-		RanCommands: c.RanCommands, Tunnel: c.Tunnel, DownloadAttempt: c.DownloadAttempt,
+		RanCommands: c.RanCommands, Tunnel: c.Tunnel, DownloadAttempt: c.DownloadAttempt, TransferSignals: c.TransferSignals,
 		Captured: c.Captured, NewPayloads: c.NewPayloads,
 		SharedBazaar: c.SharedBazaar, SharedURLhaus: c.SharedURLhaus, SharedThreatFox: c.SharedThreatFox,
-		UploadEvents: c.UploadEvents, DownloadEvents: c.DownloadEvents,
+		UploadEvents: c.UploadEvents, DownloadEvents: c.DownloadEvents, FailedDownloads: c.FailedDownloads,
+		RedirectEvents: c.RedirectEvents, StdinEvents: c.StdinEvents,
+		UnknownFileEvents: c.UnknownFileEvents, TTYRecordings: c.TTYRecordings,
 		UploadArchived: c.UploadArchived, UploadPending: c.UploadPending, UploadRejected: c.UploadRejected,
 		DownloadArchived: c.DownloadArchived, DownloadPending: c.DownloadPending, DownloadRejected: c.DownloadRejected,
 		UploadHashes: c.UploadHashes, DownloadHashes: c.DownloadHashes,

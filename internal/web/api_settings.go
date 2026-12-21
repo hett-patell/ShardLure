@@ -8,11 +8,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/networkshard/shardlure/internal/intel/enrich"
+	"github.com/networkshard/shardlure/internal/intel/intelutil"
 	"github.com/networkshard/shardlure/internal/settings"
 )
 
@@ -194,6 +197,15 @@ type saveRequest struct {
 	Action string `json:"action"` // "clear" to remove; otherwise save Value
 }
 
+// Empty values clear an override, revealing any environment fallback.
+func (s *Server) saveSetting(key, value string) error {
+	if key == settings.KeyDashToken {
+		_, err := s.setDashboardToken(value)
+		return err
+	}
+	return s.keys.Set(key, value)
+}
+
 // handleSettingsSave persists or clears one whitelisted setting. An empty value
 // on a SECRET is treated as no-change (so re-submitting the masked form can't
 // wipe a key); clearing requires action:"clear". Never logs the value.
@@ -215,8 +227,17 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Action == "clear" {
-		if err := s.keys.Clear(req.Key); err != nil {
+		if req.Key == settings.KeyDashToken && (s.requiresDashboardToken() || s.originPolicy.HasTrustedProxies()) &&
+			strings.TrimSpace(os.Getenv(settings.KeyDashToken)) == "" {
+			writeSettingsError(w, http.StatusConflict, "this listener or proxy requires a dashboard token; configure an environment fallback before clearing")
+			return
+		}
+		if err := s.saveSetting(req.Key, ""); err != nil {
 			httpError(w, "settings_save", err, http.StatusInternalServerError)
+			return
+		}
+		if req.Key == settings.KeyDashToken {
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": "cleared", "tokenSet": s.dashboardToken() != ""})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]string{"status": "cleared"})
@@ -231,7 +252,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// For non-secret knobs, an empty value means "clear / revert to default".
-		if err := s.keys.Clear(req.Key); err != nil {
+		if err := s.saveSetting(req.Key, ""); err != nil {
 			httpError(w, "settings_save", err, http.StatusInternalServerError)
 			return
 		}
@@ -243,7 +264,7 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 		writeSettingsError(w, http.StatusBadRequest, msg)
 		return
 	}
-	if err := s.keys.Set(req.Key, val); err != nil {
+	if err := s.saveSetting(req.Key, val); err != nil {
 		httpError(w, "settings_save", err, http.StatusInternalServerError)
 		return
 	}
@@ -295,8 +316,9 @@ func validateSetting(m settingMeta, val string) string {
 			}
 		}
 		if m.Key == settings.KeyBazaarEndpoint || m.Key == settings.KeyURLhausEndpoint {
-			if !strings.HasPrefix(val, "http://") && !strings.HasPrefix(val, "https://") {
-				return "endpoint must be an http(s) URL"
+			u, err := url.Parse(val)
+			if err != nil || intelutil.CheckProviderHTTPS(u) != nil || strings.ContainsAny(val, "?#") {
+				return "endpoint must be an HTTPS URL without credentials, query, or fragment"
 			}
 		}
 	}
@@ -383,11 +405,14 @@ func (s *Server) testBazaar(ctx context.Context) (bool, string) {
 	httpReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	httpReq.Header.Set("Auth-Key", key)
 	client := &http.Client{Timeout: 6 * time.Second}
-	resp, err := client.Do(httpReq)
+	resp, err := intelutil.DoProviderRequest(client, httpReq)
 	if err != nil {
 		return false, "unreachable: " + externalHTTPError(err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return false, "provider redirected the request; refusing to follow"
+	}
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	var parsed struct {
 		QueryStatus string `json:"query_status"`
@@ -540,9 +565,9 @@ func (s *Server) handleSettingsStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTokenRotate mints a fresh dashboard token, persists it, and returns it
-// ONCE so the calling session can keep working (the JS swaps it immediately).
+// ONCE for provisioning other clients and issues a cookie for this rotation.
 // Auth-gated by s.guard, so the caller has already proven it holds the old
-// token. Other open tabs will 401 until re-authed with the new token.
+// token. Other browsers must sign in again.
 func (s *Server) handleTokenRotate(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	if r.Method != http.MethodPost {
@@ -559,24 +584,15 @@ func (s *Server) handleTokenRotate(w http.ResponseWriter, r *http.Request) {
 		httpError(w, "token_rotate", err, http.StatusInternalServerError)
 		return
 	}
-	if err := s.keys.Set(settings.KeyDashToken, tok); err != nil {
+	cred, err := s.setDashboardToken(tok)
+	if err != nil {
 		httpError(w, "token_rotate", err, http.StatusInternalServerError)
 		return
 	}
-	// Set the new token as the session cookie so the operator's session
-	// survives the rotation. Without this the old cookie value would no
-	// longer match and the next page load would force re-authentication.
-	http.SetCookie(w, &http.Cookie{
-		Name:     "shardlure_session",
-		Value:    tok,
-		Path:     "/",
-		HttpOnly: true,
-		SameSite: http.SameSiteStrictMode,
-		Secure:   secure,
-		MaxAge:   0, // session cookie
-	})
-	// This is the one place a token value is returned — to the authenticated
-	// operator who just rotated it, so their session survives.
+	// The browser session survives rotation without putting the new operator
+	// token in browser storage or navigation links. Its one-time reveal is
+	// for the operator to provision other clients.
+	cred.writeSession(w, secure)
 	_ = json.NewEncoder(w).Encode(map[string]string{"status": "rotated", "token": tok})
 }
 

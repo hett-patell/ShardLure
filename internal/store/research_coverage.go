@@ -8,6 +8,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/networkshard/shardlure/pkg/models"
@@ -35,9 +36,12 @@ const (
 	ResearchCoverageMaxWindow = 7 * 24 * time.Hour
 	ResearchCoverageMaxBatch  = 64
 
+	// v1 counted normalized file_download records as one kind of behavior;
+	// v2 classifies the original evidence. Their aggregates are not interchangeable.
+	ResearchSensorSchema = "shardlure.research.sensor/v2"
+
 	// Explicit deployment metadata. Every value is a bounded operator-written
 	// tag; none is derived from hostname, configuration content or a secret.
-	ResearchSensorSchema     = "shardlure.research.sensor/v1"
 	ResearchSensorIDEnv      = "SHARDLURE_RESEARCH_SENSOR_ID"
 	ResearchEpochEnv         = "SHARDLURE_RESEARCH_EPOCH"
 	ResearchProfileEnv       = "SHARDLURE_RESEARCH_PROFILE"
@@ -116,39 +120,63 @@ func (p ResearchCoveragePoint) Complete() bool {
 	if p.Failures != 0 || p.Restarts != 0 || p.Samples < ResearchCoverageMinSamples || p.First.IsZero() || p.Last.IsZero() {
 		return false
 	}
-	if p.First.After(p.Bucket.Add(ResearchCoverageEdgeGrace)) {
+	end := p.Bucket.Add(ResearchCoverageBucket)
+	if !p.Bucket.Equal(p.Bucket.Truncate(ResearchCoverageBucket)) || p.Bucket.IsZero() ||
+		p.First.Before(p.Bucket) || p.First.After(p.Bucket.Add(ResearchCoverageEdgeGrace)) ||
+		p.Last.Before(end.Add(-ResearchCoverageEdgeGrace)) || !p.Last.Before(end) {
 		return false
 	}
-	if p.Last.Before(p.Bucket.Add(ResearchCoverageBucket - ResearchCoverageEdgeGrace)) {
+	if p.MaxGap <= 0 || p.MaxGap > ResearchCoverageMaxSampleGap {
 		return false
 	}
-	return p.MaxGap <= ResearchCoverageMaxSampleGap
+	// The aggregate must be able to explain the observed span: N samples
+	// have at most N-1 gaps. Divide rather than multiplying an untrusted
+	// sample count by a duration (which can overflow on restored data).
+	span := p.Last.Sub(p.First)
+	minIntervals := 1 + (span-1)/p.MaxGap // ceil(span / MaxGap); span is positive by the edge checks
+	return int64(p.Samples-1) >= int64(minIntervals)
 }
 
-// ensureResearchCoverage creates the optional series once per Store. An
-// existing database pays no DDL until the recorder first runs.
-func (s *Store) ensureResearchCoverage() error {
-	s.onceResearchCoverage.Do(func() {
-		if _, err := s.execWrite(researchCoverageTable); err != nil {
-			s.errResearchCoverage = err
-			return
+// ensureCoverageTable only publishes readiness after commit, like the canary
+// ledger. A busy database, cancellation, or failed upgrade is retried on the
+// next operation using the same Store, without running DDL on the hot path.
+func (s *Store) ensureCoverageTable(ctx context.Context, ready *atomic.Bool, create func(*sql.Tx) error) error {
+	if ready.Load() {
+		return nil
+	}
+	err := s.WithTxContext(ctx, func(tx *sql.Tx) error {
+		if ready.Load() {
+			return nil
+		}
+		return create(tx)
+	})
+	if err == nil {
+		ready.Store(true)
+	}
+	return err
+}
+
+func (s *Store) ensureResearchCoverage(ctx context.Context) error {
+	return s.ensureCoverageTable(ctx, &s.researchCoverageReady, func(tx *sql.Tx) error {
+		// Reserve SQLite's writer slot before inspecting an older branch
+		// schema; two live processes must not race a deferred ALTER.
+		if _, err := tx.ExecContext(ctx, "UPDATE schema_migrations SET version=version WHERE 0;"+researchCoverageTable); err != nil {
+			return err
 		}
 		for _, column := range researchCoverageColumns {
-			exists, err := s.columnExists("research_coverage", column.name)
-			if err != nil {
-				s.errResearchCoverage = err
-				return
+			var exists bool
+			if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info('research_coverage') WHERE name=?)", column.name).Scan(&exists); err != nil {
+				return err
 			}
 			if !exists {
-				if _, err := s.execWrite(column.ddl); err != nil {
-					s.errResearchCoverage = err
-					return
+				if _, err := tx.ExecContext(ctx, column.ddl); err != nil {
+					return err
 				}
 			}
 		}
-		_, s.errResearchCoverage = s.execWrite(researchCoverageIndex)
+		_, err := tx.ExecContext(ctx, researchCoverageIndex)
+		return err
 	})
-	return s.errResearchCoverage
 }
 
 func researchCoverageBucketStart(t time.Time) int64 {
@@ -159,29 +187,85 @@ func validResearchCoverageSource(source models.Source) bool {
 	return source == models.SourceCowrie || source == models.SourceJournal
 }
 
-// RecordResearchCoverage upserts a bounded batch into the compact series. The
-// max_gap update uses the previous last sample in the same bucket/epoch, so one
-// missing stretch is preserved even when the following sample is good.
-func (s *Store) RecordResearchCoverage(ctx context.Context, samples []ResearchCoverageSample) error {
-	if len(samples) == 0 {
-		return nil
+// ResearchCoverageBracket accumulates one source/epoch/recorder in constant
+// space, even when the live polling interval is shorter than one second. Only
+// real observations advance it. A recorder hands off a value copy after the
+// UTC bucket closes; a lost handoff or transaction can never split a bracket.
+type ResearchCoverageBracket struct {
+	point    ResearchCoveragePoint
+	recorder string
+}
+
+func (b ResearchCoverageBracket) Bucket() time.Time { return b.point.Bucket }
+
+// Observe returns false for an empty time, clock reversal or mismatched fence.
+// Live callers discard such a bracket rather than turning its tail into proof.
+func (b *ResearchCoverageBracket) Observe(s ResearchCoverageSample) bool {
+	if s.At.IsZero() {
+		return false
 	}
+	at := s.At.UTC().Truncate(time.Second)
+	bucket := at.Truncate(ResearchCoverageBucket)
+	p := &b.point
+	if p.Samples == 0 {
+		p.Bucket, p.First, p.Last = bucket, at, at
+		p.Source, p.Epoch, b.recorder = s.Source, s.Epoch, s.Recorder
+	} else if !p.Bucket.Equal(bucket) || p.Source != s.Source || p.Epoch != s.Epoch || b.recorder != s.Recorder || at.Before(p.Last) {
+		return false
+	}
+	p.Samples++
+	if !s.OK {
+		p.Failures++
+	}
+	p.Skipped += max(s.Skipped, 0)
+	p.MaxGap = max(p.MaxGap, at.Sub(p.Last))
+	p.Last = at
+	return true
+}
+
+// RecordResearchCoverage accepts bounded batches of individual observations,
+// used e.g. to import a known series. Live recorders instead atomically submit
+// closed aggregates; the same upsert and reader semantics apply to both.
+func (s *Store) RecordResearchCoverage(ctx context.Context, samples []ResearchCoverageSample) error {
 	if len(samples) > ResearchCoverageMaxBatch {
 		return fmt.Errorf("research coverage: %d samples exceeds batch bound %d", len(samples), ResearchCoverageMaxBatch)
 	}
-	if err := s.ensureResearchCoverage(); err != nil {
+	brackets := make([]ResearchCoverageBracket, 0, len(samples))
+	for _, sample := range samples {
+		var b ResearchCoverageBracket
+		if b.Observe(sample) {
+			brackets = append(brackets, b)
+		}
+	}
+	return s.recordResearchCoverageBrackets(ctx, brackets)
+}
+
+// RecordClosedResearchCoverage persists every observation of a finished live
+// bucket or none of them. Do not publish a healthy prefix of an open bucket.
+func (s *Store) RecordClosedResearchCoverage(ctx context.Context, bracket ResearchCoverageBracket) error {
+	if bracket.point.Samples == 0 {
+		return nil
+	}
+	return s.recordResearchCoverageBrackets(ctx, []ResearchCoverageBracket{bracket})
+}
+
+func (s *Store) recordResearchCoverageBrackets(ctx context.Context, brackets []ResearchCoverageBracket) error {
+	if len(brackets) == 0 {
+		return nil
+	}
+	if err := s.ensureResearchCoverage(ctx); err != nil {
 		return err
 	}
 	const upsert = `INSERT INTO research_coverage
 (bucket, source, epoch, samples, failures, skipped, first_at, last_at, max_gap, recorder, restarts, updated_at)
-VALUES (?, ?, ?, 1, ?, ?, ?, ?, 0, ?, 0, ?)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
 ON CONFLICT(bucket, source, epoch) DO UPDATE SET
-  samples = research_coverage.samples + 1,
+  samples = research_coverage.samples + excluded.samples,
   failures = research_coverage.failures + excluded.failures,
   skipped = research_coverage.skipped + excluded.skipped,
   restarts = research_coverage.restarts +
     CASE WHEN research_coverage.recorder != excluded.recorder THEN 1 ELSE 0 END,
-  max_gap = MAX(research_coverage.max_gap,
+  max_gap = MAX(research_coverage.max_gap, excluded.max_gap,
     CASE WHEN research_coverage.last_at > 0 AND excluded.first_at > research_coverage.last_at
          THEN excluded.first_at - research_coverage.last_at ELSE 0 END),
   first_at = MIN(research_coverage.first_at, excluded.first_at),
@@ -194,34 +278,18 @@ ON CONFLICT(bucket, source, epoch) DO UPDATE SET
 			return err
 		}
 		defer stmt.Close()
-		for _, sample := range samples {
-			if sample.At.IsZero() {
-				continue
-			}
-			if !validResearchCoverageSource(sample.Source) {
+		for _, b := range brackets {
+			p := b.point
+			if !validResearchCoverageSource(p.Source) {
 				return ErrResearchCoverageSource
 			}
-			epoch := sample.Epoch
-			if tag, ok := NormalizeResearchTag(epoch); ok {
-				epoch = tag
-			} else {
-				epoch = ""
-			}
-			at := sample.At.UTC().Unix()
-			failures := 0
-			if !sample.OK {
-				failures = 1
-			}
-			recorder := sample.Recorder
+			epoch, _ := NormalizeResearchTag(p.Epoch)
+			recorder := b.recorder
 			if len(recorder) > 64 {
 				recorder = recorder[:64]
 			}
-			skipped := sample.Skipped
-			if skipped < 0 {
-				skipped = 0
-			}
-			if _, err := stmt.ExecContext(ctx, researchCoverageBucketStart(sample.At), sample.Source, epoch,
-				failures, skipped, at, at, recorder, formatFixedUTC(time.Now())); err != nil {
+			if _, err := stmt.ExecContext(ctx, p.Bucket.Unix(), p.Source, epoch, p.Samples, p.Failures, p.Skipped,
+				p.First.Unix(), p.Last.Unix(), int64(p.MaxGap/time.Second), recorder, formatFixedUTC(time.Now())); err != nil {
 				return err
 			}
 		}
@@ -248,7 +316,7 @@ func (s *Store) ResearchCoverageBetween(ctx context.Context, since, until time.T
 	if err != nil {
 		return nil, err
 	}
-	if err := s.ensureResearchCoverage(); err != nil {
+	if err := s.ensureResearchCoverage(ctx); err != nil {
 		return nil, err
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT bucket, source, epoch, samples, failures, skipped, first_at, last_at, max_gap, restarts
@@ -328,54 +396,92 @@ func (s *Store) ResearchCoveredCowrie(ctx context.Context, since, until time.Tim
 	return covered, err
 }
 
-// ResearchHourActivity is one UTC hour of source-scoped event aggregates. A
-// session is counted once per hour for each signal it contributed to.
+// ResearchHourActivity is one UTC hour of source-scoped event aggregates.
+// Each Cowrie count is distinct eligible sessions within one category; a
+// session can appear in several. Unclassified files are a data-quality count.
 type ResearchHourActivity struct {
 	Start           time.Time
-	Cowrie          CowrieActivity
-	JournalAccepted int
+	Cowrie          ResearchHourSessions
+	JournalAccepted int64
 }
 
-// ResearchHourActivityBetween groups the same eligible signals as
-// WindowActivityBetween into UTC hours using the exact event time column. It is
-// a bounded aggregate for the coverage/sensor views; zeros mean a covered quiet
-// hour, never that an unobserved hour was quiet.
+// ResearchHourSessions keeps snapshot semantics separate from the historical
+// WindowActivity Download count, which includes other kinds of file event.
+type ResearchHourSessions struct {
+	Connected, Accepted, Commands, Tunnels      int64
+	Uploads, NetworkDownloads, DownloadFailures int64
+	Redirects, StdinWrites, UnclassifiedFiles   int64
+}
+
+// ResearchHourActivityBetween applies the same eligibility and exact-time
+// window as before, but uses the weekly report's file evidence classifier.
+// Only the manifest caller can decide whether an absent hour was covered.
 func (s *Store) ResearchHourActivityBetween(ctx context.Context, since, until time.Time) ([]ResearchHourActivity, error) {
 	since, until = since.UTC(), until.UTC()
 	if !until.After(since) || until.Sub(since) > ResearchCoverageMaxWindow {
 		return nil, ErrResearchCoverageWindow
 	}
-	predicate := "(" + cowrieActivityScope + " AND kind IN ('connect','accepted','command','file_upload','file_download','tunnel'))" +
-		" OR (source='journal' AND kind='accepted')"
-	window, args := globalEventTimeBranches("source,kind,session_id", &since, predicate, nil)
+	// This is a time-window aggregate, not a session lookup: don't let the
+	// low-selectivity source prefix send SQLite through all Cowrie history.
+	predicate := "(+" + cowrieActivityScope + " AND kind IN ('connect','accepted','command','file_upload','file_download','tunnel'))" +
+		" OR (+source='journal' AND kind='accepted')"
+	// Do not carry unrelated raw log bodies through the time window. For an
+	// upload the normalized kind already suffices; only downloads need raw.
+	window, args := globalEventTimeBranches("id,source,kind,session_id,CASE WHEN kind='file_download' THEN raw END AS raw", &since, predicate, nil)
 	rows, err := s.db.QueryContext(ctx, `SELECT substr(exact_ts,1,13) AS hour,
-		COUNT(DISTINCT session_id) FILTER (WHERE source='cowrie' AND kind='connect'),
-		COUNT(DISTINCT session_id) FILTER (WHERE source='cowrie' AND kind='accepted'),
-		COUNT(DISTINCT session_id) FILTER (WHERE source='cowrie' AND kind='command'),
-		COUNT(DISTINCT session_id) FILTER (WHERE source='cowrie' AND kind='file_upload'),
-		COUNT(DISTINCT session_id) FILTER (WHERE source='cowrie' AND kind='file_download'),
-		COUNT(DISTINCT session_id) FILTER (WHERE source='cowrie' AND kind='tunnel'),
-		COUNT(*) FILTER (WHERE source='journal')
-		FROM (`+window+`) WHERE exact_ts>=? AND exact_ts<? GROUP BY hour ORDER BY hour`,
-		append(args, formatFixedUTC(since), formatFixedUTC(until))...)
+		CASE WHEN source='journal' THEN 'journal_accepted'
+		     WHEN kind IN ('file_upload','file_download') THEN `+fileActivityKindSQL+`
+		     ELSE kind END AS signal,
+		COUNT(DISTINCT CASE WHEN source='journal' THEN id ELSE session_id END)
+		FROM (`+window+`) e WHERE exact_ts<? GROUP BY hour,signal ORDER BY hour,signal`,
+		append(args, formatFixedUTC(until))...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var out []ResearchHourActivity
+	var previous string
 	for rows.Next() {
-		var hour string
-		var item ResearchHourActivity
-		if err := rows.Scan(&hour, &item.Cowrie.Connected, &item.Cowrie.Accepted, &item.Cowrie.Commands,
-			&item.Cowrie.Upload, &item.Cowrie.Download, &item.Cowrie.Tunnel, &item.JournalAccepted); err != nil {
+		var hour, signal string
+		var n int64
+		if err := rows.Scan(&hour, &signal, &n); err != nil {
 			return nil, err
 		}
-		parsed, err := time.Parse("2006-01-02T15", hour)
-		if err != nil {
-			return nil, fmt.Errorf("research activity hour %q: %w", hour, err)
+		if len(out) == 0 || hour != previous {
+			start, err := time.Parse("2006-01-02T15", hour)
+			if err != nil {
+				return nil, fmt.Errorf("research activity hour %q: %w", hour, err)
+			}
+			out = append(out, ResearchHourActivity{Start: start})
+			previous = hour
 		}
-		item.Start = parsed.UTC()
-		out = append(out, item)
+		item := &out[len(out)-1]
+		switch signal {
+		case "connect":
+			item.Cowrie.Connected = n
+		case "accepted":
+			item.Cowrie.Accepted = n
+		case "command":
+			item.Cowrie.Commands = n
+		case "tunnel":
+			item.Cowrie.Tunnels = n
+		case "upload":
+			item.Cowrie.Uploads = n
+		case "download":
+			item.Cowrie.NetworkDownloads = n
+		case "download_failed":
+			item.Cowrie.DownloadFailures = n
+		case "redirect":
+			item.Cowrie.Redirects = n
+		case "stdin":
+			item.Cowrie.StdinWrites = n
+		case "unknown":
+			item.Cowrie.UnclassifiedFiles = n
+		case "journal_accepted":
+			item.JournalAccepted = n
+		default:
+			return nil, errors.New("research hour: unsupported activity class")
+		}
 	}
 	return out, rows.Err()
 }
@@ -383,13 +489,13 @@ func (s *Store) ResearchHourActivityBetween(ctx context.Context, since, until ti
 // PruneResearchCoverage removes buckets older than cutoff. The series is tiny
 // (two sources, 288 buckets/day), so one bounded DELETE is enough.
 func (s *Store) PruneResearchCoverage(ctx context.Context, cutoff time.Time) error {
-	if err := s.ensureResearchCoverage(); err != nil {
+	if err := s.ensureResearchCoverage(ctx); err != nil {
 		return err
 	}
-	if _, err := s.execWriteContext(ctx, `DELETE FROM research_coverage WHERE bucket<?`, researchCoverageBucketStart(cutoff)); err != nil {
+	return s.WithTxContext(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM research_coverage WHERE bucket<?`, researchCoverageBucketStart(cutoff))
 		return err
-	}
-	return nil
+	})
 }
 
 func (s *Store) execWriteContext(ctx context.Context, query string, args ...any) (sql.Result, error) {

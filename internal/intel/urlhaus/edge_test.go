@@ -66,7 +66,6 @@ func TestVetAcceptsLegitimateOddButValidURLs(t *testing.T) {
 		"hTtP://evil.tld/x",
 		"http://evil.tld/" + strings.Repeat("a", 2000),
 		"http://evil.tld:8080/bins/x86",
-		"http://evil.tld/x?id=123&v=2",
 	} {
 		c := goodCandidate()
 		c.URL = u
@@ -97,6 +96,23 @@ func TestVetRejectsCredentialsAndBadPorts(t *testing.T) {
 		}
 		if !strings.Contains(reason, want) {
 			t.Errorf("%q rejected for %q, want %q", u, reason, want)
+		}
+	}
+}
+
+func TestVetRejectsURLsWithPotentialSecrets(t *testing.T) {
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	for _, raw := range []string{
+		"https://example.com/file?temporary=dummy",
+		"https://example.com/file#dummy",
+		"https://example.com/file?",
+		"https://example.com/file%20name",
+	} {
+		candidate := goodCandidate()
+		candidate.URL = raw
+		ok, reason := Vet(candidate, now)
+		if ok || !strings.Contains(reason, "query, fragment, or escape") {
+			t.Errorf("sensitive URL policy: eligible=%v reason=%q", ok, reason)
 		}
 	}
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Patch cowrie/shell/bashparse.py: bound what one input costs the parser.
 
-WHY (payload-yield Phase B Task 8b, re-anchored on Cowrie v3.1.8): Cowrie
+WHY (payload-yield Phase B Task 8b, re-anchored on Cowrie v3.1.12): Cowrie
 parses every command line, script, command substitution and here-document
 body with a Lark Earley grammar on the reactor thread, so while one input
 parses every other session waits. Measured with the ShardLure patch set (x86;
@@ -31,7 +31,8 @@ arm is slower):
   input that needs the grammar is refused at once. Whatever shape an input
   takes, one connection spends at most the budget plus one parse (the 10 s
   parse timeout) in the grammar. It bounds grammar time only, not the time
-  spent running what parsed.
+  spent running what parsed. This is separate from v3.1.12's connection CPU
+  accounting, which wraps the shell's input handling, including cache hits.
 * v3.1.8 reads multi-line input like bash: a line-fed shell (interactive, or
   `bash` reading the channel's stdin) joins each new line onto a construct
   still open (an `if` without its `fi`) and parses the whole pending text
@@ -50,13 +51,17 @@ arm is slower):
   the grammar runs; production's deepest input in 28,479 commands and 104
   captured scripts nests 6 levels. A here-document body is scanned only when
   it holds a `$(` or backtick, since its plain parentheses are text.
+* Cowrie v3.1.12 recognises `!` only in command position. Bound nested
+  negations in the statement splitter, where that distinction is known, not
+  in the scan: `echo !` is an ordinary command. This covers remembered trees
+  and reused substitutions as well as fresh parses.
 * Nesting the scan does not count (if, while, `{ }`) parses in linear time
   but can still exhaust the stack; that RecursionError, in the grammar or in
   the statement splitter, fails the one parse instead of escaping into the
   protocol.
 
-Every refusal raises ParseRefusedError, a ParseTimeoutError, from _lark_parse,
-so it takes the path stock v3.1.8 already gives a timed-out parse: a command
+A ParseRefusedError is a ParseTimeoutError, so a refusal in the grammar or
+the splitter takes the path stock v3.1.12 gives a timed-out parse: a command
 line answers bash's "syntax error: unexpected end of file" with status 2, and a
 here-document body is used as written. A refusal is no new kind of answer.
 Nothing is ever executed.
@@ -125,6 +130,10 @@ _NEST_WORD_BREAK = frozenset(" \t\r\n;&|<>()")
 # closes is read as a word on a second pass (nesting_too_deep).
 _NEST_CASE_HEAD = re.compile(r"case(?:[ \t]|\\\r?\n)")
 _NEST_ESAC = re.compile(r"esac(?![^ \t\r\n;&|<>()])")
+# PARAM_OP's operand is literal, even a run of "(" or a blank followed by
+# "#". Neither opens a group or comment. Match only the grammar's operands.
+_NEST_PARAM_OP = re.compile(r"""\$\{[_a-zA-Z0-9]+(?:##?|%%?|:?[-+])[^}$`'"\\]*\}""")
+_NEST_ARITH = re.compile(r"\$\(\(" + ARITH_BODY + r"\)\)")
 
 
 def _nesting_scan(text: str, ignore: frozenset[int]) -> tuple[int, set[int]]:
@@ -173,7 +182,22 @@ def _nesting_scan(text: str, ignore: frozenset[int]) -> tuple[int, set[int]]:
                 pos = close + 1
                 word_start = False
                 continue
+            if ch == "$" and text.startswith("${", pos):
+                param = _NEST_PARAM_OP.match(text, pos, end)
+                if param is not None:
+                    pos = param.end()
+                    word_start = False
+                    continue
             if ch == "$" and text.startswith("$(", pos):
+                if text.startswith("$((", pos):
+                    arith = _NEST_ARITH.match(text, pos, end)
+                    if arith is not None:
+                        # Count both levels and any inner substitutions, but
+                        # don't let expression text hide the following words.
+                        spans.append((pos + 3, arith.end() - 2, depth + 2))
+                        pos = arith.end()
+                        word_start = False
+                        continue
                 stack.append(("$(", 0))
                 depth += 1
                 pos += 2
@@ -361,6 +385,8 @@ NEW_SPLIT = r'''        except (LarkError, ParseTimeoutError):
             return [SyntaxError_(token="", lineno=self._end_line(line))]
         try:
             statements = self._split_statements(line, tree)
+        except ParseRefusedError:
+            return [SyntaxError_(token="", lineno=self._end_line(line))]
         except RecursionError:
             self._log.warn(
                 "Shell parse hit the recursion limit (input: {length} characters)",
@@ -373,7 +399,7 @@ NEW_SPLIT = r'''        except (LarkError, ParseTimeoutError):
 # _lark_parse(), _end_line() and _node_line(): the one grammar entry point,
 # and the line numbers a reused $(...) body must keep. Named OLD/NEW: the
 # release contract and check-cowrie-patches.sh's drift step read that name.
-OLD = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
+OLD = r'''    def _lark_parse(self, text: str, start: str) -> Tree[Token]:
         """Run the grammar from ``start`` over ``text`` under the parse time
         limit, collecting the Earley garbage afterwards for larger input.
         Raises the Lark error or :class:`ParseTimeoutError`."""
@@ -398,7 +424,7 @@ OLD = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
         the last."""
         return len(line.rstrip("\n").split("\n")) + 1 + self._line_offset
 
-    def _node_line(self, node: Tree | Token | None) -> int:
+    def _node_line(self, node: Tree[Token] | Token | None) -> int:
         """The 1-based source line a grammar node starts on, or 0."""
         if isinstance(node, Token):
             return node.line + self._line_offset if node.line else 0
@@ -407,7 +433,7 @@ OLD = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
         return 0
 '''
 
-NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
+NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree[Token]:
         """Run the grammar from ``start`` over ``text`` under the parse time
         limit, collecting the Earley garbage afterwards for larger input.
         Raises the Lark error or :class:`ParseTimeoutError`.
@@ -483,14 +509,15 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
     # body's first line and the input ends where the body ends, exactly as a
     # fresh parse of the body numbered them, so the "line N:" of its errors
     # is unchanged.
-    _reuse: tuple[str, str, Tree] | None = None
+    _negation_depth = 0
+    _reuse: tuple[str, str, Tree[Token]] | None = None
     _line_shift = 0
     _reuse_end: int | None = None
     # The last input that ended inside an open compound command, and its tree
     # (see _extend_pending).
-    _pending_tree: tuple[str, Tree] | None = None
+    _pending_tree: tuple[str, Tree[Token]] | None = None
 
-    def _extend_pending(self, line: str, scanned: ScanResult) -> Tree | None:
+    def _extend_pending(self, line: str, scanned: ScanResult) -> Tree[Token] | None:
         """The tree of ``line`` built from the remembered tree of an earlier
         input it extends and a parse of the new lines alone, or None.
 
@@ -528,7 +555,7 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
         return Tree(tree.data, children, meta)
 
     def _remember_pending(
-        self, line: str, scanned: ScanResult, tree: Tree, statements: list[Statement]
+        self, line: str, scanned: ScanResult, tree: Tree[Token], statements: list[Statement]
     ) -> None:
         """Keep ``line``'s tree for _extend_pending when it ends inside an
         open compound command at a clean line boundary. One per parser: the
@@ -552,7 +579,7 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
             return self._reuse_end
         return len(line.rstrip("\n").split("\n")) + 1 + self._line_offset
 
-    def _node_line(self, node: Tree | Token | None) -> int:
+    def _node_line(self, node: Tree[Token] | Token | None) -> int:
         """The 1-based source line a grammar node starts on, or 0."""
         if isinstance(node, Token):
             raw = node.line or 0
@@ -587,7 +614,7 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
             return state
         return {"memo": {}, "chars": 0, "spent": 0.0, "warned": False}
 
-    def _memo_lookup(self, key: tuple[str, str]) -> Tree | tuple | None:
+    def _memo_lookup(self, key: tuple[str, str]) -> Tree[Token] | tuple | None:
         """The remembered grammar result for (rule, input): a tree (the
         evaluator mutates statements, never the tree) or a syntax error
         record. Only results that depend on the input alone are remembered,
@@ -596,7 +623,7 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
             return None
         return self._connection_state()["memo"].get(key)
 
-    def _memo_put(self, key: tuple[str, str], entry: Tree | tuple) -> None:
+    def _memo_put(self, key: tuple[str, str], entry: Tree[Token] | tuple) -> None:
         if len(key[1]) > PARSE_MEMO_ENTRY_CHARS:
             return
         state = self._connection_state()
@@ -613,7 +640,9 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
         memo[key] = entry
         state["chars"] += len(key[1])
 
-    def _split_reused(self, source: str, line: str, body: Tree) -> list[Statement] | None:
+    def _split_reused(
+        self, source: str, line: str, body: Tree[Token]
+    ) -> list[Statement] | None:
         """The statements of a ``$(...)`` body, from the ``start`` tree the
         grammar built for it inside ``line``: what parse(source) returns,
         with the word trees still pointing into ``line``. None when the body
@@ -628,13 +657,13 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
         self._reuse_end = len(source.rstrip("\n").split("\n")) + 1 + self._line_offset
         try:
             return self._split_statements(line, body)
-        except RecursionError:
+        except (ParseRefusedError, RecursionError):
             return [SyntaxError_(token="", lineno=self._reuse_end)]
         finally:
             self._line_shift = 0
             self._reuse_end = None
 
-    def _substitute(self, line: str, node: Tree) -> Awaitable[str]:
+    def _substitute(self, line: str, node: Tree[Token]) -> Awaitable[str]:
         """Run a ``$(...)`` through the context's command_substitution.
 
         ShardLure (shell-parse-bounds.py): the body was parsed with the
@@ -661,6 +690,21 @@ NEW = r'''    def _lark_parse(self, text: str, start: str) -> Tree:
             return self.context.command_substitution(source)
         finally:
             self._reuse = None
+'''
+
+# Only the splitter knows which "!" words actually recurse into a pipeline.
+OLD_NEGATION = r'''        if self._word_literal(cursor.peek()) == "!":
+            return self._parse_negation(line, cursor, op)
+'''
+
+NEW_NEGATION = r'''        if self._word_literal(cursor.peek()) == "!":
+            if self._negation_depth >= MAX_NESTING_DEPTH:
+                raise ParseRefusedError
+            self._negation_depth += 1
+            try:
+                return self._parse_negation(line, cursor, op)
+            finally:
+                self._negation_depth -= 1
 '''
 
 # _expand_heredoc(): a $(...) in a here-document body.
@@ -709,6 +753,7 @@ BLOCKS = (
     (OLD_TREE, NEW_TREE),
     (OLD_SPLIT, NEW_SPLIT),
     (OLD, NEW),
+    (OLD_NEGATION, NEW_NEGATION),
     (OLD_HEREDOC, NEW_HEREDOC),
     (OLD_ATOM, NEW_ATOM),
     (OLD_DQ, NEW_DQ),

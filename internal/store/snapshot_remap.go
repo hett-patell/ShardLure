@@ -85,6 +85,9 @@ func RemapSnapshotPaths(ctx context.Context, dbPath string, sourceRoots, targetR
 	}{
 		{"artifacts", "local_path", "evidence", "1", 1},
 		{"capture_file_jobs", "result_path", "evidence", "1", 24},
+		// Pending deletions never require expired bytes to be present in the
+		// bundle. Rebase the intent without granting access to the original path.
+		{"evidence_retention", "path", "evidence", "1", 31},
 		{"ingest_state", "path", "cowrie-logs", "source='cowrie'", 1},
 	} {
 		if before.Schema < target.since {

@@ -204,13 +204,46 @@ func TestResearchHourActivityCountsUTCEdgesAndSources(t *testing.T) {
 	if got[0].Start != hour {
 		t.Fatalf("first hour = %v, want %v", got[0].Start, hour)
 	}
-	wantFirst := ResearchHourActivity{Start: hour, Cowrie: CowrieActivity{Connected: 1, Accepted: 1, Commands: 1, Upload: 1, Download: 1, Tunnel: 1}, JournalAccepted: 1}
+	wantFirst := ResearchHourActivity{Start: hour, Cowrie: ResearchHourSessions{Connected: 1, Accepted: 1, Commands: 1, Uploads: 1, UnclassifiedFiles: 1, Tunnels: 1}, JournalAccepted: 1}
 	if got[0] != wantFirst {
 		t.Fatalf("first hour = %+v, want %+v", got[0], wantFirst)
 	}
-	wantSecond := ResearchHourActivity{Start: hour.Add(time.Hour), Cowrie: CowrieActivity{Connected: 2, Commands: 1}, JournalAccepted: 1}
+	wantSecond := ResearchHourActivity{Start: hour.Add(time.Hour), Cowrie: ResearchHourSessions{Connected: 2, Commands: 1}, JournalAccepted: 1}
 	if got[1] != wantSecond {
 		t.Fatalf("second hour = %+v, want %+v", got[1], wantSecond)
+	}
+}
+
+func TestResearchHourClassifiesLegacyFileEventsAtExactUTCWindow(t *testing.T) {
+	st := newTestStore(t, "research-coverage-legacy-files.db")
+	hour := time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC)
+	end := hour.Add(time.Hour)
+	for _, f := range []struct {
+		ts           time.Time
+		session, raw string
+	}{
+		{hour.Add(-time.Nanosecond), "outside-start", funnelNetworkRaw},
+		{hour, "in-window", funnelFailedRaw},
+		{end.Add(-time.Nanosecond), "in-window", funnelNetworkRaw},
+		{end, "outside-end", funnelNetworkRaw},
+	} {
+		e := &models.Event{TS: f.ts, Source: models.SourceCowrie, Kind: models.KindFileDown,
+			SessionID: f.session, ActorID: "fixture-actor", Raw: f.raw}
+		if err := st.InsertEvent(e); err != nil {
+			t.Fatal(err)
+		}
+		makeResearchLegacy(t, st, e.ID, f.ts)
+	}
+	// Journal acceptances count records, not Cowrie sessions.
+	for range 2 {
+		if err := st.InsertEvent(&models.Event{TS: hour, Source: models.SourceJournal, Kind: models.KindAccepted}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := st.ResearchHourActivityBetween(t.Context(), hour, end)
+	want := ResearchHourActivity{Start: hour, Cowrie: ResearchHourSessions{NetworkDownloads: 1, DownloadFailures: 1}, JournalAccepted: 2}
+	if err != nil || len(got) != 1 || got[0] != want {
+		t.Fatalf("legacy hourly activity = %+v, %v; want %+v", got, err, want)
 	}
 }
 
@@ -225,5 +258,34 @@ func TestResearchDeploymentMetadataRejectsUnsafeTags(t *testing.T) {
 	}
 	if got.Complete() {
 		t.Fatal("unsafe epoch accepted as complete metadata")
+	}
+}
+
+func TestResearchCoverageCompleteValidatesStoredBracket(t *testing.T) {
+	start := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	base := ResearchCoveragePoint{Bucket: start, Samples: 10, First: start.Add(15 * time.Second),
+		Last: start.Add(285 * time.Second), MaxGap: 30 * time.Second}
+	if !base.Complete() {
+		t.Fatal("a quiet, exactly bracketed bucket with nine 30-second intervals must count")
+	}
+	for name, change := range map[string]func(*ResearchCoveragePoint){
+		"first before bucket":        func(p *ResearchCoveragePoint) { p.Samples++; p.First = start.Add(-time.Second) },
+		"last at exclusive boundary": func(p *ResearchCoveragePoint) { p.Samples++; p.Last = start.Add(ResearchCoverageBucket) },
+		"off grid UTC bucket": func(p *ResearchCoveragePoint) {
+			p.Bucket = start.Add(time.Second)
+			p.First = p.First.Add(time.Second)
+			p.Last = p.Last.Add(time.Second)
+		},
+		"negative gap":                  func(p *ResearchCoveragePoint) { p.MaxGap = -time.Second },
+		"zero gap despite elapsed time": func(p *ResearchCoveragePoint) { p.MaxGap = 0 },
+		"too few samples for span":      func(p *ResearchCoveragePoint) { p.Samples-- },
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := base
+			change(&p)
+			if p.Complete() {
+				t.Fatalf("unsupported stored bracket counted as complete: %+v", p)
+			}
+		})
 	}
 }

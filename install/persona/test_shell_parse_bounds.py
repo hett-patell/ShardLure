@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Pin what shell-parse-bounds.py promises, without Cowrie's dependencies.
 
-Loads the checked-out Cowrie's patched src/cowrie/shell/bashparse.py (v3.1.8)
+Loads the checked-out Cowrie's patched src/cowrie/shell/bashparse.py (v3.1.12)
 with stand-ins for lark, twisted.logger and Cowrie's config, the real
 stdlib-only cowrie.shell.{prescan,parser,arithmetic} beside it, and a counting
 stub in place of the Earley parser, so CI (which has neither lark nor Twisted)
@@ -11,7 +11,9 @@ exercises the patch's own logic:
   review (a "#" after "$(...)", quoted and continued case heads, an unclosed
   case head, a "\\"-newline inside double quotes), the inputs it must still
   accept, and linear time on 64 KiB;
-- _lark_parse, the one grammar entry point: a refused input never reaches the
+- the real statement splitter: only an actual negation counts toward the
+  negation depth limit, even in a cached function or a reused substitution;
+- _lark_parse, the one grammar entry point: a scan refusal never reaches the
   grammar and raises ParseRefusedError (a ParseTimeoutError); a here-document
   body is scanned only when it holds a $( or backtick;
 - the per-connection memo: a repeat is answered from the remembered tree or
@@ -152,7 +154,7 @@ def setUpModule():
     if BP is None:
         home = os.environ.get("COWRIE_HOME")
         if not home:
-            raise unittest.SkipTest("set COWRIE_HOME to a Cowrie v3.1.8 checkout with"
+            raise unittest.SkipTest("set COWRIE_HOME to a Cowrie v3.1.12 checkout with"
                                     " shell-parse-bounds.py applied")
         BP = load(Path(home))
 
@@ -232,6 +234,16 @@ class NestingScanTests(unittest.TestCase):
         self.assertRefused('echo "\\\n"# ' + deep(120))
         self.assertAccepted('echo "a\\\nb"; echo ok')
         self.assertAccepted('echo "a"#b')
+
+    def test_parameter_operands_are_literal(self):
+        self.assertAccepted("echo ${value:-" + "(" * 40 + "}")
+        self.assertRefused("echo ${value%% #} " + deep(17))
+        self.assertRefused("echo ${value:-default}# " + deep(17))
+
+    def test_arithmetic_is_one_word_with_nested_substitutions(self):
+        self.assertAccepted("echo $((1 << 2))")
+        self.assertRefused("echo $((1 << 2))# " + deep(17))
+        self.assertRefused("echo " + deep(14, "$((1 + $(echo 2)))"))
 
     def test_backtick_bodies_count(self):
         self.assertRefused("echo " + "`echo " * 1 + deep(16) + "`")
@@ -424,6 +436,63 @@ class ParseTests(ParseTestCase):
         self.assertEqual(p._end_line("a\nb"), 7)
         self.assertEqual(p._node_line(BP.Token("WORD", "w", line=2)), 6)
         self.assertEqual(p._node_line(BP.Token("WORD", "w")), 0)
+
+
+class StatementGrammar(Grammar):
+    """Flat tokens for space-separated fixtures; use Cowrie's real splitter."""
+
+    operators = {"()": "FUNC_PARENS", ";": "SEP", "&&": "SEP", "|": "PIPE"}
+
+    def parse(self, text, start="start"):
+        self.calls.append(text)
+        return BP.Tree(start, [
+            BP.Token(self.operators[word], word) if word in self.operators
+            else BP.Tree("word", [BP.Token("LITERAL", word)])
+            for word in text.split()
+        ])
+
+
+class NegationTests(ParseTestCase):
+    def test_negated_pipeline_in_memoized_function(self):
+        grammar = self.use(StatementGrammar())
+        p = BP.BashParser(types.SimpleNamespace())
+        line = "check () { if true && ! false | true ; then return 1 ; fi ; }"
+        for _ in range(2):
+            function, = p.parse(line)
+            self.assertIsInstance(function, BP.FunctionDef)
+            self.assertEqual(function.name, "check")
+            condition, body = function.body[0].branches[0]
+            negated = condition[1]
+            self.assertIsInstance(negated, BP.Negation)
+            self.assertEqual(negated.op, "&&")
+            self.assertIsInstance(negated.statement, BP.Pipeline)
+            self.assertIsNone(negated.statement.op)
+            self.assertEqual([p._word_literal(item) for item in body[0].items], ["return", "1"])
+            # Runtime statement changes must not carry over to a memo hit.
+            function.body.clear()
+        self.assertEqual(grammar.calls, [line])
+
+    def test_only_nested_negations_count_and_refusal_unwinds(self):
+        self.use(StatementGrammar())
+        p = BP.BashParser(types.SimpleNamespace())
+        limit = BP.MAX_NESTING_DEPTH
+        self.assertTrue(is_error(p.parse("! " * (limit + 1) + "true")))
+        statement, = p.parse("! " * limit + "true")
+        for _ in range(limit):
+            self.assertIsInstance(statement, BP.Negation)
+            statement = statement.statement
+        self.assertIsInstance(statement, BP.Command)
+        args, = p.parse("echo " + "! " * (limit + 1))
+        self.assertEqual(len(args.items), limit + 2)
+        self.assertEqual(len(p.parse("! false ; " * (limit + 1))), limit + 1)
+
+    def test_reused_substitution_enforces_the_same_limit(self):
+        p = BP.BashParser(types.SimpleNamespace())
+        source = "! " * (BP.MAX_NESTING_DEPTH + 1) + "true"
+        body = StatementGrammar().parse(source)
+        body.meta.start_pos = 2
+        p._reuse = (source, "$(" + source + ")", body)
+        self.assertTrue(is_error(p.parse(source)))
 
 
 class ReuseTests(ParseTestCase):

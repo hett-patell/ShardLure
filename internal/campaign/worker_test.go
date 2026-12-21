@@ -811,3 +811,39 @@ func TestMatchingVersionResetsNothing(t *testing.T) {
 		t.Fatalf("a matching version reset the lines (%d kept, logged %q)", kept, logged)
 	}
 }
+
+func TestRegroupUsesSameWindowForEvidenceAndPopulation(t *testing.T) {
+	st := openStore(t)
+	// Seed the current recorder version before inserting already-derived
+	// evidence; the first-ever version reset would otherwise clear the keys.
+	if _, err := st.ResetScriptsForVersion(t.Context(), script.Version); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for i := 0; i < 28; i++ {
+		actor := fmt.Sprintf("cowrie:fixture-%d", i)
+		when := now.Add(-time.Hour)
+		if i >= 2 {
+			when = now.Add(-48 * time.Hour)
+		}
+		if err := st.UpsertActor(&models.Actor{ID: actor, Source: models.SourceCowrie, FirstSeen: when, LastSeen: when}); err != nil {
+			t.Fatal(err)
+		}
+		at := when.Format("2006-01-02T15:04:05.000000000Z")
+		if err := st.WithTx(func(tx *sql.Tx) error {
+			_, err := tx.Exec("INSERT INTO campaign_evidence(kind,value,session_id,actor_id,first_seen,last_seen) VALUES('ssh_key','fixture-key',?,?,?,?)",
+				fmt.Sprintf("s-%d", i), actor, at, at)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w := NewWorker(st, 1, t.TempDir())
+	defer w.Close()
+	if err := w.Tick(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := st.ListCampaigns(t.Context(), 10); err != nil || len(list) != 1 || list[0].Actors != 2 {
+		t.Fatalf("only recent evidence should form a two-actor campaign, got %+v (%v)", list, err)
+	}
+}

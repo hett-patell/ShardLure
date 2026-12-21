@@ -105,7 +105,7 @@ func TestUnmatchedPathsAreNotTheDashboard(t *testing.T) {
 			s := newAuthTestServer(t, c.token)
 			var h http.HandlerFunc
 			if strings.HasPrefix(c.path, "/api/") {
-				h = s.guard(s.handleAPINotFound)
+				h = s.guardRead(s.handleAPINotFound)
 			} else {
 				h = s.handleIndex
 			}

@@ -11,6 +11,7 @@ import (
 
 	"github.com/networkshard/shardlure/internal/actor"
 	"github.com/networkshard/shardlure/internal/intel/abuseipdb"
+	"github.com/networkshard/shardlure/internal/shelltext"
 	"github.com/networkshard/shardlure/internal/store"
 )
 
@@ -80,6 +81,7 @@ type commandRow struct {
 	User     string `json:"user"`
 	Actor    string `json:"actor"`
 	Command  string `json:"command"`
+	NonText  bool   `json:"nonText,omitempty"`
 	Session  string `json:"session,omitempty"`
 	SHA256   string `json:"sha256,omitempty"`
 	Filename string `json:"filename,omitempty"`
@@ -107,15 +109,14 @@ type actorCampaignJSON struct {
 }
 
 func (s *Server) handleIntelPage(w http.ResponseWriter, r *http.Request) {
-	// Page route: accept ?token= so a browser navigation can load the HTML,
-	// whose JS then uses the header for /api calls. See requirePageAuth.
+	// The browser uses the HttpOnly sign-in cookie for both HTML and API calls.
 	if !s.requirePageAuth(w, r) {
 		return
 	}
 	if !s.applicationAvailable(w, r) {
 		return
 	}
-	s.writeDashboardHTML(w, intelHTML)
+	s.writeDashboardHTML(w, r, intelHTML)
 }
 
 func (s *Server) handleIntel(w http.ResponseWriter, r *http.Request) {
@@ -282,7 +283,7 @@ func (s *Server) handleIntel(w http.ResponseWriter, r *http.Request) {
 		for _, u := range usersByActor[a.ID] {
 			row.TopUsers = append(row.TopUsers, topUserRow{User: u.Username, Hits: u.Count})
 		}
-		row.LastCommand = lastCmdByActor[a.ID]
+		row.LastCommand, _ = summaryCommandText(lastCmdByActor[a.ID])
 		resp.Actors = append(resp.Actors, row)
 	}
 
@@ -292,7 +293,7 @@ func (s *Server) handleIntel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, c := range cmds {
-		resp.RecentCommands = append(resp.RecentCommands, commandRowFromEvent(c))
+		resp.RecentCommands = append(resp.RecentCommands, recentCommandRow(c))
 	}
 
 	_ = json.NewEncoder(w).Encode(resp)
@@ -402,6 +403,22 @@ func (s *Server) handleActorDetail(w http.ResponseWriter, r *http.Request) {
 		ReportEligible: reportEligible,
 		Campaigns:      camps,
 	})
+}
+
+// The dashboard summary is not the evidence view. Keep the original input
+// in actor/session details; don't pass binary-looking text to the table or
+// command palette. Printable Unicode and multiline commands remain readable.
+func recentCommandRow(e store.CommandEvent) commandRow {
+	row := commandRowFromEvent(e)
+	row.Command, row.NonText = summaryCommandText(row.Command)
+	return row
+}
+
+func summaryCommandText(cmd string) (string, bool) {
+	if !shelltext.IsText(cmd) {
+		return "Non-text shell input", true
+	}
+	return cmd, false
 }
 
 func commandRowFromEvent(e store.CommandEvent) commandRow {

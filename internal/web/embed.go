@@ -1,31 +1,77 @@
 package web
 
 import (
+	"compress/gzip"
 	"embed"
+	"html/template"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
-func (s *Server) writeDashboardHTML(w http.ResponseWriter, html string) {
+func (s *Server) writeDashboardHTML(w http.ResponseWriter, r *http.Request, html string) {
+	if s.dashboardCredential().hasSession(r) {
+		w.Header().Set("Referrer-Policy", "same-origin")
+		html = strings.Replace(html, "<!-- dashboard-session -->", `<form method="post"><button type="submit" name="action" value="sign-out">Sign out</button></form>`, 1)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	var out io.Writer = w
+	if r.URL.Path == "/intel" {
+		w.Header().Add("Vary", "Accept-Encoding")
+		if acceptsDashboardGzip(r.Header.Values("Accept-Encoding")) {
+			w.Header().Set("Content-Encoding", "gzip")
+			if r.Method == http.MethodHead {
+				return
+			}
+			zip, _ := gzip.NewWriterLevel(w, gzip.BestSpeed)
+			defer zip.Close()
+			out = zip
+		}
+	}
 	if s.geo != nil && s.geo.mmdb.usesDBIPCityLite() {
 		before, after, ok := strings.Cut(html, "<!-- geoip-attribution -->")
 		if ok {
-			_, _ = io.WriteString(w, before)
-			_, _ = io.WriteString(w, `<footer><small><a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a></small></footer>`)
-			_, _ = io.WriteString(w, after)
+			_, _ = io.WriteString(out, before)
+			_, _ = io.WriteString(out, `<footer><small><a href="https://db-ip.com" rel="noreferrer">IP Geolocation by DB-IP</a></small></footer>`)
+			_, _ = io.WriteString(out, after)
 			return
 		}
 	}
-	_, _ = io.WriteString(w, html)
+	_, _ = io.WriteString(out, html)
 }
+
+func acceptsDashboardGzip(headers []string) bool {
+	for _, header := range headers {
+		for _, entry := range strings.Split(header, ",") {
+			coding, parameter, hasParameter := strings.Cut(entry, ";")
+			if !strings.EqualFold(strings.TrimSpace(coding), "gzip") {
+				continue
+			}
+			if !hasParameter {
+				return true
+			}
+			name, value, found := strings.Cut(strings.TrimSpace(parameter), "=")
+			q, err := strconv.ParseFloat(value, 64)
+			return found && name == "q" && err == nil && q > 0 && q <= 1
+		}
+	}
+	return false
+}
+
+//go:embed canary-panel.html
+var canaryPanelHTML string
 
 //go:embed index.html
 var indexHTML string
 
 //go:embed intel.html
 var intelHTML string
+
+//go:embed sign-in.html
+var signInFS embed.FS
+
+var signInPage = template.Must(template.ParseFS(signInFS, "sign-in.html"))
 
 //go:embed themes.css
 var themesCSS []byte

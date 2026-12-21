@@ -146,6 +146,12 @@ NEW_SFTP_CLOSE = '''\
         self._observe_outcome("closed_unknown")
         return result
 '''
+# sftp-upload-deadline runs next. Accept its exact close call as well as
+# the original one; it checks that all three files agree on the version.
+DEADLINE_SFTP_CLOSE = NEW_SFTP_CLOSE.replace(
+    "self.sftpserver.fs.close(self.fd)",
+    "self._close_file()",
+)
 
 OLD_SFTP_WRITE = '''\
         if self.bytesReceivedLimit and self.bytesReceived > self.bytesReceivedLimit:
@@ -192,8 +198,13 @@ def main() -> int:
     root = Path(args[0])
     sources = [(root / name, (root / name).read_text(encoding="utf-8"), blocks)
                for name, blocks in TARGETS]
-    counts = [(content.count(old), content.count(new))
-              for _, content, blocks in sources for old, new in blocks]
+    counts = []
+    for _, content, blocks in sources:
+        for old, new in blocks:
+            patched = content.count(new)
+            if new == NEW_SFTP_CLOSE:
+                patched += content.count(DEADLINE_SFTP_CLOSE)
+            counts.append((content.count(old), patched))
     if all(count == (0, 1) for count in counts):
         print("  [skip] collection observations: already patched")
         return 0

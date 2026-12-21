@@ -27,7 +27,7 @@
 <!-- Typography is self-hosted (internal/web/fonts, see its README): no egress,
      no third-party host in the CSP, identical rendering on an air-gapped box. -->
 <link rel="stylesheet" href="/fonts/fonts.css?v=3">
-<link rel="stylesheet" href="/themes.css?v=42" />
+<link rel="stylesheet" href="/themes.css?v=44" />
 <style>
   /* Pre-theme fallback: Obsidian's values, so the console stays legible if
      themes.css ever fails to load. themes.css's [data-theme] blocks win. */
@@ -88,7 +88,7 @@
   .palette .pempty { padding: 12px; color: var(--dim); font-size: var(--fs-sm); }
 
   /* ==== Tabs ==== */
-  .tabs { display: flex; gap: 4px 22px; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
+  .tabs { position: sticky; top: 0; z-index: 5; background: var(--bg); display: flex; gap: 4px 22px; border-bottom: 1px solid var(--line); margin-bottom: 20px; }
   .tab {
     padding: 10px 1px 9px;
     margin-bottom: -1px;
@@ -106,13 +106,14 @@
   /* ==== Page structure ==== */
   .intel-section + .intel-section { margin-top: 36px; }
   .intel-section > h2 { margin: 0 0 12px; font: 600 var(--fs-lg)/1.3 var(--sans); color: var(--text); }
-  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--panel-gap); }
+  .intel-workbench { border-color: var(--line-strong); }
+  .intel-workbench > .panel-head, .intel-workbench > summary { padding-bottom: 8px; border-bottom: 1px solid var(--line); }
   .grid > .panel { min-width: 0; overflow: hidden; }
   .grid .full { grid-column: 1 / -1; }
-  .grid.trio { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-  .grid + .grid { margin-top: 16px; }
-  @media (max-width: 1200px) { .grid.trio { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-  @media (max-width: 1000px) { .grid, .grid.trio { grid-template-columns: 1fr; } }
+  .grid + .grid { margin-top: var(--panel-gap); }
+  @media (min-width: 1320px) { .grid.sensor-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+  @media (max-width: 1000px) { .grid { grid-template-columns: 1fr; } }
   .panel-head .meta { margin-right: auto; }
   .panel h2 .unit { color: var(--dim); font-weight: 400; font-size: var(--fs-sm); }
 
@@ -282,23 +283,30 @@
   .spark i { display: block; width: 3px; background: color-mix(in srgb, var(--text) 60%, transparent); border-radius: 1px; }
 
   /* ==== Payload capture ==== */
-  .cap-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
+  .cap-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
   .cap-head h2 { margin: 0; }
+  .cap-head .cap-live { white-space: normal; max-inline-size: 100%; }
   .cap-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px 24px; margin-bottom: 16px; }
-  @media (max-width: 720px) { .cap-stats { grid-template-columns: 1fr 1fr; } }
+  @media (max-width: 720px) { .cap-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .cap-stat .n { font: 600 var(--fs-xl)/1.15 var(--sans); font-variant-numeric: tabular-nums; color: var(--text); }
   .cap-stat .n.warn { color: var(--warn); }
   .cap-stat .l { margin-top: 3px; color: var(--dim); font-size: var(--fs-xs); }
-  /* Payload capture: keep URL compact; SHA256 needs room for full 64-char hex. */
-  #capture-table th:nth-child(1), #capture-table td:nth-child(1) { width: 6%; }
-  #capture-table th:nth-child(2), #capture-table td:nth-child(2) { width: 10%; }
-  #capture-table th:nth-child(3), #capture-table td:nth-child(3) { width: 18%; max-width: 0; }
-  #capture-table th:nth-child(4), #capture-table td:nth-child(4) { width: 7%; }
-  #capture-table th:nth-child(5), #capture-table td:nth-child(5) { width: 32%; }
-  #capture-table th:nth-child(6), #capture-table td:nth-child(6) { width: 13%; }
-  #capture-table th:nth-child(7), #capture-table td:nth-child(7) { width: 10%; }
-  tr.cap-row-new td { animation: cap-fade 0.6s var(--ease-out); }
-  @keyframes cap-fade { from { background: color-mix(in srgb, var(--live) 14%, transparent); } to { background: transparent; } }
+  #payload-activity { scroll-margin-top: 112px; }
+  .cap-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; margin-bottom: 10px; }
+  .cap-tools select { color: var(--text); background: var(--glass-2); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); padding: 6px; font: inherit; }
+  .cap-tools label, #capture-table small { color: var(--dim); font: var(--fs-xs)/1.45 var(--sans); }
+  #capture-table { min-width: 40rem; table-layout: auto; }
+  #capture-table.wire { min-width: 34rem; }
+  .cap-scroll-tip { display: none; margin-block: 0 8px; color: var(--dim); font-size: var(--fs-xs); }
+  @media (max-width: 760px) { .cap-scroll-tip { display: block; } }
+  #capture-table td { vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
+  #capture-table td.n, #capture-table td:last-child .cap-link { white-space: nowrap; }
+  #capture-table.wire :is(th, td):nth-child(6) { display: none; }
+  #funnel-table th:first-child { width: 62%; white-space: normal; }
+  #capture-table small { display: block; margin-top: 3px; }
+  #capture-table .cap-alert { color: var(--warn); }
+  .cap-link { background: none; border: 0; padding: 0; color: var(--text); cursor: pointer; font: inherit; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--line-strong); }
+  .cap-link:hover { text-decoration-color: currentColor; }
 
   /* ==== MITRE ATT&CK coverage ====
      Cells warm with the number of techniques seen: the same heat scale as the
@@ -502,7 +510,9 @@
   #payloads-table td:nth-child(1):hover { text-decoration: underline; }
   #payloads-table td:nth-child(2) { font-variant-numeric: tabular-nums; }
   #payloads-table td:nth-child(3) { white-space: nowrap; font-variant-numeric: tabular-nums; }
-  #payloads-table td:nth-child(4), #payloads-table td:nth-child(5) { color: var(--dim); font-size: var(--fs-xs); word-break: break-all; }
+  #payloads-body { overflow-x: auto; }
+  #payloads-table td:nth-child(4), #payloads-table td:nth-child(5) { color: var(--dim); font-size: var(--fs-xs); }
+  #payloads-table td:nth-child(4) { white-space: normal; overflow-wrap: anywhere; }
   #payloads-table .pl-fan { color: var(--text); font-weight: 600; }
   #payloads-table .pl-fan.pl-fan-1 { color: var(--dim); font-weight: 400; }
   #payloads-table .pl-fetched { color: var(--good); }
@@ -842,7 +852,21 @@
   .set-control input[type=text], .set-control input[type=password], .set-control input[type=number] { flex: 1; }
   .set-hint { color: var(--dim); font: var(--fs-xs)/1.3 var(--mono); white-space: nowrap; }
   .set-actions { display: flex; gap: 6px; }
-  .set-btn.danger:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); }
+  .set-btn.danger, #confirm-action [value="proceed"],
+  #report-abuseipdb-btn, #abuse-report-all-btn,
+  #urlhaus-submit-all-btn, #threatfox-submit-all-btn,
+  button[onclick^="submit"], button[onclick^="upload"], button[onclick^="report"] {
+    color: var(--danger); border-color: var(--danger);
+  }
+  #confirm-action { width: min(32rem, calc(100% - 2rem)); }
+  #confirm-action p { white-space: pre-wrap; overflow-wrap: anywhere; }
+  #panel-navigation { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; }
+  #panel-navigation select { min-width: 0; max-width: 100%; }
+  .view .panel { scroll-margin-top: 4rem; }
+  @media (pointer: coarse) {
+    button, select, .tab, .panel-toggle, .panel > summary,
+    :is(td, .cm-row, .cm-badges) :is(.bz-btn, .vt-btn, .cm-btn, .set-btn) { min-height: 44px; }
+  }
   .set-test { margin-left: 4px; font: var(--fs-xs)/1.3 var(--sans); white-space: nowrap; }
   .set-test.ok  { color: var(--good); }
   .set-test.bad { color: var(--danger); }
@@ -901,11 +925,24 @@
     .wrap { padding: 12px 12px 56px; }
     .tabs { overflow-x: auto; scrollbar-width: none; gap: 4px 18px; }
     .grid > .panel, .panel-body { overflow-x: auto; }
-    #actors-table, #cmds-table, #capture-table, #abuse-suggest-table, #urlhaus-table, #urlhaus-log,
-    #threatfox-table, #threatfox-log, #ttp-table, #payloads-table, #pending-table, #bazaar-table,
-    #ioc-table, #tunnels-table, #set-reports-table, #campaigns-table, #scripts-table { min-width: 620px; }
+    .view table.dense:not(#bazaar-cand-table):not(.research-wide) {
+      min-width: 0;
+      font-size: max(13px, var(--fs-table));
+    }
+    .view table.dense:not(#bazaar-cand-table):not(.research-wide) :is(th, td) {
+      width: auto;
+      min-width: 0;
+      padding-inline: 4px;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .view table.dense:not(#bazaar-cand-table):not(.research-wide) td button {
+      max-width: 100%;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
     .sess-head, .sess-row { min-width: 680px; }
-    /* Six fixed-width columns take 592px, so at the shared 620px the hash and
+    /* Six fixed-width columns take 592px, so without extra room the hash and
        the gate reason got ~28px between them and the reason wrapped a word per
        line. Wider here; the table scrolls inside its panel. */
     #bazaar-cand-table { min-width: 860px; }
@@ -932,6 +969,7 @@
 <div class="shell">
 
 <header class="topbar">
+  <!-- dashboard-session -->
   <a class="brand" href="/"><svg class="brand-mark" viewBox="0 0 64 64" aria-hidden="true" focusable="false"><path d="M32 4 L54 19 L48 45 L32 60 L16 45 L10 19 Z" fill="currentColor"/><path d="M32 4 L32 60 L16 45 L10 19 Z" fill="#000" opacity="0.30"/><path d="M32 4 L10 19 L16 45 Z" fill="#000" opacity="0.16"/></svg>ShardLure</a>
   <nav class="nav" aria-label="Pages">
     <a href="/">Activity</a>
@@ -965,13 +1003,25 @@
   </div>
 
   <!-- ============ OVERVIEW TAB ============ -->
+  <label id="panel-navigation">Jump to panel <select id="panel-jump"></select></label>
+  <dialog class="panel" id="confirm-action" aria-labelledby="confirm-action-title">
+    <form method="dialog">
+      <h2 id="confirm-action-title">Confirm action</h2>
+      <p id="confirm-action-message"></p>
+      <button value="cancel" autofocus>Cancel</button>
+      <button value="proceed">Continue</button>
+    </form>
+  </dialog>
   <section class="view active" id="view-overview" role="tabpanel" aria-labelledby="tab-overview">
   <div class="stats cols-5">
-    <div class="stat"><div class="num" id="s-events">0</div><div class="label">Events</div></div>
-    <div class="stat"><div class="num" id="s-actors">0</div><div class="label">Actors</div></div>
-    <div class="stat"><div class="num" id="s-ips">0</div><div class="label">Unique IPs</div></div>
+    <div class="stat"><div class="num" id="s-events">—</div><div class="label">Events</div></div>
+    <div class="stat"><div class="num" id="s-actors">—</div><div class="label">Actors</div></div>
+    <div class="stat"><div class="num" id="s-ips">—</div><div class="label">Unique IPs</div></div>
     <div class="stat"><div class="num" id="s-uptime" title="How long this ShardLure process has been running">—</div><div class="label">Uptime</div></div>
-    <div class="stat"><div class="num" id="s-upd">—</div><div class="label">Updated</div></div>
+    <div class="stat">
+      <div class="num telemetry-state" id="s-upd" role="status" aria-atomic="true" data-state="loading">Loading…</div>
+      <div class="label">Overview refresh<br><time id="intel-as-of" hidden></time> <a id="intel-sign-in" href="/intel" hidden>Sign in</a></div>
+    </div>
   </div>
 
   <div class="grid">
@@ -993,16 +1043,16 @@
         <div class="kv" id="detail-kv"></div>
         <div id="detail-actions" class="detail-actions" hidden>
           <button type="button" class="bz-btn" id="report-abuseipdb-btn" onclick="reportActorToAbuseIPDB(this)">Report to AbuseIPDB</button>
-          <span id="report-abuseipdb-status" class="detail-status"></span>
+          <span id="report-abuseipdb-status" class="detail-status" role="status" aria-atomic="true"></span>
         </div>
         <div class="cmd-list" id="detail-cmds"></div>
       </div>
     </section>
   </div>
 
-  <div class="grid trio">
+  <div class="grid sensor-grid">
     <section class="panel">
-      <h2>Sensor activity</h2>
+      <h2>Sensor activity <small>· Last 24h · independent of selected window</small></h2>
       <div id="sensor-activity">
         <div class="sensor-headline"><strong id="sensor-connected">—</strong><span>Connected Cowrie sessions · last 24h</span></div>
         <p class="sensor-baseline" id="sensor-baseline">Loading local baseline…</p>
@@ -1015,6 +1065,13 @@
         </dl>
         <p class="sensor-footer">Host SSH acceptances (separate): <strong id="sensor-journal">—</strong> · as of <time id="sensor-as-of">—</time></p>
       </div>
+    </section>
+    <section class="panel session-ports" aria-labelledby="ports-title">
+      <div class="panel-head"><h2 id="ports-title">Sessions per port</h2><span class="meta" id="ports-window">Last 24h</span></div>
+      <div class="ports-scroll telemetry-scroll" role="region" aria-label="Listener session counts" tabindex="0"><dl id="port-list"></dl></div>
+      <p class="sensor-footer telemetry-state" id="ports-note" role="status" aria-atomic="true" data-state="loading">Loading session counts…</p>
+      <p class="sensor-footer port-summary" id="ports-summary" hidden></p>
+      <time id="ports-as-of" class="telemetry-sample" hidden></time>
     </section>
     <section class="panel">
       <h2>Attack geography</h2>
@@ -1077,33 +1134,41 @@
       <div class="bars" id="bars-intent"></div>
     </section>
 
-    <section class="panel full">
+    <section class="panel full" id="payload-activity">
       <div class="cap-head">
-        <h2>Payload capture</h2>
-        <span class="cap-live" id="cap-live">idle</span>
+        <h2>Payload activity</h2>
+        <span class="cap-live telemetry-state" id="cap-live" role="status" aria-atomic="true" data-state="loading">Loading activity…</span>
       </div>
-      <div class="cap-stats">
-        <div class="cap-stat"><div class="n" id="cap-total">0</div><div class="l">Tracked URLs</div></div>
-        <div class="cap-stat"><div class="n" id="cap-fetched">0</div><div class="l">Saved to evidence</div></div>
-        <div class="cap-stat"><div class="n warn" id="cap-active">0</div><div class="l">Fetching now</div></div>
-        <div class="cap-stat"><div class="n" id="cap-bytes" title="Total size of captured evidence on disk (quarantine fetches + Cowrie downloads + TTY transcripts), counted once per file">0 B</div><div class="l">Evidence on disk</div></div>
+      <div class="cap-stats" aria-label="All retained evidence, including terminal recordings">
+        <div class="cap-stat"><div class="n" id="cap-total">—</div><div class="l">Evidence records · all time</div></div>
+        <div class="cap-stat"><div class="n" id="cap-fetched">—</div><div class="l">Saved records · all time</div></div>
+        <div class="cap-stat"><div class="n warn" id="cap-active">—</div><div class="l">Fetching now</div></div>
+        <div class="cap-stat"><div class="n" id="cap-bytes">—</div><div class="l">Recorded size · one per path</div></div>
       </div>
-      <div class="scroll tall">
+      <div class="cap-tools">
+        <label>Show
+          <select id="cap-scope">
+            <option value="transfers">Transfers &amp; quarantine</option>
+            <option value="uploads">Uploads</option>
+            <option value="outcomes">SCP &amp; SFTP outcomes</option>
+            <option value="downloads">Network downloads</option>
+            <option value="quarantine">Quarantine fetches</option>
+            <option value="local">Local writes</option>
+            <option value="all">All file activity</option>
+          </select>
+        </label>
+        <span class="meta" id="cap-meta"></span>
+        <time id="cap-as-of" class="telemetry-sample" hidden></time>
+      </div>
+      <p class="cap-scroll-tip" id="cap-scroll-tip">Scroll the table to see all columns.</p>
+      <div class="scroll tall telemetry-scroll" role="region" aria-label="Payload activity records" aria-describedby="cap-scroll-tip" tabindex="0">
         <table id="capture-table">
-          <thead>
-            <tr>
-              <th>Time</th>
-              <th>Status</th>
-              <th>URL / target</th>
-              <th class="n">Size</th>
-              <th>SHA256</th>
-              <th>Source IP</th>
-              <th>Origin</th>
-            </tr>
-          </thead>
+          <thead><tr><th>Time · UTC</th><th>Activity</th><th>Source / session</th><th>Outcome</th><th class="n">Size</th><th>Evidence · SHA-256</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
+      <p class="meta" id="cap-search-empty" hidden>No rows on this page match the current search.</p>
+      <p class="meta" id="cap-note">Totals include terminal recordings. The timeline excludes them. An archived file is not proof of a complete transfer.</p>
     </section>
   </div>
   </section><!-- /view-overview -->
@@ -1467,6 +1532,7 @@
           <div class="panel-head">
             <h2><button type="button" class="panel-toggle" aria-expanded="true" aria-controls="payloads-body">Payload library</button></h2>
             <span class="meta" id="payloads-meta">Artifact records grouped by SHA256</span>
+            <button type="button" class="bz-btn" id="show-activity">View activity</button>
             <button type="button" class="bz-btn" id="upload-all-btn" onclick="uploadAllToBazaar(this)">Upload all to MalwareBazaar</button>
           </div>
           <div class="panel-body" id="payloads-body">
@@ -1477,8 +1543,8 @@
                 <th>SHA256</th>
                 <th class="num">Size</th>
                 <th class="num" title="Artifact records and distinct source IPs for this hash">Observations</th>
-                <th title="Transfer direction from archived Cowrie events in the selected window">Cowrie transfer</th>
-                <th>Last URL</th>
+                <th title="File activity from archived Cowrie events in the selected window">Cowrie activity</th>
+                <th>Latest source</th>
                 <th>Last actor</th>
                 <th title="Status of the newest artifact record, not a check of current file availability">Last status</th>
                 <th style="width:100px" title="VirusTotal engine verdict for this hash. Cached results show automatically; 'check' spends one lookup (free tier is ~4/min).">VirusTotal</th>
@@ -1614,7 +1680,7 @@
               <tr>
                 <th>SHA256</th>
                 <th class="num">Size</th>
-                <th>Last URL</th>
+                <th>Latest source</th>
                 <th>Last actor</th>
                 <th style="width:84px">Bazaar</th>
               </tr>
@@ -1680,6 +1746,19 @@
     <p class="view-intro">Inspect what this sensor actually observed and where it has no evidence. Research views do not change campaigns, block traffic or submit reports. Windowed studies use at most seven days.</p>
     <section class="intel-section" aria-labelledby="research-measurement">
       <h2 id="research-measurement">Measurement</h2>
+      <details class="panel research-detail" id="research-weekly-yield">
+        <summary>Seven-day intel yield</summary>
+        <p class="research-note">Follow Cowrie connections through to retained evidence and provider receipts. Compare listeners over the healthy observation periods they share. This operator-only report uses seven complete UTC days, independent of the dashboard time filter. It does not open files, contact providers or submit evidence.</p>
+        <form class="research-form" id="weekly-yield-form">
+          <label for="weekly-yield-end">End date, excluded (UTC)
+            <input type="date" id="weekly-yield-end" aria-describedby="weekly-yield-hint">
+          </label>
+          <button class="cm-btn" type="submit">Run report</button>
+        </form>
+        <p class="research-note" id="weekly-yield-hint">Leave blank for the last seven complete days. To include December 11–17, choose December 18.</p>
+        <p role="status" aria-atomic="true"></p>
+        <div class="research-result"></div>
+      </details>
       <details class="panel research-detail" data-research-view="coverage">
         <summary>Collection coverage and configuration</summary>
         <p class="research-note">Quiet collection, confirmed collection failures and unobserved time are different.</p>
@@ -1908,24 +1987,8 @@
 <script src="/intel-review.js"></script>
 <script>
 // ── Dashboard auth token forwarding ──────────────────────────────────────
-// When SHARDLURE_DASH_TOKEN is set, the server requires the token on every
-// /api/* request. The page itself is reached with ?token=… in the URL; capture
-// it once (and remember it for this tab) so the JS fetch() calls below — and
-// the download links — carry it too. Without this, the page loads but every
-// data fetch 401s. No token set => DASH_TOKEN stays '' and nothing changes.
-// currentToken is a mutable holder (not a const) so the Settings panel can
-// rotate the dashboard token in-session: after POST /api/settings/token/rotate
-// returns the new value, setDashToken() swaps it here and every subsequent
-// fetch/withToken uses it — the live session never 401s on its own rotation.
-var currentToken = (function () {
-  try {
-    var t = new URLSearchParams(location.search).get('token');
-    if (t) { sessionStorage.setItem('shardlure_token', t); return t; }
-    return sessionStorage.getItem('shardlure_token') || '';
-  } catch (_) { return ''; }
-})();
-// DASH_TOKEN kept as a truthiness snapshot for the "was auth on at load?" gate
-// below; the actual value used per request is always the live currentToken.
+// Remove any old bearer value left by dashboard versions before cookie sign-in.
+try { sessionStorage.removeItem('shardlure_token'); } catch (_) {}
 
 // ── Polling discipline ────────────────────────────────────────────────────
 // Every periodic refresh on this page goes through pollEvery, never a bare
@@ -2016,34 +2079,7 @@ try {
   }
 } catch (e) {}
 
-const DASH_TOKEN = currentToken;
-function setDashToken(t) {
-  currentToken = t || '';
-  try { sessionStorage.setItem('shardlure_token', currentToken); } catch (_) {}
-}
-// Insert ?token=… into a same-origin URL (used for <a href> downloads and the
-// page-nav links), before any #fragment, without duplicating an existing token.
-function withToken(url) {
-  if (!currentToken) return url;
-  var hash = '', u = String(url);
-  var hi = u.indexOf('#');
-  if (hi >= 0) { hash = u.slice(hi); u = u.slice(0, hi); }
-  if (/[?&]token=/.test(u)) return u + hash;
-  return u + (u.indexOf('?') >= 0 ? '&' : '?') + 'token=' + encodeURIComponent(currentToken) + hash;
-}
-// Wrap fetch so every same-origin /api/ request sends X-ShardLure-Request
-// (open mode requires it on the quota-spending lookups, which a cross-site
-// <img> could otherwise trigger) and, when auth is on, the Bearer token. It
-// reads the live currentToken each call so a rotation takes effect immediately.
-//
-// Only a RELATIVE URL beginning with "/api/" gets the headers, and this is
-// deliberate: a relative path can only ever name this origin, so the Bearer
-// token cannot be sent to another host by a mistyped or attacker-influenced
-// absolute URL. The cost is that an absolute same-origin URL
-// ("http://host:8080/api/…"), a Request object built from one, or a URL
-// object would silently go out WITHOUT the headers and get 401/403. Every
-// call site on this page uses a relative "/api/…" string (grep before adding
-// one), and the intel page has no reason to build absolute API URLs.
+// Use same-origin browser cookies and mark API fetches for quota-spending reads.
 (function () {
   var _fetch = window.fetch.bind(window);
   window.fetch = function (input, init) {
@@ -2054,18 +2090,13 @@ function withToken(url) {
         init = init || {};
         var h = new Headers(init.headers || (typeof input !== 'string' && input.headers) || {});
         h.set('X-ShardLure-Request', '1');
-        if (currentToken && !h.has('Authorization')) h.set('Authorization', 'Bearer ' + currentToken);
         init.headers = h;
       }
     } catch (_) {}
     return _fetch(input, init);
   };
 })();
-// downloadWithAuth fetches an /api download endpoint (which is header-only —
-// it does NOT accept ?token=) through the wrapped fetch above so the Bearer
-// header is sent, then triggers a client-side download of the response Blob.
-// Native <a href download> can't set a header, so a query-string token would
-// just 401 when DASH_TOKEN is set; this keeps the token out of the URL/logs.
+// Fetch with the browser session and download the response without exposing credentials in a URL.
 function downloadWithAuth(url, filename, onError) {
   fetch(url).then(async function (r) {
     if (!r.ok) throw new Error(onError ? ((await r.text()).trim().slice(0, 240) || 'HTTP ' + r.status) : 'HTTP ' + r.status);
@@ -2085,20 +2116,6 @@ function downloadWithAuth(url, filename, onError) {
     alert('Download failed: ' + e.message);
   });
 }
-// Rewrite internal page links (sidebar "/" globe + "/intel") so a fresh
-// navigation carries the token — otherwise clicking a nav item lands on an
-// unauthenticated page and you'd have to re-add ?token= by hand.
-function patchNavLinks() {
-  if (!DASH_TOKEN) return;
-  document.querySelectorAll('a[href^="/"]').forEach(function (a) {
-    var href = a.getAttribute('href');
-    if (!href || href.indexOf('/api/') === 0 || /[?&]token=/.test(href)) return;
-    a.setAttribute('href', withToken(href));
-  });
-}
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', patchNavLinks);
-} else { patchNavLinks(); }
 syncThemeFromServer();
 const ESC_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 const esc = function(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){ return ESC_MAP[c]; }); };
@@ -2109,11 +2126,6 @@ const fmtBytes = function(n) {
   if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
   if (n < 1073741824) return (n / 1048576).toFixed(2) + ' MB';
   return (n / 1073741824).toFixed(2) + ' GB';
-};
-const shortURL = function(u) {
-  u = String(u || '');
-  if (u.length <= 44) return u;
-  return u.slice(0, 20) + '…' + u.slice(-18);
 };
 const shortHash = function(h) {
   h = String(h || '');
@@ -2143,7 +2155,7 @@ function confTier(c) {
   if (c >= 70) return 'MEDIUM';
   return 'LOW';
 }
-let lastCaptureKey = '';
+let captureRequest, lastCaptureRows, deferredCapture;
 const rel = function(ts) {
   const d = new Date(ts).getTime();
   if (!Number.isFinite(d)) return '-';
@@ -2289,14 +2301,83 @@ function fmtHeatHour(t) {
 }
 
 let selectedActor = null;
+const actorReportsInFlight = new Set(); // keyed by IP; switching actors never cancels an accepted POST
+
+function markActorRow(id) {
+  document.querySelectorAll('#actors-table .actor-row').forEach(function(row) {
+    row.classList.toggle('selected', row.getAttribute('data-id') === id);
+  });
+}
+
+function actorPlaceholder(title, message) {
+  document.getElementById('detail-title').textContent = title;
+  document.getElementById('detail-kv').innerHTML = '';
+  document.getElementById('detail-cmds').textContent = message;
+  document.getElementById('detail-actions').hidden = true;
+  const btn = document.getElementById('report-abuseipdb-btn');
+  btn.hidden = true;
+  btn.disabled = true;
+  document.getElementById('report-abuseipdb-status').textContent = '';
+}
+
+function forgetActorSelection() {
+  selectedActor?.request?.controller.abort();
+  selectedActor = null;
+  actorPlaceholder('Actor detail', '');
+  document.getElementById('actor-detail').classList.remove('open');
+  markActorRow(null);
+}
 
 async function loadActorDetail(id) {
-  const r = await fetch('/api/actor?id=' + encodeURIComponent(id) + '&_=' + Date.now(), { cache: 'no-store' });
-  if (!r.ok) return;
-  const d = await r.json();
+  if (!id) return;
+  if (id !== selectedActor?.id) {
+    selectedActor?.request?.controller.abort();
+    selectedActor = { id, ip: '', eligible: false, checking: false, report: null, request: null };
+    // Disarm the old action immediately, not when the next GET completes.
+    actorPlaceholder('Actor ' + id, 'Loading details…');
+    const el = document.getElementById('actor-detail');
+    el.classList.add('open');
+    markActorRow(id);
+  }
+  const view = selectedActor;
+  if (view.request) return; // a poll for the same selection is already pending
+  const request = {controller:new AbortController()};
+  view.request = request;
+  const current = () => selectedActor === view && view.request === request;
+  try {
+    const r = await fetch('/api/actor?id=' + encodeURIComponent(id) + '&_=' + Date.now(),
+      { cache: 'no-store', signal: request.controller.signal });
+    if (!current()) return;
+    if (r.status === 401) { intelSignInRequired(); return; }
+    if (!r.ok) throw new Error('actor detail');
+    const d = await r.json();
+    if (!current()) return;
+    if (d.actor?.id !== id) throw new Error('actor selection mismatch');
+    if (request.changedIPs?.has(d.actor.ip)) {
+      // This selection's IP was not yet known when another report finished.
+      // Its pre-completion read is not evidence of current eligibility.
+      recheckActorEligibility(view);
+      return;
+    }
+    view.checking = false;
+    renderActorDetail(d);
+    if (view.ip !== d.actor.ip) view.report = null;
+    view.ip = d.actor.ip || '';
+    view.eligible = Boolean(d.reportEligible && view.ip);
+    paintActorReport(view);
+  } catch (_) {
+    if (!current()) return;
+    view.ip = '';
+    view.eligible = false;
+    view.checking = false;
+    actorPlaceholder('Actor ' + id, 'Details unavailable. Retrying automatically.');
+  } finally {
+    if (view.request === request) view.request = null;
+  }
+}
+
+function renderActorDetail(d) {
   const a = d.actor;
-  const el = document.getElementById('actor-detail');
-  el.classList.add('open');
   document.getElementById('detail-title').textContent = (a.ip || a.id) + ' · ' + (a.playbook || 'unknown');
   const topUsers = a.topUsers || [];
   const usersShown = topUsers.slice(0, 8).map(function(u){ return u.user + ' (' + u.hits + ')'; }).join(', ');
@@ -2315,21 +2396,6 @@ async function loadActorDetail(id) {
     (a.hassh ? '<span>HASSH</span><strong>' + esc(a.hassh) + '</strong>' : '') +
     (a.sshClient ? '<span>SSH client</span><strong>' + esc(a.sshClient) + '</strong>' : '') +
     (a.lastCommand ? '<span>Last command</span><strong class="cmd-val">' + esc(a.lastCommand) + '</strong>' : '');
-  // AbuseIPDB report button: shown only when the backend says this actor is
-  // eligible (reporting armed + passes the Vet gate + not already reported).
-  const actions = document.getElementById('detail-actions');
-  const rptStatus = document.getElementById('report-abuseipdb-status');
-  const rptBtn = document.getElementById('report-abuseipdb-btn');
-  rptStatus.textContent = '';
-  if (d.reportEligible && a.ip) {
-    actions.hidden = false;
-    rptBtn.hidden = false;
-    rptBtn.disabled = false;
-    rptBtn.dataset.ip = a.ip;
-  } else {
-    actions.hidden = true;
-    rptBtn.dataset.ip = '';
-  }
   const cmds = d.commands || [];
   const events = d.events || [];
   let html = '';
@@ -2357,38 +2423,68 @@ async function loadActorDetail(id) {
   document.getElementById('detail-cmds').innerHTML = html || '<span class="empty">No activity recorded for this actor.</span>';
 }
 
-// reportActorToAbuseIPDB POSTs the currently-open actor's IP to the reporting
-// endpoint. The backend re-runs the full Vet gate, so this is safe even if the
-// button somehow shows for an ineligible actor.
-async function reportActorToAbuseIPDB(btn) {
-  const ip = btn.dataset.ip;
+function recheckActorEligibility(view) {
+  // No old result is attached to this selection. Only a new backend read may
+  // arm its action, even if an already-resolving GET ignores abort().
+  view.request?.controller.abort();
+  view.request = null;
+  view.eligible = false;
+  view.report = null;
+  view.checking = true;
+  paintActorReport(view);
+  loadActorDetail(view.id);
+}
+
+function paintActorReport(view) {
   const status = document.getElementById('report-abuseipdb-status');
-  if (!ip) return;
-  btn.disabled = true;
-  status.style.color = 'var(--dim)';
-  status.textContent = 'Reporting…';
+  const btn = document.getElementById('report-abuseipdb-btn');
+  const pending = actorReportsInFlight.has(view.ip);
+  btn.hidden = !view.eligible || Boolean(view.report?.done);
+  btn.disabled = btn.hidden || pending;
+  status.style.color = pending ? 'var(--dim)' : (view.report?.color || '');
+  status.textContent = pending ? 'Reporting…' : view.checking ? 'Checking report eligibility…' : (view.report?.text || '');
+  document.getElementById('detail-actions').hidden = btn.hidden && !status.textContent;
+}
+
+// Only a verified detail response arms a target. Keep the POST bound to that
+// immutable selection/IP and never paint its result into a different view.
+async function reportActorToAbuseIPDB(btn) {
+  const view = selectedActor;
+  if (!view?.eligible || !view.ip || view.report?.done || btn.disabled || btn.hidden || actorReportsInFlight.has(view.ip)) return;
+  const ip = view.ip;
+  actorReportsInFlight.add(ip);
+  paintActorReport(view);
+  let result;
   try {
     const r = await fetch('/api/intel/abuseipdb/report?ip=' + encodeURIComponent(ip) + '&_=' + Date.now(),
       { method: 'POST', cache: 'no-store' });
-    const d = await r.json().catch(function(){ return {}; });
-    if (d.status === 'reported') {
-      status.style.color = 'var(--good)';
-      status.textContent = 'Reported';
-      btn.hidden = true;
+    if (r.status === 401 && selectedActor === view && view.ip === ip) { intelSignInRequired(); return; }
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.status === 'reported') {
+      result = {done:true, text:'Reported', color:'var(--good)'};
     } else if (d.status === 'already_reported') {
-      status.style.color = 'var(--dim)';
-      status.textContent = 'Already reported recently';
-      btn.hidden = true;
+      result = {done:true, text:'Already reported recently', color:'var(--dim)'};
     } else {
-      status.style.color = 'var(--danger)';
-      status.textContent = (d.error || d.status || 'failed');
-      btn.disabled = false;
+      result = {text:d.error || d.status || 'Request failed', color:'var(--danger)'};
     }
-  } catch (e) {
-    status.style.color = 'var(--danger)';
-    status.textContent = 'Request failed';
-    btn.disabled = false;
+  } catch (_) {
+    result = {text:'Request failed', color:'var(--danger)'};
+  } finally {
+    actorReportsInFlight.delete(ip);
   }
+  const current = selectedActor;
+  if (!current) return;
+  if (current !== view || view.ip !== ip) {
+    if (current.ip === ip || (!current.ip && current.id === view.id)) {
+      recheckActorEligibility(current);
+    } else if (current.request) {
+      // The next detail may identify a different actor as having the same IP.
+      (current.request.changedIPs ||= new Set()).add(ip);
+    }
+    return;
+  }
+  view.report = result;
+  paintActorReport(view);
 }
 
 function renderActors(actors) {
@@ -2401,7 +2497,7 @@ function renderActors(actors) {
     const label = a.ip || a.id;
     const loc = [a.city, a.country].filter(Boolean).join(', ') || '—';
     const lastCmd = a.lastCommand ? String(a.lastCommand).slice(0, 48) : '—';
-    return '<tr class="actor-row" data-id="' + esc(a.id) + '">' +
+    return '<tr class="actor-row' + (selectedActor?.id === a.id ? ' selected' : '') + '" data-id="' + esc(a.id) + '">' +
       '<td class="ip" title="' + esc(a.id) + '">' + esc(label) + '</td>' +
       '<td class="loc" title="' + esc(loc) + '">' + (a.cc ? flag(a.cc) + ' ' : '') + esc(loc) + '</td>' +
       '<td>' + esc(a.playbook || '—') + '</td>' +
@@ -2413,10 +2509,7 @@ function renderActors(actors) {
   }).join('');
   tb.querySelectorAll('.actor-row').forEach(function(row) {
     row.addEventListener('click', function() {
-      tb.querySelectorAll('.actor-row').forEach(function(r){ r.classList.remove('selected'); });
-      row.classList.add('selected');
-      selectedActor = row.getAttribute('data-id');
-      loadActorDetail(selectedActor);
+      loadActorDetail(row.getAttribute('data-id'));
     });
   });
   if (typeof applyClientSearch === 'function') applyClientSearch();
@@ -2436,64 +2529,172 @@ function renderCommands(cmds) {
   if (typeof applyClientSearch === 'function') applyClientSearch();
 }
 
-function renderCapture(d) {
-  const summary = d.summary || {};
-  const rows = d.artifacts || [];
-  const active = Number(summary.capturing || 0);
-  const live = document.getElementById('cap-live');
-  live.textContent = active > 0 ? 'capturing' : (summary.fetched > 0 ? 'live' : 'idle');
-  live.classList.toggle('active', active > 0);
-  document.getElementById('cap-total').textContent = fmt(summary.total || 0);
-  document.getElementById('cap-fetched').textContent = fmt(summary.fetched || 0);
-  document.getElementById('cap-active').textContent = fmt(active);
-  document.getElementById('cap-bytes').textContent = fmtBytes(summary.totalBytes || 0);
+function activityLabel(kind) {
+  return ({upload:'Upload', download:'Network download', download_failed:'Download failed', redirect:'Shell redirection',
+    stdin:'Standard input', quarantine:'Quarantine fetch', harvest:'Script URL fetch', refetch:'Quarantine re-fetch',
+    scp:'SCP upload', sftp:'SFTP upload'})[kind] || 'Unclassified file';
+}
+function sftpReason(reason) {
+  return ({closed:'Handle closed', session_timeout:'Session timeout', idle_timeout:'Write idle timeout',
+    hard_timeout:'Hard deadline', connection_lost:'Connection lost'})[reason] || '';
+}
+function captureRow(a) {
+  const detail = function(value, alert) {
+    return value ? '<small' + (alert ? ' class="cap-alert"' : '') + '>' + esc(value) + '</small>' : '';
+  };
+  const link = function(key, value, label) {
+    return '<button type="button" class="cap-link" data-' + key + '="' + esc(value) + '" title="' + esc(value) + '">' + esc(label) + '</button>';
+  };
+  const source = a.session ? link('session', a.session, a.srcIp || 'View session') + detail(a.session) : esc(a.srcIp || '—');
+  const wire = a.activity === 'scp' || a.activity === 'sftp';
+  const quarantine = ['quarantine','harvest','refetch'].includes(a.activity);
+  const status = ({untracked:'No archive job', leased:'Archiving', closed_unknown:'Closed · length unknown',
+    length_matched:'Length matched', partial_unknown:'Partial · length unknown', quota:'Size limit',
+    failed_permanently:'Permanently failed', write_error:'Write error'})[a.status] || a.status.replace(/_/g, ' ');
+  const bad = ['failed','failed_permanently','rejected','blocked','empty','invalid','partial','partial_unknown','write_error','quota'].includes(a.status);
+  const tone = bad ? 'failed' : a.sha256 ? 'fetched' : ['capturing','leased','retry'].includes(a.status) ? 'capturing' : '';
+  let outcome = '<span class="cap-badge ' + tone + '">' + esc(status) + '</span>';
+  if (a.reason) outcome += detail(a.reason === 'invalid_source' && a.activity === 'download_failed'
+    ? 'No source file to archive' : a.reason.replace(/_/g, ' '));
+  if (a.attempts && (quarantine || a.attempts > 1)) outcome += detail(a.attempts + (a.attempts === 1 ? ' attempt' : ' attempts'));
+  if (a.duplicate) outcome += detail('Duplicate content');
+  let size = a.sha256 ? fmtBytes(a.sizeBytes) : '—';
+  if (wire && a.receivedBytes != null) size = fmtBytes(a.receivedBytes) + detail(a.declaredBytes == null ? 'received' : 'of ' + fmtBytes(a.declaredBytes));
+  let evidence = a.sha256 ? link('sha', a.sha256, shortHash(a.sha256)) : '—';
+  if (a.integrity) evidence += detail(a.integrity, !['Not ELF','ELF: no truncation detected'].includes(a.integrity));
+  const origin = a.sftpCloseReason ? 'SFTP · ' + sftpReason(a.sftpCloseReason) : quarantine ? 'ShardLure' : wire ? 'Sensor report' : 'Cowrie';
+  return '<tr><td title="' + esc(a.ts) + '">' + esc(a.ts.slice(11,19)) + detail(a.ts.slice(0,10)) +
+    '</td><td>' + esc(activityLabel(a.activity)) + detail(origin, a.sftpCloseReason && a.sftpCloseReason !== 'closed') +
+    '</td><td>' + source + '</td><td>' + outcome + '</td><td class="n">' + size + '</td><td>' + evidence + '</td></tr>';
+}
 
-  const tb = document.querySelector('#capture-table tbody');
-  if (!rows.length) {
-    tb.innerHTML = '<tr><td colspan="7" class="empty">No payloads yet. Files fetched with wget or curl in a Cowrie session appear here.</td></tr>';
+function renderCapture(d, scope, win) {
+  const summary = d.summary;
+  const live = document.getElementById('cap-live');
+  const body = document.querySelector('#capture-table tbody');
+  const key = JSON.stringify(d.rows);
+  if (lastCaptureRows !== null && lastCaptureRows !== undefined && lastCaptureRows !== key && captureFocusInUse(body)) {
+    deferredCapture = {d, scope, win};
     return;
   }
-  const key = rows.map(function(a){ return a.url + '|' + a.status + '|' + a.sizeBytes; }).join(';');
-  const isNew = key !== lastCaptureKey;
-  lastCaptureKey = key;
+  deferredCapture = null;
+  showTelemetrySample(document.getElementById('cap-as-of'), d.sampledAt || new Date().toISOString());
+  markTelemetryState(live, 'ready', summary.capturing ? 'Fetches in progress' : d.rows.length ? 'Showing latest activity' : 'No matching activity');
+  live.classList.toggle('active', !!summary.capturing);
+  document.getElementById('cap-total').textContent = fmt(summary.total);
+  document.getElementById('cap-fetched').textContent = fmt(summary.fetched);
+  document.getElementById('cap-active').textContent = fmt(summary.capturing);
+  document.getElementById('cap-bytes').textContent = fmtBytes(summary.totalBytes);
+  document.getElementById('cap-meta').textContent = win + ' · ' + (d.hasMore ? 'Newest ' : '') + fmt(d.rows.length) +
+    (d.rows.length === 1 ? ' record' : ' records') + ' · newest first';
+  const table = document.getElementById('capture-table');
+  table.classList.toggle('wire', scope === 'outcomes');
+  table.querySelector('th.n').textContent = scope === 'outcomes' ? 'Received' : 'Size';
+  document.getElementById('cap-note').textContent = scope === 'outcomes'
+    ? 'Protocol reports are separate from archive jobs. SFTP writes may overlap. A close does not prove that all bytes arrived.'
+    : 'Totals include terminal recordings; rows exclude them. Quarantine shows the latest attempt or queue time per URL version. Archived does not mean complete.';
+  if (lastCaptureRows === key) return;
+  lastCaptureRows = key;
+  body.innerHTML = d.rows.length ? d.rows.map(captureRow).join('') :
+    '<tr><td colspan="6" class="empty">No matching activity. Try a longer time window or a different filter.</td></tr>';
+  applyClientSearch();
+}
 
-  tb.innerHTML = rows.slice(0, 40).map(function(a) {
-    const st = String(a.status || 'unknown').toLowerCase();
-    const badge = '<span class="cap-badge ' + esc(st) + '">' + esc(st) + '</span>';
-    const origin = String(a.origin || '').replace('quarantine_fetch', 'quarantine').replace('cowrie_', 'cowrie ');
-    return '<tr class="' + (isNew ? 'cap-row-new' : '') + '">' +
-      '<td>' + esc(rel(a.createdAt || a.ts)) + '</td>' +
-      '<td>' + badge + '</td>' +
-      '<td class="url" title="' + esc(a.url + (a.detail ? '\n' + a.detail : '')) + '">' + esc(shortURL(a.url)) + '</td>' +
-      '<td class="size n">' + (a.sizeBytes > 0 ? esc(fmtBytes(a.sizeBytes)) : '—') + '</td>' +
-      '<td class="hash" title="' + esc(a.sha256 || '') + '">' + esc(a.sha256 || '—') + '</td>' +
-      '<td class="ip">' + esc(a.srcIp || '—') + '</td>' +
-      '<td>' + esc(origin || '—') + '</td></tr>';
-  }).join('');
-  if (typeof applyClientSearch === 'function') applyClientSearch();
+function captureFocusInUse(body) {
+  return body.contains(document.activeElement) || document.getElementById('sess-modal').open ||
+    document.getElementById('payload-modal').open;
+}
+function flushCaptureAfterFocus() {
+  if (deferredCapture && !captureFocusInUse(document.querySelector('#capture-table tbody'))) {
+    const {d, scope, win} = deferredCapture;
+    renderCapture(d, scope, win);
+  }
 }
 
 async function refreshCapture() {
+  const scope = document.getElementById('cap-scope').value;
+  const win = Filters.window;
+  const query = new URLSearchParams({activity:scope, window:win}).toString();
+  if (captureRequest && captureRequest.query === query) return;
+  if (captureRequest) captureRequest.controller.abort();
+  const req = {query:query, controller:new AbortController()};
+  captureRequest = req;
+  const body = document.querySelector('#capture-table tbody');
+  if (body.dataset.query !== query) {
+    lastCaptureRows = null;
+    deferredCapture = null;
+    const live = document.getElementById('cap-live');
+    live.classList.toggle('active', false);
+    markTelemetryState(live, 'loading', 'Loading activity…');
+    showTelemetrySample(document.getElementById('cap-as-of'), '');
+    body.dataset.query = query;
+    body.innerHTML = '<tr><td colspan="6" class="empty">Loading activity…</td></tr>';
+    document.getElementById('cap-meta').textContent = win;
+    document.getElementById('cap-search-empty').hidden = true;
+  }
   try {
-    const r = await fetch('/api/capture?_=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) return;
-    renderCapture(await r.json());
-  } catch (_) {}
+    const r = await fetch('/api/capture?' + query, {cache:'no-store', signal:req.controller.signal});
+    if (!r.ok) throw new Error('capture');
+    const d = await r.json();
+    if (captureRequest === req) renderCapture(d, scope, win);
+  } catch (_) {
+    if (captureRequest !== req) return;
+    deferredCapture = null;
+    const live = document.getElementById('cap-live');
+    live.classList.toggle('active', false);
+    if (lastCaptureRows != null) {
+      markTelemetryState(live, 'stale', 'Refresh failed; showing previous activity.');
+    } else {
+      markTelemetryState(live, 'error', 'Activity unavailable. Retrying automatically.');
+      body.innerHTML = '<tr><td colspan="6" class="empty">Activity unavailable. Retrying automatically.</td></tr>';
+    }
+  } finally {
+    if (captureRequest === req) captureRequest = null;
+  }
 }
+document.getElementById('cap-scope').addEventListener('change', refreshCapture);
+document.getElementById('capture-table').addEventListener('focusout', function() { setTimeout(flushCaptureAfterFocus, 0); });
+for (const id of ['sess-modal', 'payload-modal']) {
+  document.getElementById(id).addEventListener('close', function() { setTimeout(flushCaptureAfterFocus, 0); });
+}
+document.getElementById('capture-table').addEventListener('click', function(e) {
+  const b = e.target.closest('button');
+  if (!b) return;
+  if (b.dataset.sha) openPayload(b.dataset.sha);
+  if (b.dataset.session) openSession(b.dataset.session);
+});
+document.getElementById('show-activity').addEventListener('click', function() {
+  setActiveView('overview');
+  document.getElementById('cap-scope').focus({preventScroll:true});
+  document.getElementById('payload-activity').scrollIntoView({block:'start'});
+});
 
 // In-flight guard + try/catch: /api/intel is the slowest endpoint (seconds
 // on a cold cache in production), so the 5 s timer could start a second
 // request before the first returned and the two raced to paint; a rejected
 // fetch was an unhandled promise on every tick.
 var _intelRefreshInFlight = false;
+let intelAuthEpoch = 0;
+function intelRefreshState(state, text) {
+  markTelemetryState(document.getElementById('s-upd'), state, text);
+  document.getElementById('intel-sign-in').hidden = state !== 'auth';
+}
+function intelSignInRequired() {
+  intelAuthEpoch++;
+  if (selectedActor) forgetActorSelection();
+  intelRefreshState('auth', 'Sign in required');
+}
+
 async function refresh() {
   if (_intelRefreshInFlight) return;
   _intelRefreshInFlight = true;
+  const authEpoch = intelAuthEpoch;
   try {
     const r = await fetch('/api/intel?_=' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) return;
+    if (r.status === 401) { intelSignInRequired(); return; }
+    if (!r.ok) throw new Error('overview refresh');
     const d = await r.json();
-    _lastIntel = d;
+    if (authEpoch !== intelAuthEpoch) return; // a newer actor request already required sign-in
     document.getElementById('s-events').textContent = fmt(d.summary && d.summary.eventCount);
     document.getElementById('s-actors').textContent = fmt(d.summary && d.summary.actorCount);
     document.getElementById('s-ips').textContent = fmt(d.summary && d.summary.uniqueIps);
@@ -2502,7 +2703,6 @@ async function refresh() {
       upEl.textContent = (d.uptimeSeconds != null) ? fmtUptime(d.uptimeSeconds) : '—';
       upEl.title = d.startedAt ? ('running since ' + new Date(d.startedAt).toLocaleString()) : 'process uptime';
     }
-    document.getElementById('s-upd').textContent = d.generatedAt ? rel(d.generatedAt) + ' ago' : '—';
     renderBars(document.getElementById('bars-kind'), d.kindCounts);
     renderBars(document.getElementById('bars-playbook'), d.playbookCounts);
     renderBars(document.getElementById('bars-intent'), d.intentCounts);
@@ -2511,35 +2711,88 @@ async function refresh() {
     drawHeatmap(d.heatmap);
     renderActors(d.actors);
     renderCommands(d.recentCommands);
-    if (selectedActor) loadActorDetail(selectedActor);
+    if (selectedActor) loadActorDetail(selectedActor.id);
     renderGeo(d.topCountries);
     renderSensorActivity(d.sensor_activity);
     renderRadar(d.radar);
+    _lastIntel = d;
+    showTelemetrySample(document.getElementById('intel-as-of'), d.generatedAt);
+    intelRefreshState('ready', 'Loaded');
   } catch (e) {
-    // keep the last good paint; the next tick retries
+    // Keep the last successful sample and its absolute time; never leave a
+    // frozen "0s ago" on old data. A missing sample is not a zero result.
+    if (document.getElementById('s-upd').dataset.state !== 'auth') {
+      intelRefreshState(_lastIntel ? 'stale' : 'error', _lastIntel ? 'Refresh failed · stale' : 'Unavailable');
+    }
   } finally {
     _intelRefreshInFlight = false;
   }
 }
 
 refresh();
-refreshCapture();
-// Gate the two heaviest pollers on the overview tab being visible —
-// /api/intel is the most expensive endpoint on the server, and firing it
-// while the operator sits on the red/blue tab was pure waste. 5s for
-// capture too: data can only change on the 5s ingest tick.
+// Pause expensive polls while the overview is hidden.
 function overviewActive() {
   const v = document.getElementById('view-overview');
   return !v || v.classList.contains('active');
 }
 pollEvery(5000, function(){ if (overviewActive()) refresh(); });
-pollEvery(5000, function(){ if (overviewActive()) refreshCapture(); });
+pollEvery(15000, function(){ if (overviewActive()) refreshOverviewWindow(); });
 window.addEventListener('resize', function() {
   if (window._lastHeatmap) drawHeatmap(window._lastHeatmap);
 });
 
 /* ==== Slice A: tabs, sticky filter bar, search ==== */
 const Filters = { window: '24h', search: '' };
+
+function refreshOverviewWindow() {
+  refreshCapture();
+  refreshSessionPorts(Filters.window);
+}
+
+function confirmAction(message) {
+  const dialog = document.getElementById('confirm-action');
+  if (dialog.open) return Promise.resolve(false);
+  document.getElementById('confirm-action-message').textContent = message;
+  dialog.returnValue = '';
+  dialog.showModal();
+  return new Promise(resolve => {
+    dialog.addEventListener('close', () => resolve(dialog.returnValue === 'proceed'), {once:true});
+  });
+}
+
+function updatePanelJump() {
+  const jump = document.getElementById('panel-jump');
+  jump.replaceChildren(new Option('Choose a panel', ''));
+  jump.targets = Array.from(document.querySelectorAll('.view.active .panel'), panel => ({
+    panel, heading: panel.querySelector(':scope > summary, h2')
+  })).filter(entry => entry.heading && !entry.panel.hidden);
+  const groups = ['Investigation workbench', 'Other panels'].map(label => {
+    const group = document.createElement('optgroup');
+    group.label = label;
+    return group;
+  });
+  jump.targets.forEach((entry, i) => {
+    const group = groups[entry.panel.classList.contains('intel-workbench') ? 0 : 1];
+    group.append(new Option(entry.heading.textContent.trim(), String(i)));
+  });
+  groups.filter(group => group.childElementCount).forEach(group => jump.append(group));
+}
+
+document.getElementById('panel-jump').addEventListener('change', event => {
+  const jump = event.currentTarget;
+  if (jump.value === '') return;
+  const {panel, heading} = jump.targets[Number(jump.value)];
+  if (panel instanceof HTMLDetailsElement && !panel.open) heading.click();
+  const toggle = heading.querySelector('.panel-toggle');
+  if (toggle?.getAttribute('aria-expanded') === 'false') toggle.click();
+  panel.scrollIntoView({block:'start'});
+  const focus = toggle || heading;
+  if (!toggle) focus.tabIndex = -1;
+  focus.focus({preventScroll:true});
+  jump.value = '';
+});
+
+updatePanelJump();
 
 function setActiveView(name) {
   document.querySelectorAll('.tab').forEach(function(t) {
@@ -2551,6 +2804,8 @@ function setActiveView(name) {
   document.querySelectorAll('.view').forEach(function(v) {
     v.classList.toggle('active', v.id === 'view-' + name);
   });
+  updatePanelJump();
+  if (name === 'overview') refreshOverviewWindow();
   // Persist via hash so refresh keeps the user on the same tab.
   if (location.hash.replace('#', '') !== 'tab=' + name) {
     history.replaceState(null, '', '#tab=' + name);
@@ -2738,7 +2993,6 @@ async function loadSettings() {
     document.getElementById('set-geo-rows').innerHTML =
       buckets.geo.map(knobRowHTML).join('') || '<div class="empty">none</div>';
     document.getElementById('set-token-rows').innerHTML = tokenPanelHTML(buckets.token[0]);
-    if (_revealedDashToken) showRevealedToken(_revealedDashToken);
   } catch (e) {
     document.getElementById('set-keys-rows').innerHTML =
       '<div class="empty">failed to load settings: ' + esc(e.message) + '</div>';
@@ -2816,9 +3070,9 @@ function tokenRowHTML(s) {
   s = s || { set: false, hint: '', source: 'unset' };
   return '<div class="set-row">'
     + '<div class="set-label"><span class="sl-name">Auth token</span>' + srcLabel(s.source) + '</div>'
-    + '<div class="set-control"><span class="set-hint">' + (s.set ? esc(s.hint) : 'no token — dashboard is unauthenticated') + '</span></div>'
+    + '<div class="set-control"><span class="set-hint">' + (s.set ? esc(s.hint) : 'view only — set SHARDLURE_DASH_TOKEN on the server') + '</span></div>'
     + '<div class="set-actions">'
-    +   '<button class="set-btn primary" onclick="rotateToken(this)">Rotate</button>'
+    +   (s.set ? '<button class="set-btn primary" onclick="rotateToken(this)">Rotate</button>' : '')
     +   (s.set ? '<button class="set-btn danger" onclick="clearDashToken(this)">Remove</button>' : '')
     +   '<span class="set-test"></span>'
     + '</div></div>';
@@ -2826,20 +3080,19 @@ function tokenRowHTML(s) {
 function tokenPanelHTML(s) {
   return tokenRowHTML(s)
     + '<div id="set-token-reveal" class="set-token-reveal" style="display:none">'
-    + '<div class="set-note">New token — copy it now. It is only shown here once after rotate (other tabs need the new value).</div>'
+    + '<div class="set-note">New token — copy it now. It is only shown here once after rotate (other browsers need to sign in again).</div>'
     + '<div class="set-token-copy">'
     + '<code id="set-token-value" class="set-token-value"></code>'
     + '<button type="button" class="set-btn primary" onclick="copyDashToken(this)">Copy</button>'
+    + '<button type="button" class="set-btn" onclick="showRevealedToken(&quot;&quot;)">Hide</button>'
     + '</div></div>';
 }
-var _revealedDashToken = '';
 function showRevealedToken(tok) {
-  _revealedDashToken = tok || '';
   var box = document.getElementById('set-token-reveal');
   var val = document.getElementById('set-token-value');
-  if (!box || !val || !_revealedDashToken) return;
-  val.textContent = _revealedDashToken;
-  box.style.display = 'block';
+  if (!box || !val) return;
+  val.textContent = tok || '';
+  box.style.display = tok ? 'block' : 'none';
 }
 async function copyDashToken(btn) {
   var val = document.getElementById('set-token-value');
@@ -2935,13 +3188,12 @@ async function testProvider(provider, btn) {
   } finally { btn.disabled = false; }
 }
 async function rotateToken(btn) {
-  if (!confirm('Rotate the dashboard token? Other open tabs/devices will need the new token. This session stays logged in.')) return;
+  if (!await confirmAction('Rotate the dashboard token? Other browsers will need the new token. This session stays logged in.')) return;
   btn.disabled = true;
   try {
     var r = await fetch('/api/settings/token/rotate', { method: 'POST' });
     var data = await r.json();
     if (!r.ok || !data.token) throw new Error(data.error || ('HTTP ' + r.status));
-    setDashToken(data.token);
     showRevealedToken(data.token);
     var hint = btn.closest('.set-row').querySelector('.set-hint');
     if (hint) hint.textContent = '••••' + data.token.slice(-4);
@@ -2951,22 +3203,17 @@ async function rotateToken(btn) {
   finally { btn.disabled = false; }
 }
 async function clearDashToken(btn) {
-  if (!confirm('Remove dashboard authentication? Anyone who can reach this port gets full access (credential exports, pprof, etc.). Only use on Tailscale or loopback.')) return;
+  if (!await confirmAction('Remove the saved dashboard token? Without an environment fallback, anyone who can reach a private listener can view telemetry. Operator actions and credential exports stay locked.')) return;
   btn.disabled = true;
   try {
-    await postSetting({ key: 'SHARDLURE_DASH_TOKEN', action: 'clear' });
-    setDashToken('');
-    _revealedDashToken = '';
-    var box = document.getElementById('set-token-reveal');
-    if (box) box.style.display = 'none';
-    await loadSettings();
-    var sr = await fetch('/api/settings/status?_=' + Date.now(), { cache: 'no-store' });
-    var st = sr.ok ? await sr.json() : {};
-    if (st.tokenSet) {
-      rowResult(btn, false, 'still armed via env var');
-    } else {
-      rowResult(btn, true, 'auth disabled');
+    const data = await postSetting({ key: 'SHARDLURE_DASH_TOKEN', action: 'clear' });
+    showRevealedToken('');
+    if (data.tokenSet) {
+      alert('The configured environment token remains active. Sign in with that token.');
+      location.reload();
+      return;
     }
+    await loadSettings();
     loadStatus();
   } catch (e) { rowResult(btn, false, e.message); }
   finally { btn.disabled = false; }
@@ -3006,6 +3253,7 @@ function onWindowChange(viewId, fn) {
   });
 }
 
+onWindowChange('view-overview', refreshOverviewWindow);
 const searchInput = document.getElementById('search-input');
 
 /* Module state caches feeding the command palette so it can find items
@@ -3051,7 +3299,7 @@ function buildPalette(q) {
       out.push({
         group: 'Actors', label: ip || a.id,
         sub: (a.playbook || '') + ' · ' + (a.events || 0) + ' ev',
-        action: function () { setActiveView('overview'); selectedActor = a.id; loadActorDetail(a.id); closePalette(); }
+        action: function () { setActiveView('overview'); loadActorDetail(a.id); closePalette(); }
       });
     }
     if (ip && !seenIp[ip] && out.filter(function (r) { return r.group === 'IPs'; }).length < 5) {
@@ -3068,7 +3316,7 @@ function buildPalette(q) {
     }
   });
   (_lastIntel && _lastIntel.recentCommands ? _lastIntel.recentCommands : []).forEach(function (c) {
-    if ((c.command || '').toLowerCase().indexOf(q) < 0) return;
+    if (c.nonText || (c.command || '').toLowerCase().indexOf(q) < 0) return;
     if (out.filter(function (r) { return r.group === 'Commands'; }).length >= 5) return;
     out.push({
       group: 'Commands', label: c.command, sub: c.ip || '',
@@ -3227,6 +3475,7 @@ function applyClientSearch() {
     if (!q) return true;
     return (row.textContent || '').toLowerCase().indexOf(q) >= 0;
   };
+  let captureRows = 0, matchingCapture = 0;
   root.querySelectorAll(
     '#actors-table tbody tr, #cmds-table tbody tr, #capture-table tbody tr,' +
     '#sessions-list .sess-row,' +
@@ -3237,8 +3486,17 @@ function applyClientSearch() {
     '#deobf-rows .deobf-row,' +
     '.tl-feed .tl-row'
   ).forEach(function(el) {
-    el.style.display = matches(el) ? '' : 'none';
+    const captureRow = el.closest('#capture-table');
+    if (captureRow && el.querySelector('td.empty')) return;
+    const matched = matches(el);
+    if (captureRow) {
+      captureRows++;
+      if (matched) matchingCapture++;
+    }
+    el.style.display = matched ? '' : 'none';
   });
+  const captureSearch = document.getElementById('cap-search-empty');
+  if (captureSearch) captureSearch.hidden = !q || !captureRows || matchingCapture > 0;
 }
 
 // Initial tab from URL hash. Capture any session=<id> deep-link
@@ -3487,23 +3745,26 @@ function renderSessionDetail(d) {
   const dur = (d.durMs && d.durMs > 0) ? d.durMs : (new Date(d.end).getTime() - new Date(d.start).getTime());
   const durTxt = (d.durMs && !d.durExact ? '~' : '') + fmtDur(dur);
   const archTxt = d.arch ? ' · ' + d.arch : '';
-  document.getElementById('sm-sub').textContent = new Date(d.start).toUTCString() + ' · ' + durTxt + archTxt + ' · ' + d.lines.length + ' events';
+  document.getElementById('sm-sub').textContent = new Date(d.start).toUTCString() + ' · ' + durTxt + archTxt + ' · ' + d.lines.length + ' events' + (d.fileActivityUnavailable ? ' · File activity labels unavailable' : '');
   let html = '';
   d.lines.forEach(function(ln) {
     let txt = '';
-    if (ln.command) txt = '$ ' + escHtml(ln.command);
+    if (ln.activity) {
+      txt = escHtml(activityLabel(ln.activity)) + (ln.sftpCloseReason ? ' · SFTP: ' + escHtml(sftpReason(ln.sftpCloseReason)) : '') +
+        (ln.filename ? ' ' + escHtml(ln.filename) : '') + (ln.sha256 ? ' [' + escHtml(ln.sha256.slice(0, 12)) + ']' : '');
+    } else if (ln.command) txt = '$ ' + escHtml(ln.command);
     else if (ln.kind === 'failed_password') txt = 'failed login: ' + escHtml(ln.user || '?');
     else if (ln.kind === 'invalid_user') txt = 'invalid user: ' + escHtml(ln.user || '?');
     else if (ln.kind === 'accepted') txt = '*** authenticated as ' + escHtml(ln.user || '?') + ' ***';
     else if (ln.kind === 'connect') txt = '-- session opened --';
     else if (ln.kind === 'disconnect') txt = '-- session closed --';
     else if (ln.kind === 'tunnel') txt = 'proxy → ' + escHtml(ln.dst || '?');
-    else if (ln.sha256) txt = 'download ' + escHtml(ln.filename || '') + ' [' + ln.sha256.slice(0, 12) + ']';
+    else if (ln.sha256) txt = 'file ' + escHtml(ln.filename || '') + ' [' + escHtml(ln.sha256.slice(0, 12)) + ']';
     else txt = escHtml(ln.kind);
     const techs = (ln.techs || []).map(function(t) { return '<span class="tt">' + escHtml(t) + '</span>'; }).join('');
     html += '<div class="sm-line kind-' + escHtml(ln.kind) + '">' +
       '<span class="ln-off">' + fmtOffset(ln.offsetMs) + '</span>' +
-      '<span class="ln-kind">' + escHtml(ln.kind) + '</span>' +
+      '<span class="ln-kind">' + escHtml(ln.activity ? 'file' : ln.kind) + '</span>' +
       '<span class="ln-txt">' + txt + '</span>' +
       '<span class="ln-techs">' + techs + '</span>' +
       '</div>';
@@ -3657,7 +3918,7 @@ async function reportAllSuggested(btn) {
   const rows = Array.from(document.querySelectorAll('#abuse-suggest-table tbody tr[data-ip]'));
   const ips = rows.map(row => row.dataset.ip);
   if (!ips.length) return;
-  if (!window.confirm('Report these ' + ips.length + ' displayed IP addresses to AbuseIPDB?\n\n' +
+  if (!await confirmAction('Report these ' + ips.length + ' displayed IP addresses to AbuseIPDB?\n\n' +
       'This is a public submission attributed to your account.')) return;
   abuseBatch = new Map(rows.map(row => [row.dataset.ip, row]));
   for (const row of rows) {
@@ -3781,12 +4042,12 @@ if (readTabFromHash() === 'blue') { refreshAbuseSuggest(); refreshURLhaus(); ref
 // Read-only view of the live sampler's 24h/7d funnel (/api/intel/funnel).
 // Stage keys are a closed server-side set; labels still go through esc().
 const FUNNEL_LABELS = {
-  download_attempt: 'Sessions with transfer signals', captured: 'Hashes meeting sharing pre-filter',
+  transfer_signal: 'Sessions with transfer signals', download_attempt: 'Sessions with download-attempt signals (legacy)', captured: 'Hashes meeting sharing pre-filter',
   new_payloads: 'First-seen qualifying hashes', shared_bazaar: 'Shared: MalwareBazaar',
   shared_urlhaus: 'Shared: URLhaus', shared_threatfox: 'Shared: ThreatFox'
 };
 const FUNNEL_DETAILS = {
-  download_attempt: 'Cowrie uploads or downloads, or command text referencing a remote address. References alone do not prove a transfer.',
+  transfer_signal: 'Classified Cowrie uploads, downloads or attempts, or command text referencing a remote address. References alone do not prove a transfer.',
   captured: 'Distinct hashes with a recorded successful fetch that meet the MalwareBazaar size and origin pre-filter. This does not check eligibility or current file availability.',
   new_payloads: 'Qualifying fetched hashes with no earlier observation in the retained artifact records.'
 };
@@ -3822,23 +4083,33 @@ function renderFunnel(d) {
     ['accepted', 'Sessions with an accepted login'], ['commands', 'Sessions with commands'],
     ['tunnels', 'Sessions with tunnel signals']];
   const archive = [['events', 'events'], ['archived', 'archived events'], ['pending', 'pending or untracked'],
-    ['rejected', 'rejected or failed'], ['archivedHashes', 'distinct archived hashes']];
+    ['rejected', 'archive rejected or failed'], ['archivedHashes', 'distinct archived hashes']];
   const activityRows = activity.map(function(pair) {
     return row(pair[1], d.day.activity[pair[0]], d.week.activity[pair[0]]);
   });
   const transferRows = ['uploads', 'downloads'].flatMap(function(direction) {
-    const label = direction === 'uploads' ? 'Upload' : 'Download';
+    const label = direction === 'uploads' ? 'Upload' : 'Network download';
     return archive.map(function(pair) {
       return row(label + ' · ' + pair[1], d.day.transfers[direction][pair[0]], d.week.transfers[direction][pair[0]]);
     });
   });
+  transferRows.push(row('Network download · failed at sensor', d.day.transfers.failedDownloads, d.week.transfers.failedDownloads,
+    'Subset of network download events, independent of archive job outcomes.'));
+  [['redirects','Local writes · shell redirection'], ['stdin','Local writes · standard input'],
+    ['unknown','Unclassified file events'], ['ttyRecordings','Terminal recordings · saved records']].forEach(function(pair) {
+    transferRows.push(row(pair[1], d.day.files[pair[0]], d.week.files[pair[0]]));
+  });
+  if (d.transferSignal) {
+    transferRows.push(row(FUNNEL_LABELS.transfer_signal, d.transferSignal.day, d.transferSignal.week, FUNNEL_DETAILS.transfer_signal));
+  }
   const sharingRows = stages.filter(function(s) {
-    return s.stage !== 'connected' && s.stage !== 'logged_in' && s.stage !== 'ran_commands';
+    return s.stage !== 'connected' && s.stage !== 'logged_in' && s.stage !== 'ran_commands' &&
+      (s.stage !== 'download_attempt' || !d.transferSignal);
   }).map(function(s) {
     return row(FUNNEL_LABELS[s.stage] || s.stage, s.day, s.week, FUNNEL_DETAILS[s.stage]);
   });
   tb.innerHTML = activityRows.concat(transferRows, sharingRows).join('');
-  meta.textContent = 'Counts overlap; not a conversion rate · computed ' + fmtShortTime(d.at) +
+  meta.textContent = 'Counts overlap · sampled every 5 min · computed ' + fmtShortTime(d.at) +
     (d.available ? '' : ' (stale)');
 }
 
@@ -3951,7 +4222,7 @@ async function refreshURLhaus() {
 async function submitOneURLhaus(btn) {
   const url = btn.dataset.url;
   if (!url) return;
-  if (!window.confirm('Submit this URL to URLhaus now?\n\n' + url +
+  if (!await confirmAction('Submit this URL to URLhaus now?\n\n' + url +
       '\n\nThis is a LIVE, public submission to an abuse.ch blocklist consumed by others as IOCs.')) return;
   btn.disabled = true;
   btn.textContent = '\u2026';
@@ -3989,7 +4260,7 @@ async function submitAllURLhaus(btn) {
   const rows = document.querySelectorAll('#urlhaus-table tbody tr[data-url] button.sg-btn');
   const n = rows.length;
   if (!n) { showURLhausBanner('nothing to submit \u2014 no URL currently passes the vetting gate.', 'warn'); return; }
-  if (!window.confirm('Submit ' + n + ' URL' + (n === 1 ? '' : 's') + ' to URLhaus now?\n\n' +
+  if (!await confirmAction('Submit ' + n + ' URL' + (n === 1 ? '' : 's') + ' to URLhaus now?\n\n' +
       'This is a LIVE, public submission to an abuse.ch blocklist that others consume as IOCs. ' +
       'Only URLs we fetched a payload from within the active window are sent.')) return;
   btn.disabled = true;
@@ -4119,7 +4390,7 @@ async function refreshThreatFox() {
 async function submitOneThreatFox(btn) {
   const url = btn.dataset.url;
   if (!url) return;
-  if (!window.confirm('Submit this payload’s IOCs to ThreatFox now?\n\n' + url +
+  if (!await confirmAction('Submit this payload’s IOCs to ThreatFox now?\n\n' + url +
       '\n\nThis is a LIVE, public submission to the abuse.ch ThreatFox IOC exchange, consumed by others as indicators.')) return;
   btn.disabled = true;
   btn.textContent = '…';
@@ -4150,7 +4421,7 @@ async function submitAllThreatFox(btn) {
   const rows = document.querySelectorAll('#threatfox-table tbody tr[data-url] button.sg-btn');
   const n = rows.length;
   if (!n) { showThreatFoxBanner('nothing to submit — no candidate currently passes the vetting gate.', 'warn'); return; }
-  if (!window.confirm('Submit IOCs for ' + n + ' payload' + (n === 1 ? '' : 's') + ' to ThreatFox now?\n\n' +
+  if (!await confirmAction('Submit IOCs for ' + n + ' payload' + (n === 1 ? '' : 's') + ' to ThreatFox now?\n\n' +
       'This is a LIVE, public submission to the abuse.ch ThreatFox IOC exchange that others consume as indicators. ' +
       'Only payloads we fetched first-hand within the active window, with a resolvable malware family, are sent.')) return;
   btn.disabled = true;
@@ -4363,7 +4634,7 @@ function renderTTP(data) {
   const tb = document.querySelector('#ttp-table tbody');
   const meta = document.getElementById('ttp-meta');
   meta.textContent = listCount((data.rows || []).length, data.total, 'templates') +
-    ' · ranked by actor count · ' + data.windowHours + 'h window' + sampledNote(data);
+    ' · ranked by actor count · ' + data.windowHours + 'h window' + sampledNote(data, 'command events');
 
   if (!data.rows || data.rows.length === 0) {
     tb.innerHTML = '<tr><td colspan="5"><div class="empty">no commands captured in window</div></td></tr>';
@@ -5164,7 +5435,7 @@ document.getElementById('campaign-modal').addEventListener('click', function (e)
   if (!b) return;
   const a = b.dataset.action;
   if (a === 'session') { closeCampaign(); openSession(b.dataset.session); return; }
-  if (a === 'actor') { closeCampaign(); setActiveView('overview'); selectedActor = b.dataset.actor; loadActorDetail(b.dataset.actor); return; }
+  if (a === 'actor') { closeCampaign(); setActiveView('overview'); loadActorDetail(b.dataset.actor); return; }
   if (a === 'script') { openScript(b.dataset.fp); return; }
   if (a?.startsWith('otx_')) { campaignOTXAction(a); return; }
   if (a === 'clear_name') {
@@ -5310,9 +5581,17 @@ async function checkVT(sha, btn) {
 
 function payloadTransferLabel(direction) {
   if (direction === 'upload') return 'Upload';
-  if (direction === 'download') return 'Download';
-  if (direction === 'both') return 'Upload + download';
+  if (direction === 'download') return 'Network download';
+  if (direction === 'both') return 'Upload + network download';
+  if (direction === 'redirect' || direction === 'stdin') return activityLabel(direction);
+  if (direction === 'mixed') return 'Mixed file activity';
   return 'Not recorded';
+}
+
+function payloadSourceCell(p) {
+  const source = p.origin === 'cowrie_download' ? 'Cowrie file' :
+    p.origin === 'cowrie_file_download' ? 'Cowrie event' : p.url || '—';
+  return '<td title="' + escHtml(p.url || '') + '">' + escHtml(source) + '</td>';
 }
 
 function renderPayloads(data) {
@@ -5336,13 +5615,12 @@ function renderPayloads(data) {
   data.rows.forEach(function(p) {
     const sha = p.sha256 || '—';
     const shaShort = sha === '—' ? '—' : sha.slice(0, 16) + '…';
-    const url = p.url ? '<a href="' + safeUrl(p.url) + '" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">' + escHtml(p.url) + '</a>' : '—';
     const status = p.status || 'unknown';
     const occ = p.occurrences || 1;
     const ips = p.ipCount || 0;
     const actors = p.actorCount || 0;
     const fanClass = occ === 1 ? 'pl-fan pl-fan-1' : 'pl-fan';
-    const fanTitle = occ + ' artifact records · ' + (p.urlCount || 0) + ' urls · ' + ips + ' ips · ' + actors + ' actors · ' + (p.sessionCount || 0) + ' sessions';
+    const fanTitle = occ + ' artifact records · ' + (p.urlCount || 0) + ' source keys · ' + ips + ' ips · ' + actors + ' actors · ' + (p.sessionCount || 0) + ' sessions';
     const fan = '<span class="' + fanClass + '" title="' + escHtml(fanTitle) + '">' + occ + 'x · ' + ips + 'ip</span>';
     var shareBtn;
     if (_bazaarSharedSet[sha]) {
@@ -5362,7 +5640,7 @@ function renderPayloads(data) {
       '<td class="num">' + fmtSize(p.sizeBytes) + '</td>' +
       '<td class="num">' + fan + '</td>' +
       '<td>' + payloadTransferLabel(p.transfer) + '</td>' +
-      '<td>' + url + '</td>' +
+      payloadSourceCell(p) +
       '<td>' + escHtml(p.actor || '—') + '</td>' +
       '<td><span class="pl-' + escHtml(status) + '">' + escHtml(status) + '</span></td>' +
       '<td class="vt-cell" data-sha="' + escHtml(sha) + '">' + vtCellHTML(sha) + '</td>' +
@@ -5439,12 +5717,11 @@ function renderPending(data) {
   rows.forEach(function(p) {
     var sha = p.sha256;
     var shaShort = sha.slice(0, 16) + '…';
-    var url = p.url ? '<a href="' + safeUrl(p.url) + '" target="_blank" rel="noopener" style="color:inherit;text-decoration:none">' + escHtml(p.url) + '</a>' : '—';
     var shareBtn = '<button class="bz-btn" onclick="event.stopPropagation();uploadToBazaar(\'' + escHtml(sha) + '\',this)">Share</button>';
     html += '<tr data-sha="' + escHtml(sha) + '" data-has-local="1">' +
       '<td title="' + escHtml(sha) + '">' + escHtml(shaShort) + '</td>' +
       '<td class="num">' + fmtSize(p.sizeBytes) + '</td>' +
-      '<td>' + url + '</td>' +
+      payloadSourceCell(p) +
       '<td>' + escHtml(p.actor || '—') + '</td>' +
       '<td>' + shareBtn + '</td>' +
       '</tr>';
@@ -5539,8 +5816,8 @@ function renderPayloadDetail(d) {
     '<span class="pm-k">magic</span>'    + '<span class="pm-v magic">' + escHtml(insp.magic || '—') + '</span>' +
     '<span class="pm-k">mime</span>'     + '<span class="pm-v">'       + escHtml(insp.mimeHint || '—') + '</span>' +
     '<span class="pm-k">archive origin</span>' + '<span class="pm-v">' + escHtml(d.origin === 'cowrie_file_download' ? 'Cowrie file capture' : (d.origin || '—')) + '</span>' +
-    '<span class="pm-k">Cowrie transfer (retained history)</span>' + '<span class="pm-v">' + payloadTransferLabel(d.transfer) + '</span>' +
-    '<span class="pm-k">url</span>'      + '<span class="pm-v">'       + escHtml(d.url || '—') + '</span>' +
+    '<span class="pm-k">Cowrie activity (retained history)</span>' + '<span class="pm-v">' + payloadTransferLabel(d.transfer) + '</span>' +
+    '<span class="pm-k">Source record</span>' + '<span class="pm-v">' + escHtml(d.url || '—') + '</span>' +
     '<span class="pm-k">status</span>'   + '<span class="pm-v">'       + escHtml(d.status || '—') + '</span>' +
     '<span class="pm-k">actor</span>'    + '<span class="pm-v">'       + escHtml(d.actor || '—') + '</span>' +
     '<span class="pm-k">session</span>'  + '<span class="pm-v">'       + escHtml(d.session || '—') + '</span>' +
@@ -5998,12 +6275,12 @@ if (readTabFromHash() === 'red') loadReplaySessions();
  * every count understated and half the long tail absent. The server now reports
  * `sampled` in the body (the header it already sent is invisible to a panel), and
  * this renders it. Returns '' when the whole window fit, so nothing is claimed. */
-function sampledNote(data) {
+function sampledNote(data, unit = 'events') {
   var sp = data && data.sampled;
   if (!sp || !sp.total || sp.total <= sp.analyzed) return '';
   var pct = Math.round(100 * sp.analyzed / sp.total);
   return ' · \u26a0 sampled ' + fmt(sp.analyzed) + '/' + fmt(sp.total) +
-         ' events (' + pct + '% of window)';
+         ' ' + unit + ' (' + pct + '% of window)';
 }
 
 function escAttr(s) { return String(s == null ? '' : s).replace(/"/g, '&quot;').replace(/</g, '&lt;'); }
@@ -6259,7 +6536,7 @@ async function postBazaarUpload(sha) {
 async function uploadBazaarCandidate(btn) {
   var sha = btn.dataset.sha;
   if (!sha || btn.disabled) return;
-  if (!window.confirm('Upload this sample to MalwareBazaar now?\n\n' + sha +
+  if (!await confirmAction('Upload this sample to MalwareBazaar now?\n\n' + sha +
       '\n\nThis is a LIVE, public submission to abuse.ch.')) return;
   btn.disabled = true;
   btn.textContent = 'uploading\u2026';
@@ -6289,7 +6566,7 @@ async function uploadAllBazaarCandidates(btn) {
   if (_uploadAllRunning) return;
   var shas = bazaarEligibleNow().map(function(c) { return c.sha256; });
   if (!shas.length) { showBazaarBanner('nothing to upload \u2014 no sample currently passes the vetting gate.', 'warn'); return; }
-  if (!window.confirm('Upload ' + shas.length + ' sample' + (shas.length === 1 ? '' : 's') + ' to MalwareBazaar now?\n\n' +
+  if (!await confirmAction('Upload ' + shas.length + ' sample' + (shas.length === 1 ? '' : 's') + ' to MalwareBazaar now?\n\n' +
       'This is a LIVE, public submission to abuse.ch. Only samples the vetting gate marked eligible are sent, and the server re-checks each one.')) return;
   _uploadAllRunning = true;
   btn.disabled = true;
@@ -6387,7 +6664,7 @@ async function refreshTimeline() {
     var r=await fetch('/api/intel/timeline?limit=40&_='+Date.now(),{cache:'no-store'});
     if(!r.ok)return;
     var d=await r.json();
-    renderTimeline(d.events||[]);
+    renderTimeline(d.events||[], d.fileActivityUnavailable);
   }catch(_){}
 }
 function tlKindClass(kind) {
@@ -6402,12 +6679,14 @@ function tlKindClass(kind) {
 function tlKindLabel(kind) {
   var m = {
     failed_password: 'auth fail', failed_publickey: 'key fail', invalid_user: 'bad user',
-    client_version: 'client', file_upload: 'upload', file_download: 'download',
+    client_version: 'client', file_upload: 'upload', file_download: 'file',
     accepted: 'login ok', connect: 'connect', command: 'command', tunnel: 'tunnel'
   };
   return m[kind] || String(kind || 'event').replace(/_/g, ' ');
 }
 function tlBody(e) {
+  if (e.activity) return '<div class="tl-body"><span class="tl-muted">' + esc(activityLabel(e.activity)) +
+    (e.sftpCloseReason ? ' · SFTP: ' + esc(sftpReason(e.sftpCloseReason)) : '') + '</span></div>';
   if (e.command) return '<div class="tl-body"><span class="tl-cmd" title="' + esc(e.command) + '">' + esc(e.command.slice(0, 120)) + '</span></div>';
   if (e.username) return '<div class="tl-body"><span class="tl-auth">attempted login as <b>' + esc(e.username) + '</b></span></div>';
   if (e.kind === 'connect') return '<div class="tl-body"><span class="tl-muted">new SSH session opened</span></div>';
@@ -6416,7 +6695,7 @@ function tlBody(e) {
   if (e.kind === 'file_upload' || e.kind === 'file_download') return '<div class="tl-body"><span class="tl-muted">' + esc(tlKindLabel(e.kind)) + ' event</span></div>';
   return '<div class="tl-body"><span class="tl-muted">' + esc(tlKindLabel(e.kind)) + '</span></div>';
 }
-function renderTimeline(events) {
+function renderTimeline(events, fileActivityUnavailable) {
   var el=document.getElementById('tl-feed');
   var meta=document.getElementById('tl-meta');
   var live=document.getElementById('tl-live');
@@ -6430,7 +6709,8 @@ function renderTimeline(events) {
   }
   if(meta){
     var label=(events.length>=40?'latest '+events.length:events.length+' events');
-    meta.textContent='last hour · '+label+(hasFresh?' · activity now':'');
+    meta.textContent='last hour · '+label+(hasFresh?' · activity now':'') +
+      (fileActivityUnavailable ? ' · File activity labels unavailable' : '');
   }
   if(!events.length){
     el.innerHTML='<div class="empty">No events in the last hour. Waiting for the next probe…</div>';

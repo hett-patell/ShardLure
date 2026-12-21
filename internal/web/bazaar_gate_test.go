@@ -2,6 +2,7 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/networkshard/shardlure/internal/settings"
 	"github.com/networkshard/shardlure/internal/store"
+	"github.com/networkshard/shardlure/pkg/models"
 )
 
 // bazaarGateFixture is the prod shape the v2.10.1 fix was written against:
@@ -43,22 +45,30 @@ func minimalFamilyELF() []byte {
 	return b.Bytes()
 }
 
-func writeFixture(t *testing.T, dir, name string, body []byte) (path, sha string) {
+func writeBazaarFixture(t *testing.T, root, bucket string, body []byte) (path, sha string) {
 	t.Helper()
-	path = filepath.Join(dir, name)
+	dir := filepath.Join(root, bucket)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	sha = fmt.Sprintf("%x", sha256.Sum256(body))
+	path = filepath.Join(dir, sha)
 	if err := os.WriteFile(path, body, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return path, fmt.Sprintf("%x", sha256.Sum256(body))
+	return path, sha
 }
 
-func seedBazaarGateFixture(t *testing.T, st *store.Store) bazaarGateFixture {
+func seedBazaarGateFixture(t *testing.T, st *store.Store, dir string) bazaarGateFixture {
 	t.Helper()
-	dir := t.TempDir()
 	now := time.Now().UTC()
 	var fx bazaarGateFixture
 	add := func(name string, body []byte, origin string, age time.Duration) string {
-		p, sha := writeFixture(t, dir, name, body)
+		bucket := "cowrie"
+		if origin == "quarantine_fetch" {
+			bucket = "quarantine"
+		}
+		p, sha := writeBazaarFixture(t, dir, bucket, body)
 		if err := st.RecordArtifact(store.Artifact{
 			URL: "http://198.51.100.7/" + name, TS: now.Add(-age), SHA256: sha, LocalPath: p,
 			SizeBytes: int64(len(body)), Origin: origin, Status: "fetched",
@@ -128,7 +138,8 @@ func getBazaar(t *testing.T, s *Server) bazaarRespJSON {
 // SharePolicy pre-filter, and the payload library's shareable flag agrees.
 func TestBazaarPanelShowsVetDecision(t *testing.T) {
 	s := newIntelTestServer(t, nil)
-	fx := seedBazaarGateFixture(t, s.st)
+	s.evidenceDir = t.TempDir()
+	fx := seedBazaarGateFixture(t, s.st, s.evidenceDir)
 
 	out := getBazaar(t, s)
 	if out.Configured {
@@ -144,7 +155,7 @@ func TestBazaarPanelShowsVetDecision(t *testing.T) {
 	}{
 		fx.eligibleELF: {true, ""},
 		fx.sshKey:      {false, "benign content (SSH key)"},
-		fx.unconfirmed: {false, "unconfirmed: no family, behaviour, or provenance malware signal"},
+		fx.unconfirmed: {false, "unconfirmed: no family or behaviour malware signal"},
 	}
 	for sha, w := range want {
 		c, ok := got[sha]
@@ -217,9 +228,10 @@ func TestBazaarEligibilityAgreesWithUploadHandler(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	fx := seedBazaarGateFixture(t, st)
+	evidence := t.TempDir()
+	fx := seedBazaarGateFixture(t, st, evidence)
 	var calls atomic.Int32
-	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	endpoint := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"query_status":"inserted"}`)
@@ -229,7 +241,7 @@ func TestBazaarEligibilityAgreesWithUploadHandler(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(st, keys, "127.0.0.1:0", Options{BazaarAPIKey: "fixture-key", BazaarEndpoint: endpoint.URL})
+	s := New(st, keys, "127.0.0.1:0", Options{EvidenceDir: evidence, BazaarAPIKey: "fixture-key", BazaarEndpoint: endpoint.URL})
 
 	first := getBazaar(t, s)
 	if !first.Configured {
@@ -282,12 +294,13 @@ func TestBazaarAlreadySharedReplyInvalidatesCandidates(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	fx := seedBazaarGateFixture(t, st)
+	evidence := t.TempDir()
+	fx := seedBazaarGateFixture(t, st, evidence)
 	keys, err := settings.Load(st)
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := New(st, keys, "127.0.0.1:0", Options{BazaarAPIKey: "fixture-key", BazaarEndpoint: "http://127.0.0.1:1/unused"})
+	s := New(st, keys, "127.0.0.1:0", Options{EvidenceDir: evidence, BazaarAPIKey: "fixture-key", BazaarEndpoint: "http://127.0.0.1:1/unused"})
 	if getBazaar(t, s).Stats.Pending != 1 {
 		t.Fatal("fixture: want the ELF pending before the CLI run")
 	}
@@ -302,5 +315,68 @@ func TestBazaarAlreadySharedReplyInvalidatesCandidates(t *testing.T) {
 	}
 	if after := getBazaar(t, s); after.Stats.Pending != 0 {
 		t.Errorf("pending = %d after an already_shared reply, want 0 (cache not invalidated)", after.Stats.Pending)
+	}
+}
+
+func TestBazaarPreviewLimitsAggregateVerificationBytes(t *testing.T) {
+	s := newIntelTestServer(t, nil)
+	s.evidenceDir = t.TempDir()
+	now := time.Now().UTC()
+	for i := 0; i < 3; i++ {
+		sha := fmt.Sprintf("%064x", i+1)
+		if err := s.st.RecordArtifact(store.Artifact{
+			URL: fmt.Sprintf("https://example.com/preview-%d", i), TS: now.Add(-time.Duration(i+1) * time.Minute),
+			SHA256: sha, LocalPath: filepath.Join(s.evidenceDir, "quarantine", sha),
+			SizeBytes: 31 << 20, Origin: "quarantine_fetch", Status: "fetched",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := getBazaar(t, s)
+	if len(out.Candidates) != 3 || out.Candidates[2].Eligible || !strings.Contains(out.Candidates[2].Reason, "pending verification") {
+		t.Fatalf("third sample crosses preview budget: %+v", out.Candidates)
+	}
+}
+
+func TestBazaarRetainsButDoesNotShareUploadOnlyEvidence(t *testing.T) {
+	s := newIntelTestServer(t, nil)
+	s.evidenceDir = t.TempDir()
+	now := time.Now().UTC()
+	body := minimalFamilyELF()
+	path, sha := writeBazaarFixture(t, s.evidenceDir, "cowrie", body)
+	event := &models.Event{TS: now.Add(-time.Minute), Source: models.SourceCowrie, Kind: models.KindFileUp,
+		SessionID: "synthetic-upload", SHA256: sha,
+		Raw: `{"eventid":"cowrie.session.file_upload","sftp_close_reason":"connection_lost"}`}
+	if err := s.st.InsertEvent(event); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if _, err := s.st.DiscoverFileCaptures(ctx, 100); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := s.st.ClaimFileCaptures(ctx, now, 10, time.Minute)
+	if err != nil || len(jobs) != 1 {
+		t.Fatalf("claim: %d %v", len(jobs), err)
+	}
+	if err := s.st.CompleteFileCapture(ctx, jobs[0], now.Add(time.Second), store.FileCaptureResult{
+		Status: store.FileCaptureArchived, SHA256: sha, SizeBytes: int64(len(body)), LocalPath: path,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := getBazaar(t, s)
+	if len(before.Candidates) != 1 || before.Candidates[0].Eligible || !strings.Contains(before.Candidates[0].Reason, "transfer completion") {
+		t.Fatalf("upload-only evidence must stay local: %+v", before.Candidates)
+	}
+	quarantined, _ := writeBazaarFixture(t, s.evidenceDir, "quarantine", body)
+	if err := s.st.RecordArtifact(store.Artifact{
+		URL: "https://example.com/independent-download", TS: now.Add(-2 * time.Minute), SHA256: sha,
+		LocalPath: quarantined, SizeBytes: int64(len(body)), Origin: "quarantine_fetch", Status: "fetched",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.bazaarCands.invalidate()
+	after := getBazaar(t, s)
+	if len(after.Candidates) != 1 || !after.Candidates[0].Eligible || after.Candidates[0].Origin != "quarantine_fetch" {
+		t.Fatalf("independently downloaded evidence was not selected: %+v", after.Candidates)
 	}
 }

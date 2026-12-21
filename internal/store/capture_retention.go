@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -139,8 +138,10 @@ type expiredArtifact struct {
 // The "live" (still queued) test is epoch-0 only: later epochs (v27 rotated
 // payloads) are inserted terminal by design, so a non-terminal later-epoch row
 // is never processed by the capture worker and must not be held forever.
-func artifactRetentionPageTx(q sqlQueryer, cursor int64, cutoff time.Time) ([]expiredArtifact, int64, int, error) {
-	rows, err := q.Query(`SELECT id,
+func artifactRetentionPageTx(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, cursor int64, cutoff time.Time) ([]expiredArtifact, int64, int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT id,
 CASE WHEN length(CAST(COALESCE(last_seen_at,ts,created_at,'') AS BLOB))<=64 THEN COALESCE(last_seen_at,ts,created_at,'') END,
 CASE WHEN length(CAST(COALESCE(local_path,'') AS BLOB))<=4096 THEN COALESCE(local_path,'') END,
 COALESCE(origin='quarantine_fetch' AND fetch_epoch=0 AND (status='capturing' OR (status IN ('pending','failed') AND attempt_count<5)),0)
@@ -175,10 +176,40 @@ FROM artifacts WHERE id>? ORDER BY id LIMIT ?`, formatFixedUTC(cutoff), cursor, 
 	return expired, cursor, n, rows.Err()
 }
 
-func (s *Store) purgeArtifacts(cutoff time.Time) error {
+const evidenceRetentionSchema = `
+CREATE TABLE IF NOT EXISTS evidence_retention (
+ id INTEGER PRIMARY KEY AUTOINCREMENT,
+ path TEXT NOT NULL UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_artifacts_retention_path ON artifacts(local_path) WHERE local_path<>'';
+CREATE INDEX IF NOT EXISTS idx_capture_retention_result ON capture_file_jobs(result_path) WHERE state='archived' AND result_path<>'';
+`
+
+func (s *Store) lockCaptureRetention(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.captureMu.TryLock() {
+		return nil
+	}
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+			if s.captureMu.TryLock() {
+				return nil
+			}
+		}
+	}
+}
+
+func (s *Store) purgeArtifacts(ctx context.Context, cutoff time.Time) error {
 	var cursor int64
 	for {
-		_, end, n, err := artifactRetentionPageTx(s.db, cursor, cutoff)
+		_, end, n, err := artifactRetentionPageTx(ctx, s.db, cursor, cutoff)
 		if err != nil {
 			return err
 		}
@@ -188,96 +219,161 @@ func (s *Store) purgeArtifacts(cutoff time.Time) error {
 		}
 	}
 	cursor = 0
+	var unsafe bool
 	for {
-		n, err := func() (int, error) {
-			s.captureMu.Lock()
+		n := 0
+		err := func() error {
+			if err := s.lockCaptureRetention(ctx); err != nil {
+				return err
+			}
 			defer s.captureMu.Unlock()
-			s.writeMu.Lock()
-			defer s.writeMu.Unlock()
-			tx, err := s.db.Begin()
-			if err != nil {
-				return 0, err
-			}
-			defer tx.Rollback()
-			// Acquire the SQLite writer before the selection, including against
-			// other Store handles, rather than upgrading a stale read snapshot.
-			if _, err := tx.Exec("DELETE FROM artifacts WHERE id=-1"); err != nil {
-				return 0, err
-			}
-			rows, end, n, err := artifactRetentionPageTx(tx, cursor, cutoff)
-			if err != nil {
-				return 0, err
-			}
-			ids := make([]int64, 0, len(rows))
-			for _, row := range rows {
-				ids = append(ids, row.id)
-			}
-			if err := deleteRowsByID(tx, "artifacts", ids); err != nil {
-				return 0, err
-			}
-			if err := tx.Commit(); err != nil {
-				return 0, err
-			}
-			cursor = end
-			// Publication/adoption uses captureMu across finalization and its
-			// durable record. Keep it held until the last reference-checked unlink.
-			for _, row := range rows {
-				if row.path == "" || s.capturePolicy.EvidenceRoot == "" {
-					continue
+			return s.WithTxContext(ctx, func(tx *sql.Tx) error {
+				// Take the SQLite writer before selecting an expiring page.
+				if _, err := tx.ExecContext(ctx, "DELETE FROM artifacts WHERE id=-1"); err != nil {
+					return err
 				}
-				var baseHeld bool
-				if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM artifacts WHERE local_path=? LIMIT 1)", row.path).Scan(&baseHeld); err != nil {
-					return n, err
+				rows, end, count, err := artifactRetentionPageTx(ctx, tx, cursor, cutoff)
+				if err != nil {
+					return err
 				}
-				if baseHeld {
-					continue
-				} // raw evidence owns its transcript too
-				for _, path := range []string{row.path, row.path + ".txt"} {
-					var held bool
-					if err := s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM artifacts WHERE local_path=? LIMIT 1)", path).Scan(&held); err != nil {
-						return n, err
+				ids := make([]int64, 0, len(rows))
+				for _, row := range rows {
+					ids = append(ids, row.id)
+					if row.path == "" || s.capturePolicy.EvidenceRoot == "" {
+						continue
 					}
-					if !held {
-						if err := s.removeEvidenceFile(path); err != nil {
-							return n, err
-						}
+					if !s.safeEvidenceRetentionPath(row.path) || !s.safeEvidenceRetentionPath(row.path+".txt") {
+						unsafe = true
+						continue
+					}
+					// Either both metadata removal and its retry intent commit,
+					// or retention has not committed anything for this page.
+					if _, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO evidence_retention(path) VALUES(?)", row.path); err != nil {
+						return err
 					}
 				}
-			}
-			return n, nil
+				cursor, n = end, count
+				return deleteRowsByID(tx, "artifacts", ids)
+			})
 		}()
 		if err != nil {
 			return err
 		}
 		if n < artifactRetentionPage {
+			if unsafe {
+				return safefile.ErrUnsafePath
+			}
 			return nil
 		}
 	}
 }
 
-// Called with captureMu and writeMu held. Opening a configured root is not
-// permission to follow a stored path elsewhere, or touch SQLite/its sidecars.
-func (s *Store) removeEvidenceFile(path string) error {
+func (s *Store) drainEvidenceRetention(ctx context.Context) error {
+	// Bound the page, and advance even past refused paths so one persistent
+	// filesystem error does not hold up other expired paths.
+	var cursor int64
+	var firstErr error
+	for {
+		var id int64
+		err := s.db.QueryRowContext(ctx, "SELECT id FROM evidence_retention WHERE id>? ORDER BY id LIMIT 1", cursor).Scan(&id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return firstErr
+		}
+		if err != nil {
+			return errors.Join(firstErr, err)
+		}
+		cursor = id
+		if err := s.retireEvidenceIntent(ctx, id); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+}
+
+func (s *Store) retireEvidenceIntent(ctx context.Context, id int64) error {
+	if err := s.lockCaptureRetention(ctx); err != nil {
+		return err
+	}
+	defer s.captureMu.Unlock()
+	if s.capturePolicy.EvidenceRoot == "" {
+		return nil // Pending work does not create new deletion authority.
+	}
+	return s.WithTxContext(ctx, func(tx *sql.Tx) error {
+		// Serialize decisions across Store handles as well as goroutines. Hold
+		// the writer until removal is synced and its durable intent acknowledged.
+		if _, err := tx.ExecContext(ctx, "DELETE FROM evidence_retention WHERE id=-1"); err != nil {
+			return err
+		}
+		var path string
+		err := tx.QueryRowContext(ctx, "SELECT path FROM evidence_retention WHERE id=?", id).Scan(&path)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		var retained, job bool
+		const referenced = `SELECT EXISTS(SELECT 1 FROM artifacts WHERE local_path<>'' AND local_path=?),
+EXISTS(SELECT 1 FROM capture_file_jobs WHERE state='archived' AND result_path<>'' AND result_path=?)`
+		if err := tx.QueryRowContext(ctx, referenced, path, path).Scan(&retained, &job); err != nil {
+			return err
+		}
+		if !retained && job {
+			return nil // May be between the artifact and diagnostic purge.
+		}
+		if !retained {
+			if err := s.removeEvidenceFile(path); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, referenced, path+".txt", path+".txt").Scan(&retained, &job); err != nil {
+				return err
+			}
+			if !retained && job {
+				return nil
+			}
+			if !retained {
+				if err := s.removeEvidenceFile(path + ".txt"); err != nil {
+					return err
+				}
+			}
+		} // Retained base evidence owns its transcript; its row owns later cleanup.
+		_, err = tx.ExecContext(ctx, "DELETE FROM evidence_retention WHERE id=?", id)
+		return err
+	})
+}
+
+func (s *Store) safeEvidenceRetentionPath(path string) bool {
 	root, err := filepath.Abs(s.capturePolicy.EvidenceRoot)
-	if err != nil {
-		return safefile.ErrUnsafePath
+	if err != nil || !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return false
 	}
-	if !filepath.IsAbs(path) {
-		return safefile.ErrUnsafePath
-	}
-	path = filepath.Clean(path)
 	rel, err := filepath.Rel(root, path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return safefile.ErrUnsafePath
+		return false
 	}
 	for _, protected := range []string{s.path, s.path + "-wal", s.path + "-shm", s.path + "-journal"} {
 		if path == protected {
-			return safefile.ErrUnsafePath
+			return false
 		}
+	}
+	return true
+}
+
+// Called with captureMu and the SQLite writer held. Evidence output is owned
+// by this service, unlike incoming Cowrie sources. A direct identity-checked
+// unlink there leaves no staging rename whose path would be lost on a crash.
+func (s *Store) removeEvidenceFile(path string) error {
+	if !s.safeEvidenceRetentionPath(path) {
+		return safefile.ErrUnsafePath
 	}
 	parent, err := safefile.OpenRoot(filepath.Dir(path))
 	if errors.Is(err, safefile.ErrNotExist) {
-		return nil
+		// A missing mount/output root is not proof that its evidence is gone.
+		root, err := safefile.OpenRoot(s.capturePolicy.EvidenceRoot)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return root.CheckOutput()
 	}
 	if err != nil {
 		return err
@@ -286,25 +382,27 @@ func (s *Store) removeEvidenceFile(path string) error {
 	if err := parent.CheckOutput(); err != nil {
 		return err
 	}
-	f, err := parent.OpenRegular(filepath.Base(path))
+	name := filepath.Base(path)
+	f, err := parent.OpenRegular(name)
 	if errors.Is(err, safefile.ErrNotExist) {
-		return nil
+		// A previous attempt may have removed the file but failed to sync.
+		return parent.Sync()
 	}
 	if err != nil {
 		return err
 	}
-	info, statErr := f.Stat()
-	closeErr := f.Close()
-	if statErr != nil || closeErr != nil {
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
 		return safefile.ErrIO
 	}
-	if err := parent.RemoveIfUnchanged(filepath.Base(path), info); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, safefile.ErrNotExist) {
+	if err := parent.RemoveCreated(name, info); err != nil {
 		return err
 	}
-	return nil
+	return parent.Sync()
 }
 
-func (s *Store) purgeCaptureDiagnostics(cutoff time.Time) error {
+func (s *Store) purgeCaptureDiagnostics(ctx context.Context, cutoff time.Time) error {
 	for _, target := range []struct{ table, key, clock, predicate string }{
 		{"capture_file_jobs", "id", "updated_at", "state IN ('archived','rejected','failed') AND NOT EXISTS(SELECT 1 FROM events WHERE events.id=capture_file_jobs.event_id)"},
 		{"capture_discovery_errors", "event_id", "created_at", "NOT EXISTS(SELECT 1 FROM events WHERE events.id=capture_discovery_errors.event_id)"},
@@ -312,8 +410,8 @@ func (s *Store) purgeCaptureDiagnostics(cutoff time.Time) error {
 		var cursor int64
 		for {
 			n := 0
-			err := s.WithTx(func(tx *sql.Tx) error {
-				rows, err := tx.Query("SELECT "+target.key+","+target.clock+" FROM "+target.table+" WHERE "+target.key+">? AND "+target.predicate+" ORDER BY "+target.key+" LIMIT ?", cursor, artifactRetentionPage)
+			err := s.WithTxContext(ctx, func(tx *sql.Tx) error {
+				rows, err := tx.QueryContext(ctx, "SELECT "+target.key+","+target.clock+" FROM "+target.table+" WHERE "+target.key+">? AND "+target.predicate+" ORDER BY "+target.key+" LIMIT ?", cursor, artifactRetentionPage)
 				if err != nil {
 					return err
 				}
@@ -342,7 +440,7 @@ func (s *Store) purgeCaptureDiagnostics(cutoff time.Time) error {
 					return readErr
 				}
 				for _, id := range ids {
-					if _, err := tx.Exec("DELETE FROM "+target.table+" WHERE "+target.key+"=? AND "+target.predicate, id); err != nil {
+					if _, err := tx.ExecContext(ctx, "DELETE FROM "+target.table+" WHERE "+target.key+"=? AND "+target.predicate, id); err != nil {
 						return err
 					}
 				}

@@ -54,7 +54,7 @@ func TestAbuseIPDBConcurrentSingleReportsDeduplicateBeforeSlowPOST(t *testing.T)
 	var first atomic.Bool
 	started := make(chan struct{})
 	release := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts.Add(1)
 		if first.CompareAndSwap(false, true) {
 			close(started)
@@ -115,7 +115,7 @@ func TestAbuseIPDBBatchAndSingleReportsShareTargetDedupGate(t *testing.T) {
 	firstStarted := make(chan struct{})
 	secondStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch posts.Add(1) {
 		case 1:
 			close(firstStarted)
@@ -181,7 +181,7 @@ func TestAbuseIPDBBatchAndSingleReportsShareTargetDedupGate(t *testing.T) {
 
 func TestAbuseIPDBReportAllFirstRateLimitIsNotSuccess(t *testing.T) {
 	var posts atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		posts.Add(1)
 		w.WriteHeader(http.StatusTooManyRequests)
 		_, _ = w.Write([]byte(`{"errors":[{"detail":"Daily rate limit"}]}`))
@@ -274,7 +274,7 @@ func TestAbuseIPDBSelectionStreamsBeforeCompletionAndReportsOnlyConfirmedIPs(t *
 	}
 	var posts atomic.Int32
 	release := make(chan struct{})
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		posts.Add(1)
 		if err := r.ParseForm(); err != nil || r.Form.Get("ip") != "8.8.8.8" {
 			t.Errorf("provider received unintended IP %q: %v", r.Form.Get("ip"), err)
@@ -289,12 +289,17 @@ func TestAbuseIPDBSelectionStreamsBeforeCompletionAndReportsOnlyConfirmedIPs(t *
 	defer upstream.Close()
 	s := New(st, keys, "127.0.0.1:0", Options{AbuseReportEnabled: true,
 		AbuseEndpoint: upstream.URL, AbuseMinProbe: 60})
+	setOperatorTestToken(t, s)
 	server := httptest.NewServer(s.guard(s.handleAbuseIPDBReportAll))
 	defer server.Close()
 	client := server.Client()
 	client.Timeout = 5 * time.Second
-	res, err := client.Post(server.URL+abuseReportSelectionPath, "application/json",
-		strings.NewReader(`["8.8.8.8","9.9.9.9"]`))
+	req, err := http.NewRequest(http.MethodPost, server.URL+abuseReportSelectionPath, strings.NewReader(`["8.8.8.8","9.9.9.9"]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	res, err := client.Do(operatorTestRequest(req))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,7 +345,7 @@ func TestAbuseIPDBSelectionStreamsBeforeCompletionAndReportsOnlyConfirmedIPs(t *
 // per-IP chooser cannot repair the pool's lifetime ordering.
 func TestAbuseIPDBReportAllRanksCurrentEvidenceBeforeSubmitting(t *testing.T) {
 	var firstIP string
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := r.ParseForm(); err != nil {
 			t.Error(err)
 		}
@@ -418,7 +423,7 @@ func TestAbuseIPDBReportSelectsTargetSourceEvidence(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			var posts atomic.Int32
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				posts.Add(1)
 				if err := r.ParseForm(); err != nil {
 					t.Error(err)

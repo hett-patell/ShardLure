@@ -1,13 +1,13 @@
 import json
 import os
 import re
-import runpy
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from scripts.test_shardlure import (
     check_service_unit, daemon_fixture, run_service_prestart, service_command, service_values, tailscale_fixture,
@@ -50,6 +50,26 @@ class ReleaseContractTests(unittest.TestCase):
         script = (Path(__file__).resolve().parent / "install.sh").read_text()
         block = script[script.index("# managed by shardlure install.sh"):]
         self.assertIn("[honeypot]\ndownload_limit_size = 52428800", block[:600])
+
+    def test_release_readiness_cannot_accept_the_dashboard_alone(self):
+        proc = subprocess.run(["bash", "-c", 'source "$INSTALLER"; systemctl() { [[ "$*" == *shardlure-live.service* ]]; }; require_active_units shardlure-live.service cowrie.service'],
+                              capture_output=True, text=True,
+                              env=dict(os.environ, SHARDLURE_INSTALL_SOURCE_ONLY="1", INSTALLER=str(INSTALLER_PATH)))
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("cowrie.service", proc.stderr)
+
+    def test_fresh_install_keeps_external_geoip_off(self):
+        shell = INSTALLER_PATH.read_text()
+        start = shell.index('cat > "$DL_CONFIG" <<YAML')
+        self.assertIn("geoip:\n  enabled: false\n  insecure_http: false\n",
+                      shell[start:shell.index("\nYAML\n", start) + 1])
+        with tempfile.TemporaryDirectory() as tmp:
+            from scripts import shardlure
+            data = Path(tmp) / "data"
+            config = data / "shardlure.yaml"
+            with mock.patch.multiple(shardlure, DATA_DIR=data, CONFIG_FILE=config):
+                shardlure.write_config(["127.0.0.1"], 2222, 22, 8080)
+            self.assertIn("geoip:\n  enabled: false\n  insecure_http: false\n", config.read_text())
 
     def test_release_account_conflict_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -124,65 +144,77 @@ class ReleaseContractTests(unittest.TestCase):
             self.assertIn("SHARE_TIMER", enable_block[:400],
                           "the share timer must be enabled conditionally, never by default")
 
-    def test_installer_applies_release_capture_patch_idempotently(self) -> None:
-        patch = ROOT / "install/persona/patches/sftp-capture-permissions.py"
-        blocks = runpy.run_path(str(patch))
+    def test_release_binds_restored_tag_to_the_tested_event_commit(self):
+        workflow = WORKFLOW_PATH.read_text()
+        restore = workflow.index("- name: Restore annotated tag object")
+        comparison = 'test "$(git rev-parse "refs/tags/${GITHUB_REF_NAME}^{commit}")" = "$GITHUB_SHA"'
+        self.assertIn(comparison, workflow[restore:workflow.index("- name: Download all artifacts", restore)])
+
+    def test_release_downloads_require_https_and_ignore_curl_config(self):
+        proc = subprocess.run(["bash", "-c", 'source "$INSTALLER"; curl() { printf "%s\\n" "$@"; }; release_curl https://example.invalid/fixture'],
+                              env=dict(os.environ, SHARDLURE_INSTALL_SOURCE_ONLY="1", INSTALLER=str(INSTALLER_PATH)),
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        flags = proc.stdout.splitlines()
+        self.assertEqual(flags[0], "--disable")
+        self.assertEqual(flags[flags.index("--proto") + 1], "=https")
+        self.assertEqual(flags[flags.index("--proto-redir") + 1], "=https")
+
+    def test_bundle_is_verified_before_the_pin_or_scripts_are_extracted(self):
+        import hashlib
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            cowrie = root / "cowrie"
-            target = cowrie / "src/cowrie/shell/fs.py"
-            target.parent.mkdir(parents=True)
-            target.write_text(blocks["OLD"])
-            unrelated = cowrie / "operator-note"
-            unrelated.write_text("unchanged")
-            result, calls = self._run_installer_functions(
-                root,
-                'TAG=v9.9.9\nCOWRIE_HOME="$TEST_COWRIE"\n'
-                'DL_COWRIE_PATCH="$TEST_PATCH"\n'
-                'apply_cowrie_capture_patch\napply_cowrie_capture_patch\n',
-                curl_body=patch.read_text(),
-                extra={"TEST_COWRIE": str(cowrie), "TEST_PATCH": str(root / "capture-patch.py")},
-            )
+            asset = root / "fixture.tar.gz"
+            subprocess.run(["git", "archive", "--format=tar.gz", f"--output={asset}", "HEAD", "--",
+                            "install/cowrie.commit", "install/persona/apply-patches.py", "install/persona/patches"],
+                           cwd=ROOT, check=True)
+            stage = root / "stage"
+            stage.mkdir()
+            sums = root / "SHA256SUMS"
+            command = ("source \"$INSTALLER\"; curl() { cp \"$FIXTURE\" \"${@: -1}\"; }; "
+                       "stage_release_cowrie_bundle; resolve_cowrie_commit; printf '%s\\n' \"$COWRIE_COMMIT\"")
+            env = dict(os.environ, SHARDLURE_INSTALL_SOURCE_ONLY="1", INSTALLER=str(INSTALLER_PATH),
+                       DL_SUMS=str(sums), COWRIE_BUNDLE_DIR=str(stage), FIXTURE=str(asset), TAG="vfixture",
+                       COWRIE_BRANCH="")
+            sums.write_text("0" * 64 + "  cowrie-safety.tar.gz\n")
+            result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("checksum mismatch", result.stderr)
+            self.assertFalse((stage / "install").exists())
+            sums.write_text(hashlib.sha256(asset.read_bytes()).hexdigest() + "  cowrie-safety.tar.gz\n")
+            result = subprocess.run(["bash", "-c", command], env=env, capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(target.read_text(), blocks["NEW"])
-            self.assertEqual(unrelated.read_text(), "unchanged")
-            self.assertEqual(len(calls), 2)
-            for call in calls:
-                self.assertEqual(call["command"], "curl")
-                self.assertIn(
-                    "https://raw.githubusercontent.com/hett-patell/ShardLure/v9.9.9/"
-                    "install/persona/patches/sftp-capture-permissions.py", call["args"],
-                )
+            self.assertIn(COWRIE_PIN_PATH.read_text().strip(), result.stdout.splitlines())
+            committed = subprocess.check_output(
+                ["git", "show", "HEAD:install/persona/apply-patches.py"], cwd=ROOT)
+            self.assertEqual((stage / "install/persona/apply-patches.py").read_bytes(), committed)
+            self.assertEqual({p.name: p.read_bytes() for p in (stage / "install/persona/patches").glob("*.py")},
+                             {p.name: p.read_bytes() for p in (ROOT / "install/persona/patches").glob("*.py")})
+            result = subprocess.run(["bash", "-c", command], env=dict(env, COWRIE_BRANCH="1" * 40),
+                                    capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("does not match the release patch bundle", result.stderr)
 
-    def test_every_patch_install_sh_fetches_is_an_active_pinned_patch(self) -> None:
-        # Task 2 of payload-yield Phase B moved the pin to Cowrie v3.1.1 and
-        # parked sftp-capture-permissions while it was re-anchored. install.sh
-        # kept fetching it from the release tag and running it standalone, so a
-        # tag cut in that window would have failed every fresh install after
-        # cloning Cowrie, and no test noticed. Every patch install.sh fetches
-        # must be in PATCHES (check-cowrie-patches.sh then proves the chain
-        # applies to the pin) and in the check script's install.sh list, which
-        # also applies each one alone to a pristine pin as install.sh does.
-        import ast  # noqa: PLC0415
+    def test_release_installer_and_ci_use_the_same_patch_manifest(self):
+        import ast
 
         installer = INSTALLER_PATH.read_text()
-        fetched = re.findall(r"install/persona/patches/([A-Za-z0-9_.-]+\.py)", installer)
-        self.assertTrue(fetched, "install.sh no longer fetches a persona patch; update this test")
-        orchestrator = ROOT / "install/persona/apply-patches.py"
-        tree = ast.parse(orchestrator.read_text())
+        self.assertIn('python3 -I "$COWRIE_BUNDLE_DIR/install/persona/apply-patches.py" "$1"', installer)
+        self.assertNotIn('raw.githubusercontent.com/$REPO/$TAG/install/', installer)
+        self.assertIn('checkout_fresh_cowrie apply_cowrie_release_patches', installer)
+        staged = installer.index('"$patch_checkout" "$cowrie_staging"')
+        self.assertLess(staged, installer.index('mv -T --no-clobber', staged))
+        self.assertIn('installer_safety.py cowrie-safety.tar.gz > SHA256SUMS', WORKFLOW_PATH.read_text())
+        stage = installer.index("  stage_release_cowrie_bundle\n")
+        self.assertLess(stage, installer.index("initialize_data_paths\n", stage))
+
+        tree = ast.parse((ROOT / "install/persona/apply-patches.py").read_text())
         patches = next(
             ast.literal_eval(node.value) for node in tree.body
             if isinstance(node, ast.Assign) and len(node.targets) == 1
             and isinstance(node.targets[0], ast.Name) and node.targets[0].id == "PATCHES"
         )
         check_script = (ROOT / "scripts/check-cowrie-patches.sh").read_text()
-        standalone = check_script[check_script.index("install_sh_patches=("):]
-        standalone = standalone[:standalone.index(")")]
-        for name in sorted(set(fetched)):
-            with self.subTest(patch=name):
-                self.assertTrue((ROOT / "install/persona/patches" / name).is_file())
-                self.assertIn(name, patches)
-                self.assertIn(f'"{name}"', standalone)
         for name in patches:
             with self.subTest(patch=name):
                 self.assertIn(f'"$ROOT/install/persona/patches/{name}"', check_script,
@@ -261,26 +293,6 @@ class ReleaseContractTests(unittest.TestCase):
         listing = new[new.index('return """') + len('return """'):new.rindex('\\n"""')] + "\n"
         self.assertEqual(listing, (ROOT / "install/persona/txtcmds/usr/bin/lspci").read_text())
         self.assertIn("00:02.0 VGA compatible controller: Cirrus Logic GD 5446\n", listing)
-
-    def test_installer_rejects_incompatible_capture_code_without_modifying_it(self) -> None:
-        patch = ROOT / "install/persona/patches/sftp-capture-permissions.py"
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            cowrie = root / "cowrie"
-            target = cowrie / "src/cowrie/shell/fs.py"
-            target.parent.mkdir(parents=True)
-            target.write_text("# unsupported Cowrie close implementation\n")
-            original = target.read_bytes()
-            result, _ = self._run_installer_functions(
-                root,
-                'TAG=v9.9.9\nCOWRIE_HOME="$TEST_COWRIE"\n'
-                'DL_COWRIE_PATCH="$TEST_PATCH"\napply_cowrie_capture_patch\n',
-                curl_body=patch.read_text(),
-                extra={"TEST_COWRIE": str(cowrie), "TEST_PATCH": str(root / "capture-patch.py")},
-            )
-            self.assertNotEqual(result.returncode, 0)
-            self.assertIn("neither pristine nor fully patched", result.stderr)
-            self.assertEqual(target.read_bytes(), original)
 
     def test_live_service_is_unprivileged_and_preserves_retention_access(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -936,12 +948,7 @@ class ReleaseContractTests(unittest.TestCase):
         self.assertRegex(pin, r"\A[0-9a-f]{40}\n\Z")
 
         installer = INSTALLER_PATH.read_text(encoding="utf-8")
-        self.assertIn(
-            'COWRIE_PIN_URL="https://raw.githubusercontent.com/$REPO/$TAG/'
-            'install/cowrie.commit"',
-            installer,
-        )
-        self.assertIn('curl -fsSL "$COWRIE_PIN_URL"', installer)
+        self.assertIn('DL_COWRIE_PIN="$COWRIE_BUNDLE_DIR/install/cowrie.commit"', installer)
         self.assertIn("^[0-9a-f]{40}$", installer)
         self.assertIn('wc -l < "$DL_COWRIE_PIN"', installer)
         self.assertIn('wc -c < "$DL_COWRIE_PIN"', installer)
@@ -996,8 +1003,7 @@ class ReleaseContractTests(unittest.TestCase):
         )
         for resolution_step in (
             'COWRIE_REPO="${COWRIE_REPO:-https://github.com/cowrie/cowrie.git}"',
-            'COWRIE_PIN_URL="https://raw.githubusercontent.com/$REPO/$TAG/'
-            'install/cowrie.commit"',
+            'DL_COWRIE_PIN="$COWRIE_BUNDLE_DIR/install/cowrie.commit"',
             'git ls-remote "$COWRIE_REPO" "$COWRIE_BRANCH" '
             '"${COWRIE_BRANCH}^{}"',
             'COWRIE_COMMIT="$COWRIE_OVERRIDE_COMMIT"',
@@ -1171,13 +1177,14 @@ printf '%s\n' "$LIVE_UNIT"
             self.assertTrue(data_link.is_symlink())
             self.assertEqual(data_link.readlink(), physical_data)
 
-    def test_installer_functions_fetch_release_pin_and_detach_exact_commit(self) -> None:
+    def test_installer_functions_read_release_pin_and_detach_exact_commit(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source, pinned_commit, _ = self._cowrie_repository(root)
             target = root / "data" / "cowrie"
             target.parent.mkdir()
-            pin_file = root / "downloaded-cowrie.commit"
+            pin_file = root / "bundled-cowrie.commit"
+            pin_file.write_text(pinned_commit + "\n")
             result, calls = self._run_installer_functions(
                 root,
                 """
@@ -1190,7 +1197,6 @@ COWRIE_HOME="$TEST_COWRIE_HOME"
 resolve_cowrie_commit
 checkout_fresh_cowrie
 """,
-                curl_body=pinned_commit + "\n",
                 extra={
                     "TEST_COWRIE_HOME": str(target),
                     "TEST_COWRIE_REPOSITORY": source.resolve().as_uri(),
@@ -1208,13 +1214,7 @@ checkout_fresh_cowrie
             )
             self.assertNotEqual(detached.returncode, 0)
             self.assertFalse(any(call["command"] == "id" for call in calls), calls)
-            curl_calls = [call["args"] for call in calls if call["command"] == "curl"]
-            self.assertEqual(len(curl_calls), 1)
-            self.assertIn(
-                "https://raw.githubusercontent.com/example/shardlure/v9.9.9/"
-                "install/cowrie.commit",
-                curl_calls[0],
-            )
+            self.assertFalse(any(call["command"] == "curl" for call in calls), calls)
             git_calls = [call["args"] for call in calls if call["command"] == "git"]
             checkout_paths = {
                 call[1] for call in git_calls if call[:1] == ["-C"]
@@ -1233,6 +1233,76 @@ checkout_fresh_cowrie
                 git_calls,
             )
             self.assertFalse(Path(staging).exists())
+
+    def test_existing_incomplete_tree_is_not_used_to_publish_a_cowrie_unit(self):
+        # Run the same pre-unit guard for a preserved checkout with a real
+        # launcher but no generated module or config from an interrupted install.
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "cowrie"
+            (home / "venv/bin").mkdir(parents=True)
+            for exe in ("python", "twistd"):
+                f = home / "venv/bin" / exe
+                f.write_text("#!/bin/sh\nexit 99\n")  # must never execute the service here
+                f.chmod(0o755)
+            installer = INSTALLER_PATH.read_text()
+            begin = installer.index('# -- write cowrie.service now')
+            self.assertIn('\n  require_cowrie_runtime_files\n',
+                          installer[begin:installer.index('  COWRIE_EXEC=', begin)])
+            for name in ("no_version", "no_config", "complete"):
+                with self.subTest(name=name), tempfile.TemporaryDirectory() as cmds:
+                    if name == "no_config":
+                        (home / "src/cowrie").mkdir(parents=True)
+                        (home / "src/cowrie/_version.py").write_text("# generated\n")
+                    if name == "complete":
+                        (home / "etc").mkdir()
+                        (home / "etc/cowrie.cfg").write_text("[ssh]\n")
+                    result, _ = self._run_installer_functions(
+                        Path(cmds), 'require_cowrie_runtime_files', extra={"COWRIE_HOME": str(home)})
+                    self.assertEqual(result.returncode == 0, name == "complete", result.stderr)
+
+    def test_fresh_cowrie_install_requires_working_package_not_just_dependencies(self):
+        for mode in ("build_failed", "missing_module", "ok"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                home = root / "cowrie"
+                (home / "src/cowrie").mkdir(parents=True)
+                (home / "venv/bin").mkdir(parents=True)
+                (home / "pyproject.toml").touch()
+                (home / "requirements.txt").touch()
+                py = home / "venv/bin/python"
+                py.write_text(
+                    '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PIP_CALLS"\n'
+                    'case " $* " in *" -e "*)\n'
+                    '  case "$MODE" in build_failed) exit 1;; '
+                    'ok) echo "# generated" > "$COWRIE_HOME/src/cowrie/_version.py";; esac;; esac\n'
+                )
+                py.chmod(0o755)
+                calls = root / "pip-calls"
+                result, _ = self._run_installer_functions(
+                    root, "install_cowrie_package", extra={"COWRIE_HOME": str(home),
+                        "MODE": mode, "PIP_CALLS": str(calls)})
+                self.assertEqual(result.returncode == 0, mode == "ok", result.stderr)
+                self.assertIn(" -e ", calls.read_text())
+                self.assertNotIn(" -r ", calls.read_text())
+        self.assertRegex(INSTALLER_PATH.read_text(), r"(?m)^    install_cowrie_package$")
+
+    def test_fresh_release_does_not_publish_a_checkout_when_staged_patching_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, pin, _ = self._cowrie_repository(root)
+            target = root / "cowrie"
+            bundled = root / "bundle" / "install" / "persona"
+            bundled.mkdir(parents=True)
+            (bundled / "apply-patches.py").write_text("raise SystemExit('fixture does not match patch manifest')\n")
+            result, _ = self._run_installer_functions(
+                root, 'checkout_fresh_cowrie apply_cowrie_release_patches',
+                extra={"COWRIE_HOME": str(target), "COWRIE_REPO": source.as_uri(), "COWRIE_COMMIT": pin,
+                       "COWRIE_BUNDLE_DIR": str(root / "bundle")},
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("fixture does not match patch manifest", result.stderr)
+            self.assertFalse(target.exists())
+            self.assertEqual(len(list(root.glob(".cowrie-install.*"))), 1)
 
     def test_installer_function_preserves_matching_dirty_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

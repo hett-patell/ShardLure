@@ -68,13 +68,14 @@ var snapshotTables = [...]struct {
 	{"script_version_carry", 26},
 	{"refetch_schedule", 27},
 	{"otx_submissions", 28},
-	{"research_sensor_evidence", 30},
+	{"research_sensor_evidence", 30}, {"evidence_retention", 31},
 	// These feature-owned ledgers are optional even on the current schema.
 	{"research_coverage", 27}, {"decoy_file_observations", 27},
 	{"payload_intel_history", 27}, {"payload_intel_claims", 27},
+	{"canary_receipts", 31}, {"listener_health", 31},
 }
 
-const latestSnapshotSchema = 30
+const latestSnapshotSchema = latestSchemaVersion
 
 // LatestSnapshotSchema is the newest schema a snapshot can carry; backup
 // manifest validation uses it as the schema ceiling.
@@ -127,6 +128,22 @@ func snapshotSchema(ctx context.Context, q snapshotQueryer) (int, error) {
 	return schema, nil
 }
 
+// Baseline snapshots through early schema versions did not necessarily own
+// these objects yet. A schema stamp claiming a release that creates a table
+// must carry it, not silently inventory it as absent. Optional on-demand
+// tables and the historically repaired v26 script carry table are separate.
+var snapshotRequiredSince = map[string]int{
+	"actor_ips": 2, "actor_users": 2, "ingest_state": 2,
+	"bazaar_uploads": 5, "abuseipdb_reports": 12, "app_settings": 13,
+	"cowrie_session_hassh": 16, "cowrie_session_meta": 16, "artifacts": 17,
+	"urlhaus_submissions": 22, "threatfox_submissions": 22,
+	"journal_summaries": 23, "capture_file_jobs": 24, "capture_discovery_errors": 24,
+	"session_script_lines": 25, "session_scripts": 25, "scripts": 25, "script_families": 25,
+	"campaign_evidence": 25, "campaign_ids": 25, "campaign_aliases": 25, "campaigns": 25,
+	"campaign_members": 25, "campaign_edits": 25,
+	"refetch_schedule": 27, "otx_submissions": 28, "research_sensor_evidence": 30, "evidence_retention": 31,
+}
+
 func readSnapshotInfo(ctx context.Context, q snapshotQueryer) (SnapshotInfo, error) {
 	schema, err := snapshotSchema(ctx, q)
 	if err != nil {
@@ -149,12 +166,7 @@ func readSnapshotInfo(ctx context.Context, q snapshotQueryer) (SnapshotInfo, err
 			return SnapshotInfo{}, err
 		}
 		if !present {
-			// A v28+ snapshot without the durable OTX reservations cannot
-			// show whether an unconfirmed pulse may already exist.
-			if table.name == "otx_submissions" {
-				return SnapshotInfo{}, ErrSnapshotSchema
-			}
-			if table.name == "research_sensor_evidence" { // required by v30
+			if since := snapshotRequiredSince[table.name]; since > 0 && schema >= since {
 				return SnapshotInfo{}, ErrSnapshotSchema
 			}
 			continue

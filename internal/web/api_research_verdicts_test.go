@@ -55,7 +55,7 @@ func findVerdictResearchTable(resp researchResponse, title string) (researchTabl
 
 func TestResearchVerdictsCacheOnlyTracksNotFoundDetectionAndDisagreement(t *testing.T) {
 	var providerCalls atomic.Int64
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		providerCalls.Add(1)
 		http.Error(w, "must not be called", http.StatusInternalServerError)
 	}))
@@ -181,7 +181,7 @@ func TestResearchVerdictsCacheOnlyTracksNotFoundDetectionAndDisagreement(t *test
 func TestResearchVerdictsHistoryOnlyFromSuccessfulLookup(t *testing.T) {
 	shaFailed := "a" + strings.Repeat("0", 63)
 	var okCalls atomic.Int64
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, shaFailed) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			return
@@ -381,7 +381,7 @@ func TestResearchVerdictNoteRequiresConfiguredToken(t *testing.T) {
 
 func TestResearchVerdictNoteWritesDistinctClaimsWithoutFetching(t *testing.T) {
 	var providerCalls atomic.Int64
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		providerCalls.Add(1)
 		http.Error(w, "must not be fetched", http.StatusInternalServerError)
 	}))

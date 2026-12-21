@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +23,66 @@ type EventIdentity struct {
 	SessionID string
 	Username  string
 	Command   string
+	// Cowrie-only discriminators. Keep the original kind of file events
+	// separate from their normalized activity kind.
+	SHA256, Filename, DstIP, FileEventID, SFTPCloseReason string
+	AuthFingerprint                                       string
+	DstPort                                               int
+}
+
+// CowrieEventIdentity compares meaningful event fields, not JSON whitespace
+// or actor/HASSH enrichment. Only differentiate new fields for event kinds
+// where the previous tuple discarded distinct observations.
+func CowrieEventIdentity(e *models.Event) EventIdentity {
+	id := EventIdentity{
+		TS: CanonicalEventTime(e.TS), Kind: e.Kind, SrcIP: e.SrcIP,
+		SessionID: e.SessionID, Username: e.Username, Command: e.Command,
+	}
+	switch e.Kind {
+	case models.KindFailedPass, models.KindFailedKey:
+		// Older Cowrie imports stored failed public-key auth as a failed
+		// password. Keep a common identity namespace, then distinguish the
+		// key by its original typed evidence (available to both versions).
+		// If raw evidence was clipped, retain the old coarse identity: a
+		// reimport of that same line must not create a duplicate.
+		id.Kind = models.KindFailedPass
+		if strings.Contains(e.Raw, `"fingerprint"`) || strings.Contains(e.Raw, `\u`) {
+			var raw struct{ EventID, Fingerprint, Type string }
+			if json.Unmarshal([]byte(e.Raw), &raw) == nil && raw.EventID == "cowrie.login.failed" && raw.Type != "" {
+				id.AuthFingerprint = raw.Fingerprint
+			}
+		}
+	case models.KindTunnel:
+		id.DstIP, id.DstPort = e.DstIP, e.DstPort
+	case models.KindFileUp, models.KindFileDown:
+		id.SHA256 = strings.ToLower(strings.TrimSpace(e.SHA256))
+		id.Filename = e.Filename
+		var raw struct {
+			EventID         string `json:"eventid"`
+			SFTPCloseReason string `json:"sftp_close_reason"`
+		}
+		if json.Unmarshal([]byte(e.Raw), &raw) == nil {
+			if raw.EventID == "cowrie.session.file_download.failed" {
+				id.FileEventID = raw.EventID
+			}
+			switch raw.SFTPCloseReason {
+			case "closed", "session_timeout", "idle_timeout", "hard_timeout", "connection_lost":
+				id.SFTPCloseReason = raw.SFTPCloseReason
+			}
+		}
+	case models.KindConnect:
+		id.SrcPort = e.SrcPort
+		var raw struct {
+			DstPort json.RawMessage `json:"dst_port"`
+		}
+		if json.Unmarshal([]byte(e.Raw), &raw) == nil {
+			port, err := strconv.ParseUint(strings.Trim(string(raw.DstPort), `"`), 10, 16)
+			if err == nil {
+				id.DstPort = int(port)
+			}
+		}
+	}
+	return id
 }
 
 // IterateEventIdentitiesByTS streams the identity tuple of every persisted
@@ -75,12 +137,14 @@ func (s *Store) IterateEventIdentitiesByTS(ctx context.Context, source models.So
 		// backfill hold NULL there (ADD COLUMN default), which would fail a
 		// plain string scan — and a fresh parse of the same log line yields
 		// "" for those fields, so NULL must compare as "".
-		query := "SELECT source, ts, kind, COALESCE(src_ip,''), COALESCE(session_id,''), COALESCE(username,''), COALESCE(command,''), COALESCE(src_port,0), COALESCE(raw,'') FROM events WHERE ts IN (" +
+		query := "SELECT source, ts, kind, COALESCE(src_ip,''), COALESCE(session_id,''), COALESCE(username,''), COALESCE(command,''), COALESCE(src_port,0), COALESCE(raw,''), COALESCE(sha256,''), COALESCE(filename,''), COALESCE(dst_ip,''), COALESCE(dst_port,0) FROM events WHERE ts IN (" +
 			strings.Join(placeholders, ",") + ")"
 		if err := s.QueryRowsContext(ctx, query, args, func(scan func(...any) error) error {
 			var src string
 			var id EventIdentity
-			if err := scan(&src, &id.TS, &id.Kind, &id.SrcIP, &id.SessionID, &id.Username, &id.Command, &id.SrcPort, &id.Raw); err != nil {
+			var event models.Event
+			if err := scan(&src, &id.TS, &id.Kind, &id.SrcIP, &id.SessionID, &id.Username, &id.Command, &id.SrcPort, &id.Raw,
+				&event.SHA256, &event.Filename, &event.DstIP, &event.DstPort); err != nil {
 				return err
 			}
 			if src != want {
@@ -94,7 +158,9 @@ func (s *Store) IterateEventIdentitiesByTS(ctx context.Context, source models.So
 			if source == models.SourceJournal {
 				id.SessionID, id.Command = "", ""
 			} else {
-				id.SrcPort, id.Raw = 0, ""
+				event.TS, event.Kind, event.SrcIP, event.SrcPort = ts, id.Kind, id.SrcIP, id.SrcPort
+				event.SessionID, event.Username, event.Command, event.Raw = id.SessionID, id.Username, id.Command, id.Raw
+				id = CowrieEventIdentity(&event)
 			}
 			fn(id)
 			return nil

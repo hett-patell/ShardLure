@@ -24,6 +24,22 @@ func TestNormalise(t *testing.T) {
 	}
 }
 
+func TestHarvestSkipsNonTextEvidence(t *testing.T) {
+	const valid = "printf 'こんにちは'\n\tuname -a"
+	const garbled = "curl \ufffd\x01"
+	events := []*models.Event{
+		{Command: garbled}, {Command: garbled}, {Command: "uname\x00"},
+		{Command: "uname \ufffd"}, {Command: valid},
+	}
+	rows := Harvest(events, 1)
+	if len(rows) != 1 || rows[0].Count != 1 || len(rows[0].Samples) != 1 || rows[0].Samples[0] != valid {
+		t.Fatalf("expected only the printable command and its exact sample, got %+v", rows)
+	}
+	if events[0].Command != garbled {
+		t.Fatal("harvesting changed raw evidence")
+	}
+}
+
 func TestHarvest(t *testing.T) {
 	t0 := time.Date(2025, 1, 1, 12, 0, 0, 0, time.UTC)
 	ev := func(off time.Duration, actor, cmd string) *models.Event {

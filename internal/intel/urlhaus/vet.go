@@ -85,7 +85,8 @@ type Candidate struct {
 	FetchedAt time.Time
 	// FileKind is the classifier's verdict (script / ELF / ...). Used to
 	// confirm a real payload and to reject benign content.
-	FileKind string
+	FileKind      string
+	MalwareSignal bool // positive classification; a recognizable format is insufficient
 	// Depth is the URL's second-stage depth (store artifacts.depth): 0 when
 	// the attacker's own command named it, > 0 when ShardLure harvested it
 	// from a fetched script. Vet refuses depth > 0.
@@ -131,6 +132,10 @@ func Vet(c Candidate, now time.Time, opts ...VetOptions) (bool, string) {
 	// so it is disqualifying regardless of whether the secret is real.
 	if u.User != nil {
 		return false, "URL contains credentials"
+	}
+	// Review locally rather than disclose or rewrite a potentially secret indicator.
+	if c.URL != strings.TrimSpace(c.URL) || strings.ContainsAny(c.URL, "?#%") {
+		return false, "URL contains a query, fragment, or escape"
 	}
 	// A malformed port means the URL was never fetched as written; submitting
 	// it would put an unusable IOC in the dataset.
@@ -196,15 +201,11 @@ func Vet(c Candidate, now time.Time, opts ...VetOptions) (bool, string) {
 		return false, "fetch time is in the future (clock skew?)"
 	}
 
-	// --- accept -------------------------------------------------------
-	// We downloaded a non-benign file of known shape from a public host that
-	// returned it within the active window. That is exactly "an active site
-	// distributing malware", verified first-hand.
 	if c.FileKind == "" || c.FileKind == "unknown" {
-		// We have bytes but no idea what they are. Payload definition requires
-		// a file that harms once executed; an unclassifiable blob doesn't meet
-		// the bar, so stay out of the dataset.
 		return false, "payload shape unrecognised — cannot confirm it is malware"
+	}
+	if !c.MalwareSignal {
+		return false, "unconfirmed: no positive malware signal in a complete payload"
 	}
 	return true, ""
 }

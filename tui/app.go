@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 	"github.com/networkshard/shardlure/internal/store"
+	"github.com/networkshard/shardlure/internal/terminal"
 	"github.com/networkshard/shardlure/pkg/models"
 )
 
@@ -97,8 +98,8 @@ func (m *model) reload() error {
 	rows := make([]table.Row, 0, len(list))
 	for _, a := range list {
 		rows = append(rows, table.Row{
-			a.PrimaryIP,
-			a.Playbook,
+			terminal.Text(a.PrimaryIP),
+			terminal.Text(a.Playbook),
 			fmt.Sprintf("%d", a.EventCount),
 			fmt.Sprintf("%.0f", a.AttemptsPerHour),
 			relTime(a.LastSeen),
@@ -123,10 +124,10 @@ func (m *model) reload() error {
 		}
 		eb.WriteString(fmt.Sprintf("%s  %s  %-14s  %s  %s\n",
 			dimStyle.Render(fmt.Sprintf("%-8s", ago)),
-			kindStr,
-			e.SrcIP,
-			e.Username,
-			trunc(e.ActorID, 18)))
+			terminal.Text(kindStr),
+			terminal.Text(e.SrcIP),
+			terminal.Text(e.Username),
+			terminal.Text(trunc(e.ActorID, 18))))
 	}
 	m.events.SetContent(eb.String())
 
@@ -147,15 +148,15 @@ func (m *model) renderDetail() error {
 		return fmt.Errorf("actor users: %w", err)
 	}
 	var db strings.Builder
-	db.WriteString(titleStyle.Render("Actor ") + a.PrimaryIP + "\n\n")
-	db.WriteString(fmt.Sprintf("  id:       %s\n", a.ID))
-	db.WriteString(fmt.Sprintf("  playbook: %s\n", accentStyle.Render(a.Playbook)))
+	db.WriteString(titleStyle.Render("Actor ") + terminal.Text(a.PrimaryIP) + "\n\n")
+	db.WriteString(fmt.Sprintf("  id:       %s\n", terminal.Text(a.ID)))
+	db.WriteString(fmt.Sprintf("  playbook: %s\n", accentStyle.Render(terminal.Text(a.Playbook))))
 	db.WriteString(fmt.Sprintf("  events:   %d  users: %d  rate: %.0f/h\n", a.EventCount, a.UniqueUsers, a.AttemptsPerHour))
 	db.WriteString(fmt.Sprintf("  seen:     %s -> %s\n", a.FirstSeen.Format(time.RFC3339), relTime(a.LastSeen)))
-	db.WriteString(fmt.Sprintf("  fp hash:  %s\n\n", a.UsernameHash))
+	db.WriteString(fmt.Sprintf("  fp hash:  %s\n\n", terminal.Text(a.UsernameHash)))
 	db.WriteString("Top usernames:\n")
 	for _, u := range users {
-		db.WriteString(fmt.Sprintf("  %5d  %s\n", u.Count, u.Username))
+		db.WriteString(fmt.Sprintf("  %5d  %s\n", u.Count, terminal.Text(u.Username)))
 	}
 	m.detail.SetContent(db.String())
 	return nil
@@ -217,11 +218,11 @@ func (m *model) View() string {
 			lipgloss.NewStyle().Width(m.width/2).Render(titleStyle.Render("Live feed")+"\n"+m.events.View()),
 			lipgloss.NewStyle().Width(m.width/2).Render(titleStyle.Render("Actor detail")+"\n"+m.detail.View()),
 		),
-		dimStyle.Render(m.dbPath),
+		dimStyle.Render(terminal.Text(m.dbPath)),
 	)
 	if m.err != nil {
 		body = lipgloss.JoinVertical(lipgloss.Left, body,
-			lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Render(fmt.Sprintf("error: %v (retrying)", m.err)))
+			lipgloss.NewStyle().Foreground(lipgloss.Color("196")).Render(fmt.Sprintf("error: %s (retrying)", terminal.Text(m.err.Error()))))
 	}
 	return body
 }

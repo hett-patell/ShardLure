@@ -178,3 +178,20 @@ func TestSanitiseTextPreservesValidInput(t *testing.T) {
 		t.Errorf("invalid byte should become U+FFFD, got %q", got)
 	}
 }
+
+func TestParseHostAcceptanceWithoutPublicKey(t *testing.T) {
+	const prefix = "2026-12-12T12:00:00+00:00 fixture sshd[42]: Accepted "
+	const suffix = " for operator from 192.0.2.10 port 40000 ssh2"
+	for _, method := range []string{"password", "keyboard-interactive/pam"} {
+		t.Run(method, func(t *testing.T) {
+			line := prefix + method + suffix
+			e, ok := ParseLine(line)
+			if !ok || e.Kind != models.KindAccepted || e.SrcIP != "192.0.2.10" || e.SrcPort != 40000 {
+				t.Fatalf("host acceptance = %+v, %t", e, ok)
+			}
+			if _, ok := ParseAcceptedPublicKey(line); ok {
+				t.Fatal("non-public-key acceptance contributed to public-key evidence")
+			}
+		})
+	}
+}
